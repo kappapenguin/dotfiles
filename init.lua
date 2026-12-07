@@ -22,6 +22,19 @@ local function mark_scroll(cmd)
   end
 end
 
+-- count characters
+vim.api.nvim_create_user_command("CharCount", function(opts)
+  local lines
+  if opts.range > 0 then
+    local mode = vim.fn.visualmode()
+    lines = vim.fn.getregion(vim.fn.getpos("'<"), vim.fn.getpos("'>"), { type = mode ~= "" and mode or "v" })
+  else
+    lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  end
+
+  vim.notify(vim.fn.strchars(table.concat(lines, "")) .. " chars")
+end, { range = true })
+
 ---------------
 --  Options  --
 ---------------
