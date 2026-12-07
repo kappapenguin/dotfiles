@@ -92,6 +92,14 @@ function Test-OpenCodeGlobal {
     foreach ($entry in @($config.instructions)) { if ($null -ne $entry) { $instructions += (([string]$entry) -replace '\\', '/').TrimEnd('/') } }
     $onlyCommon = ((-not (@($instructions | Where-Object { $_ -match 'rules/commander' }).Count)) -and ($instructions -contains $EnvRule))
     Assert-True (($config.instructions -is [System.Array]) -and $onlyCommon) 'Global opencode.jsonc instructions are an array of rules/common only'
+    foreach ($entry in @($config.instructions)) {
+        if ($null -eq $entry) { continue }
+        $instructionPath = [string]$entry
+        if ($instructionPath -match '^https?://') { continue }
+        $resolvedEntry = $instructionPath
+        if ($resolvedEntry.StartsWith('~/') -or $resolvedEntry.StartsWith('~\')) { $resolvedEntry = Join-Path $env:USERPROFILE $resolvedEntry.Substring(2) }
+        Assert-True (Test-Path -LiteralPath $resolvedEntry -PathType Leaf) ("Global opencode.jsonc instruction '{0}' exists" -f $instructionPath)
+    }
     Assert-True ([string]$config.model -eq 'opencode-go/deepseek-v4.1-flash') "Global opencode.jsonc 'model' is opencode-go/deepseek-v4.1-flash"
     Assert-True ($config.formatter -eq $true) "Global opencode.jsonc 'formatter' is true"
     Assert-True ($null -ne $config.tool_output.max_lines) "Global opencode.jsonc has 'tool_output.max_lines'"
@@ -153,9 +161,10 @@ foreach ($skillDirectory in $skillDirectories) {
     }
     $description = Get-FrontmatterValue -Frontmatter $frontmatter -Key 'description'
     Assert-True (-not [string]::IsNullOrWhiteSpace($description)) ($prefix + ': description is set')
-    Assert-True ([string]::IsNullOrWhiteSpace($description) -or ($description.Length -le 1024)) ($prefix + ': description <= 1,024 characters')
-    Assert-True ((Get-Item -LiteralPath $skillFile).Length -le 24000) ($prefix + ': SKILL.md <= 24,000 bytes')
-    Assert-True ([System.IO.File]::ReadAllLines($skillFile, [System.Text.Encoding]::UTF8).Length -le 500) ($prefix + ': SKILL.md <= 500 lines')
+    Assert-True ([string]::IsNullOrWhiteSpace($description) -or ($description.Length -le 200)) ($prefix + ': description <= 200 characters')
+    Assert-True ((-not [string]::IsNullOrWhiteSpace($description)) -and ($description -match '(?i)\b(don''t|do not|never)\s+use\b')) ($prefix + ': description has a negative trigger')
+    Assert-True ((Get-Item -LiteralPath $skillFile).Length -le 2500) ($prefix + ': SKILL.md <= 2,500 bytes')
+    Assert-True ([System.IO.File]::ReadAllLines($skillFile, [System.Text.Encoding]::UTF8).Length -le 40) ($prefix + ': SKILL.md <= 40 lines')
     foreach ($linkMatch in [regex]::Matches($skillText, '\[[^\]]*\]\(([^)]+)\)')) {
         $linkTarget = $linkMatch.Groups[1].Value.Trim()
         if ($linkTarget.StartsWith('<')) {
@@ -190,11 +199,32 @@ foreach ($ruleDirectory in @($commonRulesDir, (Join-Path $RepoRoot '.agents\rule
             Assert-True ($validTriggers -contains $trigger) ($prefix + ': trigger is one of ' + ($validTriggers -join ', '))
         }
         if ($isCommon) { Assert-True (-not ($ruleText -match '(delegate_task|opencode-delegation|providerInstanceId)')) ($prefix + ': no delegation terms in rules/common') }
-        Assert-True ($ruleFile.Length -le 24000) ($prefix + ': <= 24,000 bytes')
+        Assert-True ([System.IO.File]::ReadAllLines($ruleFile.FullName, [System.Text.Encoding]::UTF8).Length -le 25) ($prefix + ': <= 25 lines')
+        Assert-True ($ruleFile.Length -le 1800) ($prefix + ': <= 1,800 bytes')
     }
 }
 
-# --- 3. Local manifest ---
+# --- 3. Repository docs (AGENTS.md and README.md) ---
+Write-Host "`n== Repository docs =="
+$agentsPath = Join-Path $RepoRoot 'AGENTS.md'
+Assert-True (Test-Path -LiteralPath $agentsPath -PathType Leaf) 'Root AGENTS.md exists'
+if (Test-Path -LiteralPath $agentsPath -PathType Leaf) {
+    Assert-True (-not (Test-HasBom -Path $agentsPath)) 'Root AGENTS.md has no BOM'
+    Assert-True ([System.IO.File]::ReadAllLines($agentsPath, [System.Text.Encoding]::UTF8).Length -le 20) 'Root AGENTS.md <= 20 lines'
+    Assert-True ((Get-Item -LiteralPath $agentsPath).Length -le 1500) 'Root AGENTS.md <= 1,500 bytes'
+}
+$readmePath = Join-Path $RepoRoot 'README.md'
+$readmeText = ''
+$readmeExists = Test-Path -LiteralPath $readmePath -PathType Leaf
+Assert-True $readmeExists 'Root README.md exists'
+if ($readmeExists) { $readmeText = Read-Utf8Text -Path $readmePath }
+$skillNames = @($skillDirectories | ForEach-Object { $_.Name })
+foreach ($skillName in $skillNames) { Assert-True ($readmeText.Contains('`' + $skillName + '`')) ("README.md documents skill '{0}'" -f $skillName) }
+foreach ($rowMatch in [regex]::Matches($readmeText, '(?m)^\|\s*`([a-z0-9]+(?:-[a-z0-9]+)*)`\s*\|')) {
+    Assert-True ($skillNames -contains $rowMatch.Groups[1].Value) ("README.md skill row '{0}' matches an existing skill" -f $rowMatch.Groups[1].Value)
+}
+
+# --- 4. Local manifest ---
 Write-Host "`n== Local manifest =="
 $manifestPath = Join-Path $RepoRoot '.agents\rules.json'
 Assert-True (Test-Path -LiteralPath $manifestPath -PathType Leaf) 'Local manifest exists: .agents/rules.json'
@@ -217,7 +247,7 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     }
 }
 
-# --- 4. Local defaults and SessionStart hook ---
+# --- 5. Local defaults and SessionStart hook ---
 Write-Host "`n== Local defaults and hooks =="
 $defaultsPath = Join-Path $RepoRoot '.agents\opencode.defaults.json'
 Assert-True (Test-Path -LiteralPath $defaultsPath -PathType Leaf) 'Local defaults exist: .agents/opencode.defaults.json'
@@ -242,7 +272,7 @@ if (Test-Path -LiteralPath $hookScriptPath -PathType Leaf) {
     }
 }
 
-# --- 5. Portability ---
+# --- 6. Portability ---
 Write-Host "`n== Portability =="
 $userPathRegex = New-Object System.Text.RegularExpressions.Regex(
     ('([A-Za-z]:[\\/]+Users[\\/]+' + [regex]::Escape([Environment]::UserName) + ')'),
@@ -258,7 +288,7 @@ foreach ($repoFile in $repoFiles) {
 }
 Assert-True $portable ("No hardcoded user paths in {0} files" -f $repoFiles.Count)
 
-# --- 6. PowerShell scripts ---
+# --- 7. PowerShell scripts ---
 Write-Host "`n== PowerShell scripts =="
 $powerShellFiles = @($repoFiles | Where-Object { $_.Extension -eq '.ps1' } | Sort-Object FullName)
 Assert-True ($powerShellFiles.Count -gt 0) ("Found {0} PowerShell scripts" -f $powerShellFiles.Count)
@@ -274,7 +304,7 @@ foreach ($powerShellFile in $powerShellFiles) {
     Assert-True ($parseErrorCount -eq 0) $parseMessage
 }
 
-# --- 7. UTF-8 without BOM (markdown / JSON / MJS / .gitignore) and global sync ---
+# --- 8. UTF-8 without BOM (markdown / JSON / MJS / .gitignore) and global sync ---
 Write-Host "`n== UTF-8 without BOM =="
 $noBomFiles = @($repoFiles | Where-Object {
     ($_.Extension -eq '.md') -or ($_.Extension -eq '.json') -or ($_.Extension -eq '.mjs') -or ($_.Name -eq '.gitignore')
