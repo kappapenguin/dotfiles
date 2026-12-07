@@ -1,11 +1,11 @@
-# agentcontrol
+# dotagents
 
 エージェント用ルールとスキルの **Single Source of Truth**。`.agents/` を編集し `scripts/sync.ps1` で各環境へ配布します。プロジェクト直下の `.agents/` はローカル上書きとして Global より優先されます。
 
 ## 構成
 
 ```text
-agentcontrol/
+dotagents/
 ├─ .agents/            # rules/common/ · rules/commander/ · rules.json
 │                      # opencode.defaults.json · hooks/session-start.mjs
 │                      # skills/  (3 スキル)
@@ -16,7 +16,7 @@ agentcontrol/
 ## 使い方
 
 ```powershell
-git clone <REPO_URL> agentcontrol; cd agentcontrol
+git clone <REPO_URL> dotagents; cd dotagents
 .\scripts\sync.ps1      # 配布 (既存ファイルは *.bak に退避)
 .\scripts\validate.ps1  # 全チェック
 ```

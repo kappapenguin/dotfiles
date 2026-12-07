@@ -150,7 +150,10 @@ $hooksObject = $hooksState.Object
 if ($null -eq $hooksObject) { $hooksObject = [PSCustomObject]@{} }
 if ($hooksState.Error -eq '') {
     $hookCommand = 'node "' + $RepoRootSlash + '/.agents/hooks/session-start.mjs"'
-    $hooksObject | Add-Member -Force -NotePropertyName 'agentcontrol-session-start' -NotePropertyValue ([PSCustomObject]@{
+    if ($null -ne $hooksObject.PSObject.Properties['agentcontrol-session-start']) {
+        $hooksObject.PSObject.Properties.Remove('agentcontrol-session-start')
+    }
+    $hooksObject | Add-Member -Force -NotePropertyName 'dotagents-session-start' -NotePropertyValue ([PSCustomObject]@{
         SessionStart = @([PSCustomObject]@{ type = 'command'; command = $hookCommand; timeout = 5 })
     })
 }
@@ -202,8 +205,20 @@ if ($defaultsError -ne '') {
         foreach ($entry in @($opencodeObject.instructions)) {
             if ($null -eq $entry) { continue }
             $entryText = [string]$entry
-            if (($entryText -replace '\\', '/').StartsWith($rulesPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-            if (-not $instructions.Contains($entryText)) { $instructions.Add($entryText) }
+            $normalizedEntry = $entryText -replace '\\', '/'
+            if ($normalizedEntry.StartsWith($rulesPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (-not ($normalizedEntry -match '^https?://')) {
+                if ($normalizedEntry -match '(?:^|/)\.agents/rules/(?:common|commander)/[^/]+\.md$') {
+                    $resolvedEntry = $entryText
+                    if ($resolvedEntry.StartsWith('~/') -or $resolvedEntry.StartsWith('~\')) { $resolvedEntry = Join-Path $env:USERPROFILE $resolvedEntry.Substring(2) }
+                    if (-not (Test-Path -LiteralPath $resolvedEntry -PathType Leaf)) { continue }
+                }
+            }
+            $alreadyPresent = $false
+            foreach ($existingEntry in $instructions) {
+                if (($existingEntry -replace '\\', '/') -eq $normalizedEntry) { $alreadyPresent = $true; break }
+            }
+            if (-not $alreadyPresent) { $instructions.Add($entryText) }
         }
         foreach ($rulePath in $commonRulePaths) {
             if (-not $instructions.Contains($rulePath)) { $instructions.Add($rulePath) }

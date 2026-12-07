@@ -1,4 +1,4 @@
-# agentcontrol
+# dotagents
 
 Single source of truth for shared agent customizations under `.agents/`; never hand-edit generated global configs (`~/.gemini/config/{skills,rules,hooks}.json`, `opencode.jsonc`, junctions).
 

@@ -117,7 +117,8 @@ function Test-HooksGlobal {
     Assert-True (-not (Test-HasBom -Path $HooksPath)) 'Global hooks.json has no BOM'
     $hooks = Get-JsonContent -Path $HooksPath -Label 'Global hooks.json'
     if ($null -eq $hooks) { return }
-    $entry = $hooks.PSObject.Properties['agentcontrol-session-start']
+    $entry = $hooks.PSObject.Properties['dotagents-session-start']
+    Assert-True ($null -eq $hooks.PSObject.Properties['agentcontrol-session-start']) 'Global hooks.json has no legacy agentcontrol-session-start entry'
     $commands = @()
     if (($null -ne $entry) -and ($null -ne $entry.Value)) {
         foreach ($hook in @($entry.Value.SessionStart)) {
