@@ -1,6 +1,6 @@
 ---
 name: review-batch
-description: Runs token-efficient batch code and milestone reviews with a fresh OpenCode Flash reviewer before Orchestrator sign-off. Don't use for tiny single-line formatting checks or initial task planning.
+description: Batch code/milestone review via a fresh OpenCode Flash reviewer before Orchestrator sign-off. Don't use for tiny edits or planning.
 ---
 
 # Batch Review

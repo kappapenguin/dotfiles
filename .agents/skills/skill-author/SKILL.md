@@ -1,11 +1,11 @@
 ---
 name: skill-author
-description: Creates, updates, and validates cross-editor skills and rules inside agentcontrol/.agents/. Don't use for project-specific AGENTS.md scaffolding (use project-bootstrap instead).
+description: Adds, updates, and validates cross-editor rules and skills in agentcontrol/.agents/. Don't use for project AGENTS.md (use project-bootstrap).
 ---
 
 # Skill & Rule Authoring
 
-- **Minimalism (mandatory)**: never write knowledge Neon already knows (generic coding practices, textbook checklists, boilerplate templates). Keep only personal policies, exact IDs/commands/paths, and non-obvious constraints. Trim bloat on every update.
-- **Recursion guard**: `rules/common/` loads into OpenCode workers -> never put delegation/commander rules there; commander rules live only in `rules/commander/`.
+- **Minimalism**: pass the Neon knowledge test - keep only personal policies, exact IDs/commands/paths, and non-obvious constraints; trim bloat on every update.
+- **Recursion guard**: `rules/common/` loads into OpenCode workers, so never put delegation/commander rules there; commander rules live only in `rules/commander/`.
 - **Naming**: kebab-case `name` == folder name; include a negative trigger in `description`.
-- **Validate & sync**: run `.\scripts\validate.ps1` after every change. Re-run `.\scripts\sync.ps1` only when adding a new `rules/common/*.md` or setting up a new machine (existing rule edits and new skills reflect immediately).
+- **Validate & sync**: run `.\scripts\validate.ps1`; re-run `.\scripts\sync.ps1` only for a new `rules/common/*.md` or a fresh machine.

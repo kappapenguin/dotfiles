@@ -1,21 +1,13 @@
-# agentcontrol - repository maintenance
+# agentcontrol
 
-Single source of truth for shared rules and skills. Edit only `.agents/`; never hand-edit generated global configs (`~/.gemini/config/*.json`, `opencode.jsonc`, junctions).
+Single source of truth for shared agent rules and skills; `.agents/` is the only edit target.
 
-## Minimalism
+## Rules
 
-Never write general knowledge Neon already knows. Record only personal policies, exact IDs/commands, and non-obvious constraints.
-
-## Rule boundary
-
-- `rules/common/`: every agent, including OpenCode workers — no delegation or commander policy.
-- `rules/commander/`: Orchestrator-only; never added to OpenCode `instructions`.
+- Edit only `.agents/`; never hand-edit generated global configs (`~/.gemini/config/*.json`, `opencode.jsonc`, junctions).
+- `rules/common/`: all agents, no delegation/commander policy. `rules/commander/`: Orchestrator-only, never in OpenCode `instructions`.
+- Zero machine-local paths or usernames; use `~`, `<REPO>`, or relative paths.
 
 ## Commands
 
 `.\scripts\validate.ps1`; `.\scripts\sync.ps1` (`-CheckOnly` dry report, `-SkipClaude` no Claude junction).
-
-## Encoding and portability
-
-- `.ps1` = UTF-8 **with** BOM; `.md`/`.json`/`.jsonc`/`.gitignore` = UTF-8 **without** BOM.
-- Zero machine-local paths or usernames; use `~`, `<REPO>`, or relative paths.

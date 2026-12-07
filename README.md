@@ -1,23 +1,16 @@
 # agentcontrol
 
-エージェント用ルールとスキルの **Single Source of Truth**。`.agents/` を編集し `scripts/sync.ps1` で各環境へ配線します。
-
-## Global と Local
-
-| 層 | 場所 | 役割 |
-| --- | --- | --- |
-| Global | このリポジトリの `.agents/` | 全プロジェクト共通の正本。編集対象はここだけ。 |
-| Local | 各プロジェクト直下の `.agents/` | プロジェクト固有の上書き。Global より優先。 |
+エージェント用ルールとスキルの **Single Source of Truth**。`.agents/` を編集し `scripts/sync.ps1` で各環境へ配布します。プロジェクト直下の `.agents/` はローカル上書きとして Global より優先されます。
 
 ## 構成
 
 ```text
 agentcontrol/
 ├─ .agents/
-│  ├─ rules/common/ ・ rules/commander/
+│  ├─ rules/common/ · rules/commander/
 │  ├─ rules.json
 │  └─ skills/            # 5 スキル
-├─ scripts/              # sync.ps1, validate.ps1
+├─ scripts/              # _common.ps1, sync.ps1, validate.ps1
 ├─ AGENTS.md
 ├─ README.md
 └─ .gitignore
@@ -30,29 +23,27 @@ git clone <REPO_URL> agentcontrol
 cd agentcontrol
 .\scripts\sync.ps1
 .\scripts\validate.ps1
-# .\scripts\sync.ps1 -CheckOnly  (dry run)
 ```
 
-## sync.ps1 の配線
+## sync.ps1 の配布先
 
 | 対象 | 内容 |
 | --- | --- |
 | Antigravity | `~/.gemini/config/skills.json` / `rules.json` に `.agents/skills`、`rules/common`、`rules/commander` を登録 |
-| 汎用 | `~/.agents/skills` を `<REPO>/.agents/skills` への junction に (OpenCode / VS Code / Cursor / Codex) |
-| Claude | `~/.claude/skills` を同 junction に (`-SkipClaude` で省略) |
+| 共通 | `~/.agents/skills` に `<REPO>/.agents/skills` への junction を作成 (OpenCode / VS Code / Cursor / Codex) |
+| Claude | `~/.claude/skills` に junction を作成 (`-SkipClaude` で省略) |
 | OpenCode | `~/.config/opencode/opencode.jsonc` の `instructions` に `rules/common/*.md` のみ追加 |
 
-`rules/commander/` は Antigravity 専用で、OpenCode の `instructions` には絶対に入れません (worker の再帰委譲を防ぐ)。
+`-CheckOnly` で書き込みなしの差分レポート。`rules/commander/` は Antigravity 専用で、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
 
 ## ルールとスキル
 
 | パス / スキル | 役割 |
 | --- | --- |
-| `rules/common/env-and-safety.md` | 日本語応答、BOM 規約、HANDOFF.md、エスカレーション、最小化 |
-| `rules/commander/opencode-delegation.md` | Orchestrator と OpenCode Flash の重要度ベース分業 |
+| `rules/common/env-and-safety.md` | 日本語応答、BOM 規約、HANDOFF.md、エスカレーション、最小主義 |
+| `rules/commander/opencode-delegation.md` | Orchestrator と OpenCode Flash の重要度ベース分担 |
 | `delegate-opencode` | OpenCode Flash への委譲 (T3 Code / CLI) |
-| `review-batch` | 新規 Flash レビューワーによるバッチレビュー |
-| `handoff` | `HANDOFF.md` の読み書き |
+| `review-batch` | 新規 Flash レビュアーによるバッチレビュー |
+| `handoff` | スレッド/エディター間の引継ぎ (`HANDOFF.md`・T3 スレッド復元) |
 | `project-bootstrap` | プロジェクト用 `AGENTS.md` の最小生成 |
 | `skill-author` | スキル / ルールの作成・更新・検証 |
-

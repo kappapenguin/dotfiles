@@ -1,6 +1,6 @@
 ---
 name: project-bootstrap
-description: Bootstraps a lean project-specific AGENTS.md assuming global workflow rules already exist. Don't use to edit global skills in agentcontrol (use skill-author instead).
+description: Generates a minimal project AGENTS.md assuming global rules exist. Don't use to edit agentcontrol (use skill-author).
 ---
 
 # Project Bootstrap

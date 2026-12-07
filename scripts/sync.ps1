@@ -23,6 +23,8 @@ if ($Help) {
     exit 0
 }
 
+. (Join-Path $PSScriptRoot '_common.ps1')
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $RepoRootSlash = $RepoRoot -replace '\\', '/'
 $results = @()
@@ -42,15 +44,6 @@ function New-Result {
     }
 }
 
-function Write-Utf8NoBom {
-    param(
-        [string]$Path,
-        [string]$Text
-    )
-    $encoding = New-Object System.Text.UTF8Encoding $false
-    [System.IO.File]::WriteAllText($Path, $Text, $encoding)
-}
-
 function Test-JsonEquivalent {
     param(
         [string]$ExistingText,
@@ -67,46 +60,6 @@ function Test-JsonEquivalent {
     }
 }
 
-function Get-NormalizedPath {
-    param([string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        return ''
-    }
-    $normalized = $Path
-    if ($normalized.StartsWith('\\?\UNC\')) {
-        $normalized = '\\' + $normalized.Substring(8)
-    } elseif ($normalized.StartsWith('\\?\')) {
-        $normalized = $normalized.Substring(4)
-    }
-    try {
-        $normalized = [System.IO.Path]::GetFullPath($normalized)
-    } catch {
-    }
-    return $normalized.TrimEnd([char]'\', [char]'/')
-}
-
-function Get-LinkTargetPath {
-    param([System.IO.FileSystemInfo]$Item)
-    $target = $Item.Target
-    if ($null -eq $target) {
-        return ''
-    }
-    if ($target -is [System.Array]) {
-        if ($target.Count -eq 0) {
-            return ''
-        }
-        $target = $target[0]
-    }
-    $targetText = [string]$target
-    if ([string]::IsNullOrWhiteSpace($targetText)) {
-        return ''
-    }
-    if (-not [System.IO.Path]::IsPathRooted($targetText)) {
-        $targetText = Join-Path (Split-Path -Parent $Item.FullName) $targetText
-    }
-    return Get-NormalizedPath -Path $targetText
-}
-
 function Sync-JsonFile {
     param(
         [string]$Component,
@@ -116,12 +69,18 @@ function Sync-JsonFile {
     )
     $exists = Test-Path -LiteralPath $Path -PathType Leaf
     if ($exists) {
-        $existingText = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
-        if (Test-JsonEquivalent -ExistingText $existingText -DesiredText $DesiredText) {
+        $existingText = Read-Utf8Text -Path $Path
+        $equivalent = Test-JsonEquivalent -ExistingText $existingText -DesiredText $DesiredText
+        $hasBom = Test-HasBom -Path $Path
+        if ($equivalent -and (-not $hasBom)) {
             return New-Result -Component $Component -Target $Path -Status '[OK]' -Detail 'Content matches'
         }
         if ($CheckOnly) {
-            return New-Result -Component $Component -Target $Path -Status '[PENDING]' -Detail 'Content differs'
+            $detail = 'Content differs'
+            if ($hasBom) {
+                $detail = 'Unexpected BOM'
+            }
+            return New-Result -Component $Component -Target $Path -Status '[PENDING]' -Detail $detail
         }
         Copy-Item -LiteralPath $Path -Destination ($Path + '.bak') -Force
     } elseif ($CheckOnly) {
@@ -188,115 +147,6 @@ function Sync-Link {
     } catch {
         return New-Result -Component $Component -Target $LinkPath -Status '[ERROR]' -Detail ("Failed to replace junction: " + $_.Exception.Message)
     }
-}
-
-function Remove-JsoncExtras {
-    param([string]$Text)
-    if ([string]::IsNullOrEmpty($Text)) {
-        return ''
-    }
-
-    $builder = New-Object System.Text.StringBuilder
-    $inString = $false
-    $escaped = $false
-    $length = $Text.Length
-    $i = 0
-
-    while ($i -lt $length) {
-        $character = $Text[$i]
-
-        if ($inString) {
-            [void]$builder.Append($character)
-            if ($escaped) {
-                $escaped = $false
-            } elseif ($character -eq [char]'\') {
-                $escaped = $true
-            } elseif ($character -eq [char]'"') {
-                $inString = $false
-            }
-            $i = $i + 1
-            continue
-        }
-
-        if ($character -eq [char]'"') {
-            $inString = $true
-            [void]$builder.Append($character)
-            $i = $i + 1
-            continue
-        }
-
-        if (($character -eq [char]'/') -and (($i + 1) -lt $length) -and ($Text[$i + 1] -eq [char]'/')) {
-            $i = $i + 2
-            while (($i -lt $length) -and ($Text[$i] -ne "`n") -and ($Text[$i] -ne "`r")) {
-                $i = $i + 1
-            }
-            continue
-        }
-
-        if (($character -eq [char]'/') -and (($i + 1) -lt $length) -and ($Text[$i + 1] -eq [char]'*')) {
-            $i = $i + 2
-            while (($i -lt ($length - 1)) -and -not (($Text[$i] -eq [char]'*') -and ($Text[$i + 1] -eq [char]'/'))) {
-                $i = $i + 1
-            }
-            if ($i -lt $length) {
-                $i = $i + 2
-            } else {
-                $i = $length
-            }
-            continue
-        }
-
-        [void]$builder.Append($character)
-        $i = $i + 1
-    }
-
-    $withoutComments = $builder.ToString()
-
-    $commaBuilder = New-Object System.Text.StringBuilder
-    $inString = $false
-    $escaped = $false
-    $length = $withoutComments.Length
-    $j = 0
-
-    while ($j -lt $length) {
-        $character = $withoutComments[$j]
-
-        if ($inString) {
-            [void]$commaBuilder.Append($character)
-            if ($escaped) {
-                $escaped = $false
-            } elseif ($character -eq [char]'\') {
-                $escaped = $true
-            } elseif ($character -eq [char]'"') {
-                $inString = $false
-            }
-            $j = $j + 1
-            continue
-        }
-
-        if ($character -eq [char]'"') {
-            $inString = $true
-            [void]$commaBuilder.Append($character)
-            $j = $j + 1
-            continue
-        }
-
-        if ($character -eq [char]',') {
-            $lookahead = $j + 1
-            while (($lookahead -lt $length) -and [char]::IsWhiteSpace($withoutComments[$lookahead])) {
-                $lookahead = $lookahead + 1
-            }
-            if (($lookahead -lt $length) -and (($withoutComments[$lookahead] -eq [char]'}') -or ($withoutComments[$lookahead] -eq [char]']'))) {
-                $j = $j + 1
-                continue
-            }
-        }
-
-        [void]$commaBuilder.Append($character)
-        $j = $j + 1
-    }
-
-    return $commaBuilder.ToString()
 }
 
 # ---------------------------------------------------------------------------
@@ -382,13 +232,15 @@ $opencodePath = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
 $opencodeExists = Test-Path -LiteralPath $opencodePath -PathType Leaf
 $rawOpencodeText = ''
 $opencodeObject = $null
+$existingCompressed = ''
 $parseError = ''
 
 if ($opencodeExists) {
     try {
-        $rawOpencodeText = [System.IO.File]::ReadAllText($opencodePath, [System.Text.Encoding]::UTF8)
+        $rawOpencodeText = Read-Utf8Text -Path $opencodePath
         $cleanOpencodeText = Remove-JsoncExtras -Text $rawOpencodeText
         $opencodeObject = $cleanOpencodeText | ConvertFrom-Json
+        $existingCompressed = ($opencodeObject | ConvertTo-Json -Depth 20 -Compress)
     } catch {
         $parseError = $_.Exception.Message
     }
@@ -444,16 +296,10 @@ if ($parseError -ne '') {
 
 if ($null -ne $newOpencodeText) {
     $unchanged = $false
-    if ($opencodeExists) {
-        try {
-            $existingObject = (Remove-JsoncExtras -Text $rawOpencodeText) | ConvertFrom-Json
-            $existingCompressed = $existingObject | ConvertTo-Json -Depth 20 -Compress
-            $newCompressed = $opencodeObject | ConvertTo-Json -Depth 20 -Compress
-            if ($existingCompressed -eq $newCompressed) {
-                $unchanged = $true
-            }
-        } catch {
-            $unchanged = $false
+    if ($opencodeExists -and ($existingCompressed -ne '')) {
+        $newCompressed = $opencodeObject | ConvertTo-Json -Depth 20 -Compress
+        if (($existingCompressed -eq $newCompressed) -and (-not (Test-HasBom -Path $opencodePath))) {
+            $unchanged = $true
         }
     }
 
