@@ -24,10 +24,10 @@ dotagents/
 
 | 対象 | 内容 |
 | --- | --- |
-| Antigravity | `~/.gemini/config/skills.json` / `rules.json` に加え、`hooks.json` の `SessionStart` で Git 状態と `HANDOFF.md` を 0 ターンで自動注入 |
+| Antigravity | `~/.gemini/GEMINI.md` へ `always_on` ルールを管理ブロックとして同期し、`~/.gemini/config/skills.json`・`hooks.json`（条件付きルールがある場合は `rules.json` も）を生成して `SessionStart` で Git 状態と `HANDOFF.md` を 0 ターン注入 |
 | 共通 | `~/.agents/skills` に `<REPO>/dotagents/.agents/skills` へのリンクを作成 (OpenCode / VS Code / Cursor / Codex) |
 | Claude | `~/.claude/skills` にリンクを作成 (`--skip-claude` で省略) |
-| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` に `rules/common/*.md` の `instructions`、既定の model / `tool_output` / `agents`、`delegate-opencode` と `review-batch` の非表示 (`policies`) をマージ |
+| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` に `rules/common/*.md` の `instructions`、既定の `model` / `formatter` / `tool_output` / `agents`、`delegate-opencode` と `review-batch` の非表示 (`policies`) をマージ |
 
 `./setup --check` で書き込みなしの差分レポート。`rules/commander/` は Antigravity 専用で、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
 

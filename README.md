@@ -12,7 +12,9 @@ dotfiles/
 ├─ setup.cmd    # Windows (PowerShell/cmd) から ./setup (.\setup) で呼ぶランチャー
 ├─ dotagents/   # AI エージェント共通ルール・スキル・フック・OpenCode 既定設定
 ├─ nvim/        # LazyVim ベースの Neovim 設定
-└─ .githooks/   # git pull (merge / rebase) 後に保存済みモジュールを自動再同期
+├─ tests/       # setup.py 単体・E2E テスト
+├─ .githooks/   # git pull (merge / rebase) 後に保存済みモジュールを自動再同期
+└─ .github/     # クロスプラットフォーム CI ワークフロー
 ```
 
 ## 前提条件と 1 コマンドセットアップ
@@ -31,19 +33,19 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 
 | モジュール | 配布先 (Windows) | 配布先 (Linux / macOS) | 詳細 |
 | --- | --- | --- | --- |
-| `dotagents` | `~/.gemini/config/*.json`, `~/.agents/skills`, `~/.claude/skills`, `~/.config/opencode/opencode.jsonc` | 左記同（OpenCode は `${XDG_CONFIG_HOME:-~/.config}`） | [dotagents/README.md](dotagents/README.md) |
-| `nvim` | `%LOCALAPPDATA%\nvim` (Junction) | `${XDG_CONFIG_HOME:-~/.config}/nvim` (Symlink) | — |
+| `dotagents` | `~/.gemini/GEMINI.md`, `~/.gemini/config/*.json`, `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` | 左記同 | [dotagents/README.md](dotagents/README.md) |
+| `nvim` | `${XDG_CONFIG_HOME:-%LOCALAPPDATA%}/nvim` (Junction) | `${XDG_CONFIG_HOME:-~/.config}/nvim` (Symlink) | [nvim/README.md](nvim/README.md) |
 
 ```bash
 ./setup                          # 対話選択 (番号トグル / a=全選択 / n=解除 / Enter=適用)
 ./setup --all                    # 全モジュール一括適用 (-a)
 ./setup nvim                     # 指定モジュールのみ適用 (複数可: ./setup dotagents nvim)
 ./setup --modules dotagents,nvim # カンマ区切り指定 (-m)
-./setup --check                  # 変更なしの状態確認
+./setup --check                  # 変更なしの状態確認 (未反映・エラー時は非0終了)
 ./setup --update                 # git pull --ff-only + 保存済みモジュールを再同期 (-u)
 ./setup --validate               # 静的・環境リンクの一括検証 (--skip-global でローカルのみ)
 ./setup --skip-claude            # ~/.claude/skills リンクを省略 (--no-skip-claude で解除)
-./setup --skip-hook              # git core.hooksPath の自動設定をスキップ (--no-skip-hook で解除)
+./setup --skip-hook              # git core.hooksPath の設定をスキップ (設定済みの .githooks も解除)
 ```
 
 指定モジュールのみの適用は保存済みの選択へマージされ、`--all` または対話選択では全選択がそのまま保存されます。

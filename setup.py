@@ -24,6 +24,8 @@ REPO_ROOT = Path(__file__).resolve().parent
 STATE_FILE = REPO_ROOT / ".dotfiles-state.json"
 
 VALID_TRIGGERS = {"always_on", "glob", "model_decision", "manual"}
+GEMINI_MD_START = "<!-- dotagents:start (managed by dotfiles/setup.py; do not edit inside) -->"
+GEMINI_MD_END = "<!-- dotagents:end -->"
 EXEC_TARGETS = (
     "setup",
     "setup.py",
@@ -42,12 +44,15 @@ RULE_PATH_RE = re.compile(r"(?:^|/)\.agents/rules/(?:common|commander)/[^/]+\.md
 GEMINI_RULE_OR_SKILL_RE = re.compile(r"(?:^|/)\.agents/(?:skills|rules/(?:common|commander))/?$")
 README_SKILL_ROW_RE = re.compile(r"(?m)^\|\s*`([a-z0-9]+(?:-[a-z0-9]+)*)`\s*\|")
 COMMON_FORBIDDEN_RE = re.compile(r"(delegate_task|opencode-delegation|providerInstanceId)")
-PORTABILITY_PATH_RE = re.compile(r"(?:[A-Za-z]:[/\\]+Users[/\\]+[^\s/\\`\"'<>]+|/(?:home|Users)/[^\s/\\`\"'<>]+)")
+PORTABILITY_PATH_RE = re.compile(
+    r"(?:(?i:[A-Za-z]:[/\\]+Users[/\\]+[^\s/\\`\"'<>]+)|(?<![A-Za-z0-9._~:/-])/(?:home|Users)/[^\s/\\`\"'<>]+)"
+)
 SECRET_PATTERNS = (
-    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"sk-[A-Za-z0-9]{20,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|ant-[a-z0-9]+)-)?[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
 )
 
@@ -66,14 +71,17 @@ def get_xdg_config_dir(home: Path) -> Path:
 
 
 def get_nvim_link_path(home: Path):
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "nvim"
     if IS_WINDOWS:
         local = os.environ.get("LOCALAPPDATA", "").strip()
         return (Path(local) / "nvim") if local else None
-    return get_xdg_config_dir(home) / "nvim"
+    return home / ".config" / "nvim"
 
 
 def get_opencode_config_path(home: Path) -> Path:
-    return (home / ".config" if IS_WINDOWS else get_xdg_config_dir(home)) / "opencode" / "opencode.jsonc"
+    return get_xdg_config_dir(home) / "opencode" / "opencode.jsonc"
 
 
 def to_slash(path) -> str:
@@ -88,7 +96,7 @@ def strip_win_prefix(s: str) -> str:
 
 def normalize_path(path) -> str:
     s = strip_win_prefix(str(path))
-    return os.path.normcase(os.path.normpath(os.path.abspath(s))) if IS_WINDOWS else os.path.realpath(s)
+    return os.path.normcase(os.path.realpath(s)) if IS_WINDOWS else os.path.realpath(s)
 
 
 def is_subpath(child: Path, parent: Path) -> bool:
@@ -125,6 +133,8 @@ def read_utf8(path: Path) -> str:
 
 
 def write_utf8_no_bom(path: Path, text: str):
+    if os.path.islink(path):
+        path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
     try:
@@ -203,6 +213,25 @@ def get_json_state(path: Path) -> dict:
     return state
 
 
+def _write_managed_file(
+    component: str,
+    path: Path,
+    exists: bool,
+    text: str,
+    create_detail: str,
+    update_detail: str,
+    error_prefix: str,
+):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bak_path = backup_file_copy(path) if exists else None
+        write_utf8_no_bom(path, text)
+        detail = f"{update_detail} ({bak_path.name})" if bak_path is not None else create_detail
+        return (component, str(path), "[UPDATED]", detail)
+    except Exception as exc:
+        return (component, str(path), "[ERROR]", f"{error_prefix}: {exc}")
+
+
 def sync_json_object(
     component: str,
     path: Path,
@@ -225,15 +254,37 @@ def sync_json_object(
         return (component, str(path), "[PENDING]", "File missing")
 
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        bak_path = backup_file_copy(path) if exists else None
         text = json.dumps(desired, indent=2, ensure_ascii=False) + "\n"
         json.loads(text)
-        write_utf8_no_bom(path, text)
-        detail = f"{update_detail} ({bak_path.name})" if bak_path is not None else create_detail
-        return (component, str(path), "[UPDATED]", detail)
     except Exception as exc:
         return (component, str(path), "[ERROR]", f"Failed to write JSON: {exc}")
+    return _write_managed_file(component, path, exists, text, create_detail, update_detail, "Failed to write JSON")
+
+
+def sync_text_file(
+    component: str,
+    path: Path,
+    desired_text: str,
+    check_only: bool,
+    ok_detail: str = "Content matches",
+    create_detail: str = "Written (UTF-8, no BOM)",
+    update_detail: str = "Written (UTF-8, no BOM)",
+):
+    exists = path.is_file()
+    if exists:
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return (component, str(path), "[ERROR]", f"Cannot read existing file: {exc}")
+        file_has_bom = raw.startswith(b"\xef\xbb\xbf")
+        if (not file_has_bom) and raw == desired_text.encode("utf-8"):
+            return (component, str(path), "[OK]", ok_detail)
+        if check_only:
+            return (component, str(path), "[PENDING]", "Unexpected BOM" if file_has_bom else "Content differs")
+    elif check_only:
+        return (component, str(path), "[PENDING]", "File missing")
+
+    return _write_managed_file(component, path, exists, desired_text, create_detail, update_detail, "Failed to write file")
 
 
 # --- Cross-platform link / junction helpers ---
@@ -275,7 +326,13 @@ def create_dir_link(target: Path, link_path: Path):
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if IS_WINDOWS:
         import _winapi
-        _winapi.CreateJunction(str(target), str(link_path))
+        try:
+            _winapi.CreateJunction(str(target), str(link_path))
+        except OSError as j_exc:
+            try:
+                os.symlink(str(target), str(link_path), target_is_directory=True)
+            except OSError:
+                raise j_exc
     else:
         os.symlink(str(target), str(link_path))
 
@@ -340,10 +397,23 @@ def sync_link(component: str, link_path: Path, target_path: Path, check_only: bo
     if check_only:
         return (component, str(link_path), "[PENDING]", f"{kind} points elsewhere: {current}" if current else f"{kind} points elsewhere")
     try:
+        old_raw = os.readlink(link_path)
+    except OSError:
+        old_raw = ""
+    try:
         remove_link(link_path)
         create_dir_link(target_path, link_path)
         return (component, str(link_path), "[UPDATED]", f"{kind} -> {target_path}")
     except OSError as exc:
+        if old_raw and not os.path.lexists(link_path):
+            try:
+                if IS_WINDOWS:
+                    create_dir_link(Path(strip_win_prefix(old_raw)), link_path)
+                else:
+                    os.symlink(old_raw, str(link_path))
+                return (component, str(link_path), "[ERROR]", f"Failed to replace {kind.lower()} (original link restored): {exc}")
+            except OSError as rb_exc:
+                return (component, str(link_path), "[ERROR]", f"Failed to replace {kind.lower()} and rollback failed: {exc}; rollback: {rb_exc}")
         return (component, str(link_path), "[ERROR]", f"Failed to replace {kind.lower()}: {exc}")
 
 
@@ -365,10 +435,12 @@ def _merge_opencode_config(oc_desired: dict, defaults: dict, dot_slash: str, com
         if (not re.match(r"^https?://", norm)) and RULE_PATH_RE.search(norm):
             if "/rules/commander/" in norm_low:
                 continue
-            if "/rules/common/" in norm_low and key_fn(Path(norm).name) in common_basenames:
+            is_abs_or_home = entry_text.startswith(("~/", "~\\")) or os.path.isabs(entry_text)
+            if is_abs_or_home and "/rules/common/" in norm_low and key_fn(Path(norm).name) in common_basenames:
                 continue
-            if not resolve_user_path(entry_text, home).is_file():
-                continue
+            if is_abs_or_home and (not any(ch in entry_text for ch in ("*", "?", "["))):
+                if not resolve_user_path(entry_text, home).is_file():
+                    continue
         ekey = key_fn(norm)
         if ekey not in seen:
             instructions.append(entry_text)
@@ -389,20 +461,87 @@ def _merge_opencode_config(oc_desired: dict, defaults: dict, dot_slash: str, com
         agents[k] = copy.deepcopy(v)
     oc_desired["agents"] = agents
 
-    policies, policy_idx = [], {}
-    for overwrite, src_list in ((False, oc_desired.get("policies")), (True, defaults.get("policies"))):
-        for p in (src_list if isinstance(src_list, list) else []):
-            if not isinstance(p, dict):
-                continue
-            sig = (str(p.get("action", "")), str(p.get("resource", "")))
-            if sig in policy_idx:
-                if overwrite:
-                    policies[policy_idx[sig]] = copy.deepcopy(p)
-            else:
-                policy_idx[sig] = len(policies)
-                policies.append(copy.deepcopy(p))
-    oc_desired["policies"] = policies
+    default_policies = [
+        copy.deepcopy(p)
+        for p in (defaults.get("policies") if isinstance(defaults.get("policies"), list) else [])
+        if isinstance(p, dict)
+    ]
+    default_sigs = {(str(p.get("action", "")), str(p.get("resource", ""))) for p in default_policies}
+    user_policies, user_idx = [], {}
+    for p in (oc_desired.get("policies") if isinstance(oc_desired.get("policies"), list) else []):
+        if not isinstance(p, dict):
+            continue
+        sig = (str(p.get("action", "")), str(p.get("resource", "")))
+        if sig in default_sigs:
+            continue
+        if sig in user_idx:
+            user_policies[user_idx[sig]] = None
+        user_idx[sig] = len(user_policies)
+        user_policies.append(copy.deepcopy(p))
+    oc_desired["policies"] = [p for p in user_policies if p is not None] + default_policies
     return oc_desired
+
+
+def strip_frontmatter(text: str) -> str:
+    return FRONTMATTER_RE.sub("", text.replace("\r\n", "\n"), count=1).strip()
+
+
+def load_dotagents_rules(dot_root: Path):
+    rule_dirs, err = load_dotagents_rule_dirs(dot_root)
+    if err:
+        return [], [], err
+    agents_dir = dot_root / ".agents"
+    always_on_rules, conditional_entries = [], []
+    for dir_slash in rule_dirs:
+        rdir = Path(dir_slash)
+        cond_files = []
+        for rfile in sorted([p for p in rdir.iterdir() if p.is_file() and p.suffix == ".md"], key=lambda p: p.name):
+            try:
+                rtext = read_utf8(rfile)
+            except (OSError, UnicodeDecodeError) as exc:
+                return [], [], f"Cannot read {to_slash(rfile)}: {exc}"
+            fm = parse_frontmatter(rtext)
+            if fm is None:
+                return [], [], f"Missing YAML frontmatter in {to_slash(rfile)}"
+            trigger = get_frontmatter_value(fm, "trigger")
+            if trigger not in VALID_TRIGGERS:
+                return [], [], f"Invalid trigger '{trigger}' in {to_slash(rfile)}"
+            if trigger == "always_on":
+                rel_base = agents_dir if is_subpath(rfile, agents_dir) else dot_root
+                rel_label = to_slash(rfile.relative_to(rel_base))
+                body = strip_frontmatter(rtext)
+                if body:
+                    always_on_rules.append((rel_label, body))
+            else:
+                cond_files.append(rfile.name)
+        if cond_files:
+            conditional_entries.append({"path": dir_slash, "include_only": cond_files})
+    return always_on_rules, conditional_entries, ""
+
+
+def _render_gemini_md_block(always_on_rules: list) -> str:
+    sections = "\n\n".join(f"<!-- source: {rel} -->\n{body}" for rel, body in always_on_rules)
+    return f"{GEMINI_MD_START}\n{sections}\n{GEMINI_MD_END}" if sections else f"{GEMINI_MD_START}\n{GEMINI_MD_END}"
+
+
+def _merge_gemini_md(existing_text, block: str):
+    if existing_text is None:
+        return block + "\n", ""
+    norm = existing_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not norm.strip():
+        return block + "\n", ""
+    start_count = norm.count(GEMINI_MD_START)
+    end_count = norm.count(GEMINI_MD_END)
+    if start_count > 1 or end_count > 1 or start_count != end_count:
+        return "", "Malformed dotagents managed block markers in GEMINI.md"
+    if start_count == 1:
+        start_idx = norm.index(GEMINI_MD_START)
+        end_idx = norm.index(GEMINI_MD_END)
+        if end_idx < start_idx:
+            return "", "Malformed dotagents managed block markers in GEMINI.md"
+        merged = norm[:start_idx] + block + norm[end_idx + len(GEMINI_MD_END):]
+        return (merged if merged.endswith("\n") else merged + "\n"), ""
+    return norm.rstrip() + "\n\n" + block + "\n", ""
 
 
 def load_dotagents_rule_dirs(dot_root: Path):
@@ -435,7 +574,17 @@ def _merge_gemini_entries(existing_obj, desired_paths: list, dot_slash: str, hom
     existing_entries = base.get("entries") if isinstance(base.get("entries"), list) else []
     key_fn = (lambda p: to_slash(p).lower()) if IS_WINDOWS else to_slash
     managed_prefix = key_fn(dot_slash) + "/.agents/"
-    desired_keys = {key_fn(p) for p in desired_paths}
+
+    desired_specs = []
+    for item in desired_paths:
+        if isinstance(item, dict):
+            spec = copy.deepcopy(item)
+            spec["path"] = to_slash(spec.get("path", ""))
+        else:
+            spec = {"path": to_slash(item)}
+        if spec["path"]:
+            desired_specs.append(spec)
+    desired_keys = {key_fn(spec["path"]) for spec in desired_specs}
 
     kept, seen = [], set()
     existing_by_key = {}
@@ -455,17 +604,18 @@ def _merge_gemini_entries(existing_obj, desired_paths: list, dot_slash: str, hom
         if np.startswith(managed_prefix):
             continue
         if GEMINI_RULE_OR_SKILL_RE.search(norm_p):
-            if not resolve_user_path(raw_p, home).exists():
+            if (raw_p.startswith(("~/", "~\\")) or os.path.isabs(raw_p)) and not resolve_user_path(raw_p, home).exists():
                 continue
         if np not in seen:
             kept.append(copy.deepcopy(entry))
             seen.add(np)
 
-    for p in desired_paths:
-        np = key_fn(p)
+    for spec in desired_specs:
+        np = key_fn(spec["path"])
         if np not in seen:
             ent = copy.deepcopy(existing_by_key.get(np, {}))
-            ent["path"] = p
+            for k, v in spec.items():
+                ent[k] = copy.deepcopy(v)
             kept.append(ent)
             seen.add(np)
 
@@ -491,12 +641,38 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
 
     _sync_gemini("Antigravity skills.json", gemini_dir / "skills.json", [to_slash(skills_target)])
 
+    gemini_md = home / ".gemini" / "GEMINI.md"
     rules_cfg = gemini_dir / "rules.json"
-    rule_dirs, rule_err = load_dotagents_rule_dirs(dot_root)
+    always_on_rules, conditional_entries, rule_err = load_dotagents_rules(dot_root)
     if rule_err:
+        rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", rule_err))
         rows.append(("Antigravity rules.json", str(rules_cfg), "[ERROR]", rule_err))
     else:
-        _sync_gemini("Antigravity rules.json", rules_cfg, rule_dirs)
+        existing_md, read_md_err = None, ""
+        if gemini_md.is_file():
+            try:
+                existing_md = gemini_md.read_bytes().decode("utf-8-sig")
+            except Exception as exc:
+                read_md_err = f"Cannot read {gemini_md}: {exc}"
+        if read_md_err:
+            rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", read_md_err))
+        else:
+            merged_md, merge_err = _merge_gemini_md(existing_md, _render_gemini_md_block(always_on_rules))
+            if merge_err:
+                rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", merge_err))
+            else:
+                rows.append(sync_text_file(
+                    "Antigravity GEMINI.md", gemini_md, merged_md, check_only,
+                    ok_detail="Managed rules block matches",
+                    create_detail="Created with dotagents always_on rules",
+                    update_detail="Updated dotagents always_on rules",
+                ))
+        if conditional_entries:
+            _sync_gemini("Antigravity rules.json", rules_cfg, conditional_entries)
+        elif rules_cfg.is_file():
+            _sync_gemini("Antigravity rules.json", rules_cfg, [])
+        else:
+            rows.append(("Antigravity rules.json", str(rules_cfg), "[OK]", "Not needed (all rules in GEMINI.md)"))
 
     hooks_json = gemini_dir / "hooks.json"
     hooks_state = get_json_state(hooks_json)
@@ -559,33 +735,72 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
     dot_root = REPO_ROOT / "dotagents"
     dot_slash = to_slash(dot_root)
     exp_skills = f"{dot_slash}/.agents/skills"
-    exp_common = f"{dot_slash}/.agents/rules/common"
-    exp_rule_dirs, rule_err = load_dotagents_rule_dirs(dot_root)
-    assert_true(not rule_err, f"Local rules.json resolves cleanly ({rule_err})" if rule_err else "Local rules.json resolves cleanly")
+    always_on_rules, conditional_entries, rule_err = load_dotagents_rules(dot_root)
+    assert_true(not rule_err, f"Local rules resolve cleanly ({rule_err})" if rule_err else "Local rules resolve cleanly")
 
-    for fname, wanted in (("skills.json", [exp_skills]), ("rules.json", exp_rule_dirs)):
-        fpath = home / ".gemini" / "config" / fname
-        assert_true(fpath.is_file(), f"Global {fname} exists")
-        if fpath.is_file():
-            assert_true(not has_bom(fpath), f"Global {fname} has no BOM")
-            st = get_json_state(fpath)
-            assert_true(not st["error"], f"Global {fname} parses as JSON")
-            if st["obj"] is not None:
-                paths = [to_slash((e or {}).get("path", "")) for e in (st["obj"].get("entries") or []) if isinstance(e, dict)]
-                for w in wanted:
-                    assert_true(w in paths, f"Global {fname} references {w}")
+    gemini_md = home / ".gemini" / "GEMINI.md"
+    assert_true(gemini_md.is_file(), "Global GEMINI.md exists")
+    if gemini_md.is_file():
+        raw_md = gemini_md.read_bytes()
+        assert_true(not raw_md.startswith(b"\xef\xbb\xbf"), "Global GEMINI.md has no BOM")
+        assert_true(b"\r" not in raw_md, "Global GEMINI.md uses LF line endings")
+        if not rule_err:
+            expected_block = _render_gemini_md_block(always_on_rules)
+            assert_true(
+                expected_block in raw_md.decode("utf-8-sig", errors="replace"),
+                "Global GEMINI.md contains current dotagents always_on block",
+            )
 
-    hooks_path = home / ".gemini" / "config" / "hooks.json"
-    assert_true(hooks_path.is_file(), "Global hooks.json exists")
-    if hooks_path.is_file():
-        assert_true(not has_bom(hooks_path), "Global hooks.json has no BOM")
-        hst = get_json_state(hooks_path)
-        if hst["obj"] is not None:
-            assert_true("agentcontrol-session-start" not in hst["obj"], "Global hooks.json has no legacy agentcontrol-session-start entry")
-            sess = (hst["obj"].get("dotagents-session-start") or {}).get("SessionStart") or []
-            cmds = [to_slash(h.get("command", "")) for h in sess if isinstance(h, dict)]
-            assert_true(len(cmds) > 0, "Global hooks.json SessionStart has an entry")
-            assert_true(any(f"{dot_slash}/.agents/hooks/session-start.mjs" in c for c in cmds), "Global hooks.json SessionStart references the hook script")
+    def _validate_json_file(label: str, path: Path, require_exists: bool = True):
+        exists = path.is_file()
+        if require_exists:
+            assert_true(exists, f"{label} exists")
+        if not exists:
+            return None
+        assert_true(not has_bom(path), f"{label} has no BOM")
+        st = get_json_state(path)
+        assert_true((not st["error"]) and (st["obj"] is not None), f"{label} parses cleanly")
+        return st["obj"]
+
+    skills_obj = _validate_json_file("Global skills.json", home / ".gemini" / "config" / "skills.json")
+    if skills_obj is not None:
+        raw_entries = skills_obj.get("entries")
+        assert_true(isinstance(raw_entries, list), "Global skills.json 'entries' is a list")
+        paths = [to_slash(e.get("path", "")) for e in (raw_entries if isinstance(raw_entries, list) else []) if isinstance(e, dict)]
+        assert_true(exp_skills in paths, f"Global skills.json references {exp_skills}")
+
+    cmp_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
+    rules_obj = _validate_json_file("Global rules.json", home / ".gemini" / "config" / "rules.json", require_exists=bool(conditional_entries))
+    if rules_obj is not None:
+        raw_entries = rules_obj.get("entries")
+        assert_true(isinstance(raw_entries, list), "Global rules.json 'entries' is a list")
+        entries_list = raw_entries if isinstance(raw_entries, list) else []
+        if conditional_entries:
+            by_path = {cmp_fn(to_slash(e.get("path", ""))): e for e in entries_list if isinstance(e, dict)}
+            for cond in conditional_entries:
+                ent = by_path.get(cmp_fn(cond["path"]))
+                assert_true(
+                    ent is not None and ent.get("include_only") == cond["include_only"],
+                    f"Global rules.json references {cond['path']} with include_only",
+                )
+        else:
+            managed_rules_base = cmp_fn(f"{dot_slash}/.agents/rules")
+            paths = [cmp_fn(to_slash(e.get("path", ""))) for e in entries_list if isinstance(e, dict)]
+            assert_true(
+                not any(p == managed_rules_base or p.startswith(managed_rules_base + "/") for p in paths),
+                "Global rules.json has no stale managed dotagents/rules entries",
+            )
+
+    hooks_obj = _validate_json_file("Global hooks.json", home / ".gemini" / "config" / "hooks.json")
+    if hooks_obj is not None:
+        assert_true("agentcontrol-session-start" not in hooks_obj, "Global hooks.json has no legacy agentcontrol-session-start entry")
+        hook_entry = hooks_obj.get("dotagents-session-start")
+        assert_true(isinstance(hook_entry, dict), "Global hooks.json dotagents-session-start is an object")
+        sess = hook_entry.get("SessionStart") if isinstance(hook_entry, dict) else None
+        assert_true(isinstance(sess, list), "Global hooks.json SessionStart is a list")
+        cmds = [to_slash(h.get("command", "")) for h in (sess if isinstance(sess, list) else []) if isinstance(h, dict)]
+        assert_true(len(cmds) > 0, "Global hooks.json SessionStart has an entry")
+        assert_true(any(f"{dot_slash}/.agents/hooks/session-start.mjs" in c for c in cmds), "Global hooks.json SessionStart references the hook script")
 
     skills_exp = normalize_path(dot_root / ".agents" / "skills")
     ag_link = home / ".agents" / "skills"
@@ -597,37 +812,42 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
         assert_true(os.path.lexists(cl_link) and is_link_or_junction(cl_link) and get_link_target_normalized(cl_link) == skills_exp, "~/.claude/skills link points to dotagents/.agents/skills")
 
     oc_path = get_opencode_config_path(home)
-    assert_true(oc_path.is_file(), "Global opencode.jsonc exists")
-    if not oc_path.is_file():
+    oc = _validate_json_file("Global opencode.jsonc", oc_path)
+    if oc is None:
         return
-    assert_true(not has_bom(oc_path), "Global opencode.jsonc has no BOM")
-    ost = get_json_state(oc_path)
-    assert_true(not ost["error"] and ost["obj"] is not None, "Global opencode.jsonc parses cleanly")
-    if ost["obj"] is None:
-        return
-
-    oc = ost["obj"]
     bak_candidates = sorted(
         oc_path.parent.glob(f"{oc_path.name}.bak*"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    if "provider" not in oc and bak_candidates:
+    if ("provider" not in oc and "providers" not in oc) and bak_candidates:
         bst = get_json_state(bak_candidates[0])
-        if bst["obj"] and "provider" in bst["obj"]:
-            assert_true(False, "Global opencode.jsonc lost the 'provider' key")
+        if bst["obj"] and ("provider" in bst["obj"] or "providers" in bst["obj"]):
+            assert_true(False, "Global opencode.jsonc lost the 'provider'/'providers' key")
 
+    common_dir = dot_root / ".agents" / "rules" / "common"
+    common_rules = [to_slash(p) for p in sorted(common_dir.iterdir(), key=lambda p: p.name) if p.is_file() and p.suffix == ".md"] if common_dir.is_dir() else []
     instr = oc.get("instructions")
     norm_instr = [to_slash(x) for x in instr] if isinstance(instr, list) else []
+    cmp_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
+    norm_set = {cmp_fn(x) for x in norm_instr}
+    has_all_common = bool(common_rules) and all(cmp_fn(cr) in norm_set for cr in common_rules)
     assert_true(
-        isinstance(instr, list) and (not any("rules/commander" in x for x in norm_instr)) and (f"{exp_common}/env-and-safety.md" in norm_instr),
+        isinstance(instr, list)
+        and (not any((not re.match(r"^https?://", x)) and ("rules/commander" in x.lower()) for x in norm_instr))
+        and has_all_common,
         "Global opencode.jsonc instructions are an array of rules/common only",
     )
     if isinstance(instr, list):
         for raw_i in instr:
-            if raw_i is None or re.match(r"^https?://", str(raw_i)):
+            if raw_i is None:
                 continue
-            s_i = str(raw_i)
+            s_i = str(raw_i).strip()
+            if (not s_i) or re.match(r"^https?://", s_i) or any(ch in s_i for ch in ("*", "?", "[")):
+                continue
+            is_user_rel = s_i.startswith(("~/", "~\\"))
+            if (not is_user_rel) and (not os.path.isabs(s_i)):
+                continue
             assert_true(resolve_user_path(s_i, home).is_file(), f"Global opencode.jsonc instruction '{s_i}' exists")
 
     try:
@@ -635,20 +855,40 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
     except Exception as exc:
         assert_true(False, f"Could not load opencode.defaults.json for global comparison: {exc}")
         return
+    if not isinstance(defaults, dict):
+        assert_true(False, "opencode.defaults.json top-level value must be an object")
+        return
 
     assert_true(_json_equal(oc.get("model"), defaults.get("model")), "Global opencode.jsonc 'model' matches defaults")
     assert_true(_json_equal(oc.get("formatter"), defaults.get("formatter")), "Global opencode.jsonc 'formatter' matches defaults")
     assert_true(_json_equal(oc.get("tool_output"), defaults.get("tool_output")), "Global opencode.jsonc 'tool_output' matches defaults")
-    for k, v in (defaults.get("agents") or {}).items():
-        assert_true(_json_equal((oc.get("agents") or {}).get(k), v), f"Global opencode.jsonc 'agents.{k}' matches defaults")
-    oc_policies = oc.get("policies")
-    oc_sigs = {(p.get("action"), p.get("resource"), p.get("effect")) for p in oc_policies if isinstance(p, dict)} if isinstance(oc_policies, list) else set()
-    for p in (defaults.get("policies") or []):
-        if isinstance(p, dict):
+    oc_agents = oc.get("agents")
+    assert_true(isinstance(oc_agents, dict), "Global opencode.jsonc 'agents' is an object")
+    defaults_agents = defaults.get("agents")
+    if isinstance(defaults_agents, dict):
+        for k, v in defaults_agents.items():
             assert_true(
-                isinstance(oc_policies, list) and (p.get("action"), p.get("resource"), p.get("effect")) in oc_sigs,
-                f"Global opencode.jsonc policies include {p.get('action')}:{p.get('resource')}:{p.get('effect')}",
+                isinstance(oc_agents, dict) and _json_equal(oc_agents.get(k), v),
+                f"Global opencode.jsonc 'agents.{k}' matches defaults",
             )
+    oc_policies = oc.get("policies")
+
+    def _policy_sig(p):
+        if not isinstance(p, dict):
+            return None
+        vals = (p.get("action"), p.get("resource"), p.get("effect"))
+        return vals if all(v is None or isinstance(v, str) for v in vals) else None
+
+    oc_sigs = {s for s in (_policy_sig(p) for p in oc_policies) if s is not None} if isinstance(oc_policies, list) else set()
+    defaults_policies = defaults.get("policies")
+    if isinstance(defaults_policies, list):
+        for p in defaults_policies:
+            sig = _policy_sig(p)
+            if sig is not None:
+                assert_true(
+                    isinstance(oc_policies, list) and sig in oc_sigs,
+                    f"Global opencode.jsonc policies include {p.get('action')}:{p.get('resource')}:{p.get('effect')}",
+                )
 
 
 def make_dir_link_module(name: str, desc: str, source_rel: str, link_resolver, env_hint: str):
@@ -751,6 +991,14 @@ def get_frontmatter_value(fm: str, key: str):
     return val
 
 
+def _try_read_utf8(path: Path, label: str, assert_true):
+    try:
+        return read_utf8(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        assert_true(False, f"{label}: cannot read as UTF-8: {exc}")
+        return None
+
+
 def _validate_skills(dot_root: Path, assert_true):
     print("\n== Skills ==")
     skills_dir = dot_root / ".agents" / "skills"
@@ -761,7 +1009,9 @@ def _validate_skills(dot_root: Path, assert_true):
         if not sfile.is_file():
             assert_true(False, f"{pfx}: SKILL.md is missing")
             continue
-        stext = read_utf8(sfile)
+        stext = _try_read_utf8(sfile, pfx, assert_true)
+        if stext is None:
+            continue
         fm = parse_frontmatter(stext)
         assert_true(fm is not None, f"{pfx}: has YAML frontmatter")
         if fm is None:
@@ -791,16 +1041,27 @@ def _validate_skills(dot_root: Path, assert_true):
 def _validate_rules(dot_root: Path, assert_true):
     print("\n== Rules ==")
     common_dir = dot_root / ".agents" / "rules" / "common"
-    for rdir in (common_dir, dot_root / ".agents" / "rules" / "commander"):
-        rel_dir = to_slash(rdir.relative_to(REPO_ROOT))
+    rule_dirs = [common_dir, dot_root / ".agents" / "rules" / "commander"]
+    extra_dirs, _ = load_dotagents_rule_dirs(dot_root)
+    seen_dirs = {normalize_path(d) for d in rule_dirs}
+    for d_str in extra_dirs:
+        d_path = Path(d_str)
+        d_norm = normalize_path(d_path)
+        if d_norm not in seen_dirs:
+            rule_dirs.append(d_path)
+            seen_dirs.add(d_norm)
+    for rdir in rule_dirs:
+        rel_dir = to_slash(rdir.relative_to(REPO_ROOT)) if is_subpath(rdir, REPO_ROOT) else to_slash(rdir)
         if not rdir.is_dir():
             assert_true(False, f"Rule directory is missing: {rel_dir}")
             continue
         rfiles = sorted([p for p in rdir.iterdir() if p.is_file() and p.suffix == ".md"], key=lambda p: p.name)
         assert_true(len(rfiles) > 0, f"Found {len(rfiles)} rule files in {rel_dir}")
         for rfile in rfiles:
-            pfx = f"Rule '{to_slash(rfile.relative_to(REPO_ROOT))}'"
-            rtext = read_utf8(rfile)
+            pfx = f"Rule '{to_slash(rfile.relative_to(REPO_ROOT)) if is_subpath(rfile, REPO_ROOT) else to_slash(rfile)}'"
+            rtext = _try_read_utf8(rfile, pfx, assert_true)
+            if rtext is None:
+                continue
             fm = parse_frontmatter(rtext)
             assert_true(fm is not None, f"{pfx}: has YAML frontmatter")
             if fm is not None:
@@ -816,16 +1077,19 @@ def _validate_dotagents_docs(dot_root: Path, skill_names: list, assert_true):
     agents_md = dot_root / "AGENTS.md"
     assert_true(agents_md.is_file(), "dotagents/AGENTS.md exists")
     if agents_md.is_file():
-        assert_true(len(read_utf8(agents_md).splitlines()) <= 20, "dotagents/AGENTS.md <= 20 lines")
-        assert_true(agents_md.stat().st_size <= 1500, "dotagents/AGENTS.md <= 1,500 bytes")
+        atext = _try_read_utf8(agents_md, "dotagents/AGENTS.md", assert_true)
+        if atext is not None:
+            assert_true(len(atext.splitlines()) <= 20, "dotagents/AGENTS.md <= 20 lines")
+            assert_true(agents_md.stat().st_size <= 1500, "dotagents/AGENTS.md <= 1,500 bytes")
     readme_md = dot_root / "README.md"
     assert_true(readme_md.is_file(), "dotagents/README.md exists")
     if readme_md.is_file():
-        rtext = read_utf8(readme_md)
-        for sname in skill_names:
-            assert_true(f"`{sname}`" in rtext, f"dotagents/README.md documents skill '{sname}'")
-        for rm in README_SKILL_ROW_RE.finditer(rtext):
-            assert_true(rm.group(1) in skill_names, f"dotagents/README.md skill row '{rm.group(1)}' matches an existing skill")
+        rtext = _try_read_utf8(readme_md, "dotagents/README.md", assert_true)
+        if rtext is not None:
+            for sname in skill_names:
+                assert_true(f"`{sname}`" in rtext, f"dotagents/README.md documents skill '{sname}'")
+            for rm in README_SKILL_ROW_RE.finditer(rtext):
+                assert_true(rm.group(1) in skill_names, f"dotagents/README.md skill row '{rm.group(1)}' matches an existing skill")
 
 
 def _validate_manifests(dot_root: Path, assert_true):
@@ -867,6 +1131,12 @@ def _validate_manifests(dot_root: Path, assert_true):
         else:
             print("[SKIP] node --check skipped (node not in PATH)")
 
+    ml_cfg = REPO_ROOT / "nvim" / ".markdownlint.json"
+    assert_true(ml_cfg.is_file(), "Neovim markdownlint config exists: nvim/.markdownlint.json")
+    if ml_cfg.is_file():
+        ml_st = get_json_state(ml_cfg)
+        assert_true((not ml_st["error"]) and (not ml_st["has_bom"]) and (ml_st["obj"] is not None), "nvim/.markdownlint.json is valid UTF-8 JSON without BOM")
+
 
 def _validate_encodings_and_git(repo_files: list, assert_true):
     print("\n== Scripts & encodings ==")
@@ -882,8 +1152,8 @@ def _validate_encodings_and_git(repo_files: list, assert_true):
         try:
             compile(raw_py.decode("utf-8"), str(pyf), "exec")
             assert_true(True, f"{rel_py}: compiles without syntax errors")
-        except SyntaxError as exc:
-            assert_true(False, f"{rel_py}: syntax error: {exc}")
+        except (SyntaxError, UnicodeDecodeError, ValueError) as exc:
+            assert_true(False, f"{rel_py}: syntax/encoding error: {exc}")
 
     setup_cmd = REPO_ROOT / "setup.cmd"
     assert_true(setup_cmd.is_file(), "setup.cmd exists")
@@ -916,9 +1186,15 @@ def _validate_encodings_and_git(repo_files: list, assert_true):
             cmd = "$t=$null;$e=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile($env:DOTFILES_PS1_CHECK,[ref]$t,[ref]$e);exit @($e).Count"
             assert_true(subprocess.run([ps_exe, "-NoProfile", "-Command", cmd], capture_output=True, env=env).returncode == 0, f"{rel}: parses without errors")
 
-    for nf in [p for p in repo_files if p.suffix in {".md", ".json", ".jsonc", ".mjs", ".lua", ".yml", ".yaml"} or p.name in {".gitignore", ".gitattributes"}]:
+    for nf in [p for p in repo_files if p.suffix in {".md", ".json", ".jsonc", ".mjs", ".lua", ".yml", ".yaml", ".toml"} or p.name in {".gitignore", ".gitattributes"}]:
         rel, raw_nf = to_slash(nf.relative_to(REPO_ROOT)), nf.read_bytes()
-        assert_true(not raw_nf.startswith(b"\xef\xbb\xbf"), f"{rel}: UTF-8 without BOM")
+        valid_utf8_no_bom = not raw_nf.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"))
+        if valid_utf8_no_bom:
+            try:
+                raw_nf.decode("utf-8")
+            except UnicodeDecodeError:
+                valid_utf8_no_bom = False
+        assert_true(valid_utf8_no_bom, f"{rel}: UTF-8 without BOM")
         assert_true(b"\r" not in raw_nf, f"{rel}: LF line endings (no CR)")
 
     print("\n== Portability & secrets ==")
@@ -928,9 +1204,12 @@ def _validate_encodings_and_git(repo_files: list, assert_true):
         rel = to_slash(rf.relative_to(REPO_ROOT))
         try:
             raw_rf = rf.read_bytes()
-            if b"\x00" in raw_rf:
+            if raw_rf.startswith((b"\xff\xfe", b"\xfe\xff")):
+                content = raw_rf.decode("utf-16")
+            elif b"\x00" in raw_rf:
                 continue
-            content = raw_rf.decode("utf-8-sig")
+            else:
+                content = raw_rf.decode("utf-8-sig")
         except Exception as exc:
             assert_true(False, f"Could not read {rel}: {exc}")
             portable = False
@@ -1020,7 +1299,16 @@ def read_saved_state():
         if not isinstance(data, dict) or "modules" not in data:
             return False, [], dict(default_opts)
         raw = data["modules"]
-        mods = resolve_modules(raw if isinstance(raw, list) else [raw])
+        raw_list = raw if isinstance(raw, list) else [raw]
+        mods = []
+        for item in raw_list:
+            for tok in (p.strip() for p in str(item).split(",") if p.strip()):
+                try:
+                    for canon in resolve_modules([tok]):
+                        if canon not in mods:
+                            mods.append(canon)
+                except ValueError:
+                    print(f"[WARN] Ignoring unknown saved module '{tok}' in {STATE_FILE}", file=sys.stderr)
         opts = {
             "skip_claude": bool(data.get("skip_claude", False)),
             "skip_hook": bool(data.get("skip_hook", False)),
@@ -1094,7 +1382,7 @@ def show_help():
         "  ./setup nvim                     Apply specific module(s) by name",
         "  ./setup dotagents nvim           Apply multiple modules",
         "  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)",
-        "  ./setup --check                  Check status without making changes",
+        "  ./setup --check                  Check status without making changes (non-zero on pending/error)",
         "  ./setup --update                 git pull --ff-only and sync saved modules (-u)",
         "  ./setup --validate               Run validation checks (add --skip-global for local only)",
         "  ./setup --skip-hook              Do not configure git core.hooksPath",
@@ -1176,8 +1464,18 @@ def main(argv: list) -> int:
         print("--skip-global can only be used with --validate.", file=sys.stderr)
         return 1
     if opts["validate"]:
-        if opts["all"] or raw_tokens or opts["update"] or opts["sync_saved"] or opts["check"]:
-            print("Cannot combine --validate with setup/update/check flags or module arguments.", file=sys.stderr)
+        if (
+            opts["all"]
+            or raw_tokens
+            or opts["update"]
+            or opts["sync_saved"]
+            or opts["check"]
+            or opts["skip_claude"]
+            or opts["no_skip_claude"]
+            or opts["skip_hook"]
+            or opts["no_skip_hook"]
+        ):
+            print("Cannot combine --validate with setup/update/check/skip flags or module arguments.", file=sys.stderr)
             return 1
         return run_validate(opts["skip_global"])
     if opts["all"] and raw_tokens:
@@ -1244,6 +1542,9 @@ def main(argv: list) -> int:
 
     if opts["sync_saved"]:
         if not found_saved:
+            if STATE_FILE.is_file():
+                print(f"Saved state file {STATE_FILE} is invalid or contains no valid modules. Run ./setup to reconfigure.", file=sys.stderr)
+                return 1
             return 0
         selected_modules = saved
     elif explicit is not None:
@@ -1279,8 +1580,16 @@ def main(argv: list) -> int:
                 res = _run_git(["config", "--local", "core.hooksPath", ".githooks"])
                 if res is None or res.returncode != 0:
                     print("[WARN] Failed to configure git core.hooksPath = .githooks", file=sys.stderr)
+        elif opts["skip_hook"]:
+            hp = _run_git(["config", "--local", "--get", "core.hooksPath"], capture_output=True, text=True)
+            if hp is not None and hp.returncode == 0 and hp.stdout.strip() == ".githooks":
+                res = _run_git(["config", "--local", "--unset", "core.hooksPath"])
+                if res is None or res.returncode != 0:
+                    print("[WARN] Failed to unset git core.hooksPath", file=sys.stderr)
 
     print_table(f"Dotfiles setup summary ({'check-only' if opts['check'] else 'apply'}) - modules: {', '.join(selected_modules)}", all_rows)
+    if opts["check"] and any(r[2] == "[PENDING]" for r in all_rows):
+        return 1
     return 0 if all_ok else 1
 
 

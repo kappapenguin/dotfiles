@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set "SETUP_PY=%~dp0setup.py"
-set "PY_CHECK=import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)"
+set "PY_CHECK=import sys; sys.exit(0 if sys.platform == 'win32' and sys.version_info >= (3, 8) else 1)"
 py -3 -c "%PY_CHECK%" >nul 2>nul
 if not errorlevel 1 goto run_py
 python -c "%PY_CHECK%" >nul 2>nul

@@ -1,16 +1,16 @@
 return {
   {
     "mfussenegger/nvim-lint",
-    opts = function(_, opts)
-      local lint = require("lint")
-      if lint.linters["markdownlint-cli2"] then
-        lint.linters["markdownlint-cli2"].args = {
-          "--config",
-          '{"MD013":false,"MD033":false,"MD041":false}',
-          "--",
-        }
-      end
-    end,
+    opts = {
+      linters = {
+        ["markdownlint-cli2"] = {
+          prepend_args = {
+            "--config",
+            vim.fn.stdpath("config") .. "/.markdownlint.json",
+          },
+        },
+      },
+    },
   },
   {
     "MeanderingProgrammer/render-markdown.nvim",

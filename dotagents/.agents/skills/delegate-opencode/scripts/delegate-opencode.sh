@@ -38,9 +38,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-case "$MODEL" in
-  *deepseek-v4-pro*) die "Model '$MODEL' is forbidden (deepseek-v4-pro is rejected). Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md." ;;
-esac
+if printf '%s' "$MODEL" | grep -qi 'deepseek-v4-pro'; then
+  die "Model '$MODEL' is forbidden (deepseek-v4-pro is rejected). Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md."
+fi
 if [ "$spec_given" -eq 1 ] && [ "$prompt_given" -eq 1 ]; then die "Provide either --spec-file or --prompt, not both. Use -h for usage."; fi
 if [ "$spec_given" -eq 0 ] && [ "$prompt_given" -eq 0 ]; then die "Provide --spec-file or --prompt. Use -h for usage."; fi
 if [ "$spec_given" -eq 1 ] && [ ! -f "$spec_file" ]; then die "Spec file not found: $spec_file"; fi
@@ -48,7 +48,11 @@ if [ "$spec_given" -eq 1 ] && [ ! -f "$spec_file" ]; then die "Spec file not fou
 
 spec_tmp=$(mktemp "${TMPDIR:-/tmp}/delegate-opencode.XXXXXX") || die "Failed to create a temporary file."
 spec_tmp="$(CDPATH='' cd -- "$(dirname -- "$spec_tmp")" && pwd -P)/$(basename -- "$spec_tmp")"
-trap 'rm -f "$spec_tmp"' EXIT HUP INT TERM
+cleanup() { rm -f "$spec_tmp"; }
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 if [ "$spec_given" -eq 1 ]; then cat "$spec_file" > "$spec_tmp"; else printf '%s' "$prompt" > "$spec_tmp"; fi
 grep -q '[^[:space:]]' "$spec_tmp" || die "The spec / prompt is empty."
