@@ -19,12 +19,12 @@ if ($Help) {
     Write-Host "  .\delegate-opencode.ps1 -SpecFile <path> | -Prompt <text> [-WorkingDirectory <dir>] [-DryRun]"
     Write-Host "  -SpecFile UTF-8 file / -Prompt inline text / -Model (default opencode-go/deepseek-v4.1-flash)"
     Write-Host "  -WorkingDirectory (default .) / -DryRun (print command, model, dir, spec bytes) / -Help"
-    Write-Host "Notes: prefer -SpecFile on Windows; only opencode-go/deepseek-v4.1-flash is allowed,"
-    Write-Host "       deepseek-v4-pro is rejected."
+    Write-Host "Notes: prefer -SpecFile on Windows; default model is opencode-go/deepseek-v4.1-flash"
+    Write-Host "       (backup models listed in SKILL.md); deepseek-v4-pro is rejected."
     exit 0
 }
 
-if ($Model -match 'deepseek-v4-pro') { Fail "Model '$Model' is forbidden. Use 'opencode-go/deepseek-v4.1-flash' only." }
+if ($Model -match 'deepseek-v4-pro') { Fail "Model '$Model' is forbidden (deepseek-v4-pro is rejected). Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md." }
 
 $hasSpec = -not [string]::IsNullOrWhiteSpace($SpecFile)
 $hasPrompt = -not [string]::IsNullOrWhiteSpace($Prompt)
@@ -51,8 +51,15 @@ if ($DryRun) {
 }
 if ($null -eq (Get-Command opencode -ErrorAction SilentlyContinue)) { Fail "The 'opencode' command was not found on PATH." }
 
+$prevOutputEncoding = $OutputEncoding
 Push-Location $resolvedDir
-try { $specText | & opencode run -m $Model --auto --standalone $standalonePrompt }
-finally { Pop-Location }
+try {
+    $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $specText | & opencode run -m $Model --auto --standalone $standalonePrompt
+}
+finally {
+    $OutputEncoding = $prevOutputEncoding
+    Pop-Location
+}
 
 exit $LASTEXITCODE

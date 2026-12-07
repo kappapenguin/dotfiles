@@ -15,6 +15,11 @@
       "action": "skill.use",
       "resource": "delegate-opencode",
       "effect": "deny"
+    },
+    {
+      "action": "skill.use",
+      "resource": "review-batch",
+      "effect": "deny"
     }
   ]
 }

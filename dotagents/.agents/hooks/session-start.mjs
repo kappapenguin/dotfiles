@@ -9,6 +9,7 @@ const MAX_HANDOFF_LINES = 150;
 const MAX_HANDOFF_CHARS = 6000;
 
 const readStdin = () => {
+  if (process.stdin.isTTY) return '';
   try { return fs.readFileSync(0, 'utf8'); } catch { return ''; }
 };
 
@@ -23,13 +24,25 @@ function runGit(cwd, args, trimOutput = true) {
 }
 
 function getGitContext(targetDir) {
-  if (runGit(targetDir, ['rev-parse', '--is-inside-work-tree']) !== 'true') return null;
-  const branch = runGit(targetDir, ['branch', '--show-current']) || 'detached';
-  const head = runGit(targetDir, ['log', '-1', '--oneline']) || '(no commits)';
-  const statusLines = (runGit(targetDir, ['status', '--short'], false) || '')
-    .split(/\r?\n/).filter((line) => line.length > 0);
+  const status = runGit(targetDir, ['--no-optional-locks', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-b'], false);
+  if (status === null) return null;
+
+  const lines = status.split(/\r?\n/);
+  const header = lines[0] || '';
+  let branch = 'detached';
+  const unborn = header.match(/^## (?:No commits yet on |Initial commit on )(.+)$/);
+  if (header.startsWith('## HEAD (no branch)')) {
+    branch = 'detached';
+  } else if (unborn) {
+    branch = unborn[1];
+  } else if (header.startsWith('## ')) {
+    branch = header.slice(3).split('...')[0] || 'detached';
+  }
+
+  const statusLines = lines.slice(1).filter((line) => line.length > 0);
   const shown = statusLines.slice(0, MAX_STATUS_LINES);
   if (statusLines.length > MAX_STATUS_LINES) shown.push(`... (+${statusLines.length - MAX_STATUS_LINES} more)`);
+  const head = runGit(targetDir, ['--no-optional-locks', 'log', '-1', '--oneline']) || '(no commits)';
   return { branch, head, dirty: statusLines.length, shown };
 }
 

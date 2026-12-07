@@ -16,7 +16,7 @@ dotagents/
 
 ```bash
 # リポジトリルート (dotfiles/) から実行
-./setup dotagents      # 配布 (既存ファイルは *.bak / *.bak.<timestamp> に退避)
+./setup dotagents      # 配布 (既存ファイルは *.bak.<timestamp> に退避)
 ./setup --validate     # 全チェック
 ```
 
@@ -25,9 +25,9 @@ dotagents/
 | 対象 | 内容 |
 | --- | --- |
 | Antigravity | `~/.gemini/config/skills.json` / `rules.json` に加え、`hooks.json` の `SessionStart` で Git 状態と `HANDOFF.md` を 0 ターンで自動注入 |
-| 共通 | `~/.agents/skills` に `<REPO>/.agents/skills` へのリンクを作成 (OpenCode / VS Code / Cursor / Codex) |
+| 共通 | `~/.agents/skills` に `<REPO>/dotagents/.agents/skills` へのリンクを作成 (OpenCode / VS Code / Cursor / Codex) |
 | Claude | `~/.claude/skills` にリンクを作成 (`--skip-claude` で省略) |
-| OpenCode | `~/.config/opencode/opencode.jsonc` に `rules/common/*.md` の `instructions`、既定の model / `tool_output` / `agents`、`delegate-opencode` 非表示 (`policies`) をマージ |
+| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` に `rules/common/*.md` の `instructions`、既定の model / `tool_output` / `agents`、`delegate-opencode` と `review-batch` の非表示 (`policies`) をマージ |
 
 `./setup --check` で書き込みなしの差分レポート。`rules/commander/` は Antigravity 専用で、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
 
