@@ -9,7 +9,7 @@ dotagents/
 ├─ .agents/            # rules/common/ · rules/commander/ · rules.json
 │                      # opencode.defaults.json · hooks/session-start.mjs
 │                      # skills/  (3 スキル)
-├─ scripts/            # _common.ps1, sync.ps1, validate.ps1
+├─ scripts/            # _common.ps1, sync.ps1, sync.sh, validate.ps1
 ├─ AGENTS.md · README.md · .gitignore
 ```
 
@@ -20,6 +20,8 @@ git clone <REPO_URL> dotagents; cd dotagents
 .\scripts\sync.ps1      # 配布 (既存ファイルは *.bak に退避)
 .\scripts\validate.ps1  # 全チェック
 ```
+
+Linux/macOS では `./scripts/sync.sh` を使用します。
 
 ## sync.ps1 の配布先
 

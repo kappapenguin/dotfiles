@@ -2,6 +2,7 @@
 param(
     [switch]$CheckOnly,
     [switch]$SkipClaude,
+    [switch]$BackupExisting,
     [switch]$Help
 )
 
@@ -9,10 +10,11 @@ if ($Help) {
     Write-Host "sync.ps1 - wire this repository's .agents/ into global agent environments"
     Write-Host ""
     Write-Host "Usage:"
-    Write-Host "  .\scripts\sync.ps1              Apply (existing files are backed up to *.bak)"
-    Write-Host "  .\scripts\sync.ps1 -CheckOnly   Report [OK]/[PENDING]/[ERROR] without writing"
-    Write-Host "  .\scripts\sync.ps1 -SkipClaude  Do not manage the ~/.claude/skills junction"
-    Write-Host "  .\scripts\sync.ps1 -Help        Show this help"
+    Write-Host "  .\scripts\sync.ps1                  Apply (existing files are backed up to *.bak)"
+    Write-Host "  .\scripts\sync.ps1 -CheckOnly       Report [OK]/[PENDING]/[ERROR] without writing"
+    Write-Host "  .\scripts\sync.ps1 -SkipClaude      Do not manage the ~/.claude/skills junction"
+    Write-Host "  .\scripts\sync.ps1 -BackupExisting  Back up existing real directories/files before linking"
+    Write-Host "  .\scripts\sync.ps1 -Help            Show this help"
     Write-Host ""
     Write-Host "Targets: ~/.gemini/config/{skills,rules,hooks}.json, ~/.agents/skills, ~/.claude/skills,"
     Write-Host "         ~/.config/opencode/opencode.jsonc"
@@ -92,8 +94,9 @@ function Sync-JsonObject {
 }
 
 function Sync-Link {
-    param([string]$Component, [string]$LinkPath, [string]$TargetPath, [string]$ExpectedTarget, [switch]$CheckOnly)
-    if (-not (Test-Path -LiteralPath $LinkPath)) {
+    param([string]$Component, [string]$LinkPath, [string]$TargetPath, [string]$ExpectedTarget, [switch]$CheckOnly, [switch]$BackupExisting)
+    $item = Get-Item -LiteralPath $LinkPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
         if ($CheckOnly) { return New-Result $Component $LinkPath '[PENDING]' 'Junction missing' }
         try {
             $parent = Split-Path -Parent $LinkPath
@@ -106,9 +109,27 @@ function Sync-Link {
             return New-Result $Component $LinkPath '[ERROR]' ("Failed to create junction: " + $_.Exception.Message)
         }
     }
-    $item = Get-Item -LiteralPath $LinkPath -Force
     if ((($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
-        return New-Result $Component $LinkPath '[ERROR]' 'Real directory/file exists; refusing to delete'
+        if (-not $BackupExisting) {
+            return New-Result $Component $LinkPath '[ERROR]' 'Real directory/file exists; refusing to delete'
+        }
+        if ($CheckOnly) {
+            return New-Result $Component $LinkPath '[PENDING]' 'Real directory/file exists; will back up to *.bak.<timestamp> and link'
+        }
+        try {
+            $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $bakPath = "$LinkPath.bak.$stamp"
+            $suffix = 1
+            while ($null -ne (Get-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue)) {
+                $bakPath = "$LinkPath.bak.$stamp-$suffix"
+                $suffix++
+            }
+            Move-Item -LiteralPath $LinkPath -Destination $bakPath -Force
+            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+            return New-Result $Component $LinkPath '[UPDATED]' ("Backed up to $bakPath; Junction -> " + $TargetPath)
+        } catch {
+            return New-Result $Component $LinkPath '[ERROR]' ("Failed to back up and create junction: " + $_.Exception.Message)
+        }
     }
     $currentTarget = Get-LinkTargetPath -Item $item
     if (($currentTarget -ne '') -and ($currentTarget -eq $ExpectedTarget)) {
@@ -167,7 +188,7 @@ if (-not $SkipClaude) {
     $linkSpecs += [PSCustomObject]@{ Component = 'Claude skill link'; Path = (Join-Path $env:USERPROFILE '.claude\skills') }
 }
 foreach ($linkSpec in $linkSpecs) {
-    $results += Sync-Link -Component $linkSpec.Component -LinkPath $linkSpec.Path -TargetPath $skillsTargetPath -ExpectedTarget $skillsTargetNormalized -CheckOnly:$CheckOnly
+    $results += Sync-Link -Component $linkSpec.Component -LinkPath $linkSpec.Path -TargetPath $skillsTargetPath -ExpectedTarget $skillsTargetNormalized -CheckOnly:$CheckOnly -BackupExisting:$BackupExisting
 }
 
 # --- Step C - OpenCode global opencode.jsonc defaults and rules/common instructions ---

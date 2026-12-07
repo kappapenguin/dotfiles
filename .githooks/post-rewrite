@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -eu
+
+if [ "${1:-}" != "rebase" ]; then
+  exit 0
+fi
+
+HOOK_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+exec "$HOOK_DIR/post-merge"
