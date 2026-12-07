@@ -12,31 +12,8 @@ if [ ! -f "$REPO_ROOT/.dotfiles-state.json" ]; then
   exit 0
 fi
 
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*)
-    SETUP_PS1="$REPO_ROOT/setup.ps1"
-    if command -v cygpath >/dev/null 2>&1; then
-      SETUP_PS1="$(cygpath -w "$SETUP_PS1")"
-    fi
-    PS_BIN=""
-    if command -v powershell.exe >/dev/null 2>&1; then
-      PS_BIN="powershell.exe"
-    elif command -v pwsh.exe >/dev/null 2>&1; then
-      PS_BIN="pwsh.exe"
-    fi
-    if [ -n "$PS_BIN" ]; then
-      if ! "$PS_BIN" -NoProfile -ExecutionPolicy Bypass -File "$SETUP_PS1" -SyncSaved; then
-        printf '[dotfiles hook] Warning: failed to sync saved modules after merge.\n' >&2
-      fi
-    else
-      printf '[dotfiles hook] Warning: powershell.exe/pwsh.exe not found; skipping post-merge sync.\n' >&2
-    fi
-    ;;
-  *)
-    if ! bash "$REPO_ROOT/setup.sh" --sync-saved; then
-      printf '[dotfiles hook] Warning: failed to sync saved modules after merge.\n' >&2
-    fi
-    ;;
-esac
+if ! "$REPO_ROOT/setup" --sync-saved; then
+  printf '[dotfiles hook] Warning: failed to sync saved modules after merge.\n' >&2
+fi
 
 exit 0

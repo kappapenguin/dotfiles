@@ -1,4 +1,6 @@
 * text=auto
+setup text eol=lf
+setup.cmd text eol=crlf
 *.sh text eol=lf
 .githooks/* text eol=lf
 *.mjs text eol=lf

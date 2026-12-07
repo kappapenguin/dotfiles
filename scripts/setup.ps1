@@ -1,16 +1,5 @@
-﻿[CmdletBinding()]
-param(
-    [string[]]$Modules,
-    [switch]$All,
-    [switch]$CheckOnly,
-    [switch]$Update,
-    [switch]$SyncSaved,
-    [switch]$SkipHook,
-    [switch]$SkipClaude,
-    [switch]$Help
-)
-
-$RepoRoot = $PSScriptRoot
+﻿$ErrorActionPreference = 'Continue'
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $RepoRoot 'dotagents\scripts\_common.ps1')
 
 $StateFile = Join-Path $RepoRoot '.dotfiles-state.json'
@@ -26,35 +15,123 @@ $ModuleRegistry = @(
     }
 )
 
-if ($Help) {
-    Write-Host "setup.ps1 - cross-platform dotfiles setup and updater (Windows)"
+function Show-Help {
+    Write-Host "setup - cross-platform dotfiles setup, update, and validation"
     Write-Host ""
     Write-Host "Usage:"
-    Write-Host "  .\setup.ps1                         Interactive module selection and apply"
-    Write-Host "  .\setup.ps1 -All                    Apply all modules without prompt"
-    Write-Host "  .\setup.ps1 -Modules nvim           Apply only selected module(s)"
-    Write-Host "  .\setup.ps1 -Modules dotagents,nvim Apply comma-separated modules"
-    Write-Host "  .\setup.ps1 -CheckOnly              Check status without making changes"
-    Write-Host "  .\setup.ps1 -Update                 git pull --ff-only and sync saved modules"
-    Write-Host "  .\setup.ps1 -SyncSaved              Sync modules listed in .dotfiles-state.json"
-    Write-Host "  .\setup.ps1 -SkipHook               Do not configure git core.hooksPath"
-    Write-Host "  .\setup.ps1 -SkipClaude             Skip ~/.claude/skills junction (dotagents)"
-    Write-Host "  .\setup.ps1 -Help                   Show this help"
+    Write-Host "  ./setup                         Interactive module selection and apply"
+    Write-Host "  ./setup --all                   Apply all modules without prompt (-a)"
+    Write-Host "  ./setup nvim                    Apply specific module(s) by name"
+    Write-Host "  ./setup dotagents nvim          Apply multiple modules"
+    Write-Host "  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)"
+    Write-Host "  ./setup --check                 Check status without making changes"
+    Write-Host "  ./setup --update                git pull --ff-only and sync saved modules (-u)"
+    Write-Host "  ./setup --validate              Run validation checks (add --skip-global for local only)"
+    Write-Host "  ./setup --skip-hook             Do not configure git core.hooksPath"
+    Write-Host "  ./setup --skip-claude           Skip ~/.claude/skills junction (dotagents)"
+    Write-Host "  ./setup --help                  Show this help (-h)"
     Write-Host ""
     Write-Host "Available modules:"
     foreach ($entry in $ModuleRegistry) {
         Write-Host ("  - {0,-12} {1}" -f $entry.Name, $entry.Description)
     }
+}
+
+# Parse unified CLI arguments ($args) cleanly for Windows PowerShell 5.1 & PS 7
+$All = $false
+$CheckOnly = $false
+$Update = $false
+$ValidateMode = $false
+$SkipGlobal = $false
+$SyncSaved = $false
+$SkipHook = $false
+$SkipClaude = $false
+$Help = $false
+$RawModuleTokens = New-Object System.Collections.Generic.List[string]
+
+$positionalOnly = $false
+$i = 0
+while ($i -lt $args.Count) {
+    $arg = [string]$args[$i]
+    if ($positionalOnly) {
+        $RawModuleTokens.Add($arg)
+        $i++
+        continue
+    }
+    if ($arg -eq '--') {
+        $positionalOnly = $true
+        $i++
+        continue
+    }
+    switch -Regex ($arg) {
+        '^(--help|-h|-Help|-\?)$' { $Help = $true; break }
+        '^(--all|-a|-All)$' { $All = $true; break }
+        '^(--check|-CheckOnly)$' { $CheckOnly = $true; break }
+        '^(--update|-u|-Update)$' { $Update = $true; break }
+        '^(--validate|-Validate)$' { $ValidateMode = $true; break }
+        '^(--skip-global|-SkipGlobal|-SkipGlobalCheck)$' { $SkipGlobal = $true; break }
+        '^(--sync-saved|-SyncSaved)$' { $SyncSaved = $true; break }
+        '^(--skip-hook|-SkipHook)$' { $SkipHook = $true; break }
+        '^(--skip-claude|-SkipClaude)$' { $SkipClaude = $true; break }
+        '^(--modules|-m|-Modules)$' {
+            if (($i + 1) -ge $args.Count) {
+                [Console]::Error.WriteLine("Missing value for $arg")
+                exit 1
+            }
+            $i++
+            $RawModuleTokens.Add([string]$args[$i])
+            break
+        }
+        '^(--modules|-m|-Modules)=(.*)$' {
+            $RawModuleTokens.Add($Matches[2])
+            break
+        }
+        '^-' {
+            [Console]::Error.WriteLine("Unknown option: $arg")
+            Show-Help
+            exit 1
+        }
+        default {
+            $RawModuleTokens.Add($arg)
+            break
+        }
+    }
+    $i++
+}
+
+if ($Help) {
+    Show-Help
     exit 0
 }
 
+if ($SkipGlobal -and (-not $ValidateMode)) {
+    [Console]::Error.WriteLine("--skip-global can only be used with --validate.")
+    exit 1
+}
+
+if ($ValidateMode) {
+    if ($All -or ($RawModuleTokens.Count -gt 0) -or $Update -or $SyncSaved -or $CheckOnly) {
+        [Console]::Error.WriteLine("Cannot combine --validate with setup/update/check flags or module arguments.")
+        exit 1
+    }
+    $validateScript = Join-Path $RepoRoot 'scripts\validate.ps1'
+    if (-not (Test-Path -LiteralPath $validateScript -PathType Leaf)) {
+        [Console]::Error.WriteLine("Validation script missing: $validateScript")
+        exit 1
+    }
+    & $validateScript -SkipGlobalCheck:$SkipGlobal
+    exit $LASTEXITCODE
+}
+
 function Get-RegisteredModuleNames {
-    return @($ModuleRegistry | ForEach-Object { $_.Name })
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in $ModuleRegistry) { $list.Add($entry.Name) }
+    return ,([string[]]$list.ToArray())
 }
 
 function Resolve-ModuleSelection {
     param([string[]]$RawModules)
-    $validNames = Get-RegisteredModuleNames
+    $validNames = @($ModuleRegistry | ForEach-Object { $_.Name })
     $tokens = New-Object System.Collections.Generic.List[string]
     foreach ($item in @($RawModules)) {
         if ([string]::IsNullOrWhiteSpace($item)) { continue }
@@ -81,23 +158,24 @@ function Resolve-ModuleSelection {
             $resolved.Add($matched)
         }
     }
-    return ,$resolved.ToArray()
+    return [PSCustomObject]@{ Modules = [string[]]$resolved.ToArray() }
 }
 
-function Read-SavedModules {
+function Read-SavedState {
     if (-not (Test-Path -LiteralPath $StateFile -PathType Leaf)) {
-        return $null
+        return [PSCustomObject]@{ Found = $false; Modules = [string[]]@() }
     }
     try {
         $text = Read-Utf8Text -Path $StateFile
         $data = $text | ConvertFrom-Json
         if ($null -eq $data -or $null -eq $data.PSObject.Properties['modules']) {
-            return @()
+            return [PSCustomObject]@{ Found = $true; Modules = [string[]]@() }
         }
-        return ,(Resolve-ModuleSelection -RawModules @($data.modules))
+        $res = Resolve-ModuleSelection -RawModules @($data.modules)
+        return [PSCustomObject]@{ Found = ($res.Modules.Count -gt 0); Modules = [string[]]$res.Modules }
     } catch {
         Write-Warning ("Could not read {0}: {1}" -f $StateFile, $_.Exception.Message)
-        return $null
+        return [PSCustomObject]@{ Found = $false; Modules = [string[]]@() }
     }
 }
 
@@ -127,11 +205,11 @@ function Select-ModulesInteractive {
     while ($true) {
         Write-Host ""
         Write-Host ("Dotfiles setup ({0})" -f $RepoRoot)
-        for ($i = 0; $i -lt $ModuleRegistry.Count; $i++) {
-            $entry = $ModuleRegistry[$i]
+        for ($idx = 0; $idx -lt $ModuleRegistry.Count; $idx++) {
+            $entry = $ModuleRegistry[$idx]
             $mark = '[ ]'
             if ($selectedSet.Contains($entry.Name)) { $mark = '[x]' }
-            Write-Host ("  [{0}] {1} {2,-12} - {3}" -f ($i + 1), $mark, $entry.Name, $entry.Description)
+            Write-Host ("  [{0}] {1} {2,-12} - {3}" -f ($idx + 1), $mark, $entry.Name, $entry.Description)
         }
         $prompt = "Select modules (1-{0} to toggle, 'a'=all, 'n'=none, 'q'=quit, Enter=apply): " -f $ModuleRegistry.Count
         if ($isRedirected) {
@@ -142,10 +220,10 @@ function Select-ModulesInteractive {
                 if ($hadInput) {
                     if ($selectedSet.Count -gt 0) { break }
                     Write-Host "No modules selected at EOF; cancelled."
-                    return $null
+                    return [PSCustomObject]@{ Action = 'cancel'; Modules = [string[]]@() }
                 }
-                Write-Error "Interactive input ended immediately (EOF). Use -All or -Modules."
-                return @('__ERROR__')
+                [Console]::Error.WriteLine("Interactive input ended immediately (EOF). Use --all or module names.")
+                return [PSCustomObject]@{ Action = 'error'; Modules = [string[]]@() }
             }
         } else {
             $rawLine = Read-Host -Prompt $prompt
@@ -163,7 +241,7 @@ function Select-ModulesInteractive {
         }
         if ($trimmed -match '^(q|quit)$') {
             Write-Host "Cancelled."
-            return $null
+            return [PSCustomObject]@{ Action = 'cancel'; Modules = [string[]]@() }
         }
         if ($trimmed -match '^(a|all)$') {
             foreach ($entry in $ModuleRegistry) { [void]$selectedSet.Add($entry.Name) }
@@ -196,7 +274,7 @@ function Select-ModulesInteractive {
             $ordered.Add($entry.Name)
         }
     }
-    return ,$ordered.ToArray()
+    return [PSCustomObject]@{ Action = 'apply'; Modules = [string[]]$ordered.ToArray() }
 }
 
 function Sync-DirectoryJunction {
@@ -309,24 +387,29 @@ function Invoke-ModuleSync {
 }
 
 # --- Validate flag combinations ---
-$hasExplicitModules = ($null -ne $Modules) -and (@($Modules).Count -gt 0)
+$hasExplicitModules = ($RawModuleTokens.Count -gt 0)
 if ($All -and $hasExplicitModules) {
-    Write-Error "Cannot combine -All and -Modules."
+    [Console]::Error.WriteLine("Cannot combine --all and explicit module names.")
     exit 1
 }
 if ($SyncSaved -and ($All -or $hasExplicitModules -or $Update)) {
-    Write-Error "Cannot combine -SyncSaved with -All, -Modules, or -Update."
+    [Console]::Error.WriteLine("Cannot combine --sync-saved with --all, module names, or --update.")
     exit 1
 }
 
-$explicitSelected = $null
+[string[]]$explicitSelected = $null
 if ($All) {
-    $explicitSelected = Get-RegisteredModuleNames
+    $explicitSelected = [string[]]@($ModuleRegistry | ForEach-Object { $_.Name })
 } elseif ($hasExplicitModules) {
     try {
-        $explicitSelected = Resolve-ModuleSelection -RawModules $Modules
+        $resolvedObj = Resolve-ModuleSelection -RawModules $RawModuleTokens.ToArray()
+        if ($resolvedObj.Modules.Count -eq 0) {
+            [Console]::Error.WriteLine("No valid modules specified.")
+            exit 1
+        }
+        $explicitSelected = [string[]]$resolvedObj.Modules
     } catch {
-        Write-Error $_.Exception.Message
+        [Console]::Error.WriteLine($_.Exception.Message)
         exit 1
     }
 }
@@ -334,12 +417,12 @@ if ($All) {
 # --- Update flow (git pull --ff-only) ---
 if ($Update) {
     if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
-        Write-Error ("Not a git repository: {0}" -f $RepoRoot)
+        [Console]::Error.WriteLine(("Not a git repository: {0}" -f $RepoRoot))
         exit 1
     }
     $gitCmd = Get-Command git -ErrorAction SilentlyContinue
     if ($null -eq $gitCmd) {
-        Write-Error "git command not found in PATH."
+        [Console]::Error.WriteLine("git command not found in PATH.")
         exit 1
     }
     $prevSkipHook = $env:DOTFILES_SKIP_HOOK
@@ -347,7 +430,7 @@ if ($Update) {
     try {
         & $gitCmd.Source -C $RepoRoot pull --ff-only
         if ($LASTEXITCODE -ne 0) {
-            Write-Error ("git pull --ff-only failed (exit {0}). Resolve conflicts before syncing." -f $LASTEXITCODE)
+            [Console]::Error.WriteLine(("git pull --ff-only failed (exit {0}). Resolve conflicts before syncing." -f $LASTEXITCODE))
             exit 1
         }
     } finally {
@@ -360,39 +443,34 @@ if ($Update) {
 }
 
 # --- Resolve modules to act on ---
-$selectedModules = $null
+[string[]]$selectedModules = @()
 if ($SyncSaved) {
-    $saved = Read-SavedModules
-    if (($null -eq $saved) -or ($saved.Count -eq 0)) {
-        exit 0
-    }
-    $selectedModules = $saved
+    $savedState = Read-SavedState
+    if (-not $savedState.Found) { exit 0 }
+    $selectedModules = [string[]]$savedState.Modules
 } elseif ($null -ne $explicitSelected) {
-    $selectedModules = $explicitSelected
+    $selectedModules = [string[]]$explicitSelected
 } elseif ($Update) {
-    $saved = Read-SavedModules
-    if (($null -eq $saved) -or ($saved.Count -eq 0)) {
-        Write-Host "Pull succeeded, but no saved selection (.dotfiles-state.json) was found. Run .\setup.ps1 to choose modules."
+    $savedState = Read-SavedState
+    if (-not $savedState.Found) {
+        Write-Host "Pull succeeded, but no saved selection (.dotfiles-state.json) was found. Run ./setup to choose modules."
         exit 0
     }
-    $selectedModules = $saved
+    $selectedModules = [string[]]$savedState.Modules
 } elseif ($CheckOnly) {
-    $saved = Read-SavedModules
-    if (($null -ne $saved) -and ($saved.Count -gt 0)) {
-        $selectedModules = $saved
+    $savedState = Read-SavedState
+    if ($savedState.Found) {
+        $selectedModules = [string[]]$savedState.Modules
     } else {
-        $selectedModules = Get-RegisteredModuleNames
+        $selectedModules = [string[]]@($ModuleRegistry | ForEach-Object { $_.Name })
     }
 } else {
-    $saved = Read-SavedModules
-    $initial = if (($null -ne $saved) -and ($saved.Count -gt 0)) { $saved } else { Get-RegisteredModuleNames }
-    $selectedModules = Select-ModulesInteractive -InitialSelection $initial
-    if ($null -eq $selectedModules) {
-        exit 0
-    }
-    if (($selectedModules.Count -eq 1) -and ($selectedModules[0] -eq '__ERROR__')) {
-        exit 1
-    }
+    $savedState = Read-SavedState
+    $initial = if ($savedState.Found) { [string[]]$savedState.Modules } else { [string[]]@($ModuleRegistry | ForEach-Object { $_.Name }) }
+    $choice = Select-ModulesInteractive -InitialSelection $initial
+    if ($choice.Action -eq 'cancel') { exit 0 }
+    if ($choice.Action -eq 'error') { exit 1 }
+    $selectedModules = [string[]]$choice.Modules
 }
 
 # --- Execute selected modules ---

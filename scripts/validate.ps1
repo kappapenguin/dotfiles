@@ -81,8 +81,11 @@ foreach ($f in $ps1Files) {
 # --- 2. Shell scripts and Git hooks ---
 Write-Host "`n== Shell scripts & Git hooks =="
 $hooksDir = (Get-NormalizedPath -Path (Join-Path $RepoRoot '.githooks'))
+$rootSetupPath = (Get-NormalizedPath -Path (Join-Path $RepoRoot 'setup'))
 $shellFiles = @($repoFiles | Where-Object {
-    ($_.Extension -eq '.sh') -or ((Get-NormalizedPath -Path $_.DirectoryName) -eq $hooksDir)
+    ((Get-NormalizedPath -Path $_.FullName) -eq $rootSetupPath) -or
+    ($_.Extension -eq '.sh') -or
+    ((Get-NormalizedPath -Path $_.DirectoryName) -eq $hooksDir)
 } | Sort-Object FullName)
 Assert-True ($shellFiles.Count -gt 0) ("Found {0} shell/hook files" -f $shellFiles.Count)
 $bashExe = Find-PosixBash
@@ -104,7 +107,7 @@ if ($null -eq $bashExe) {
 # --- 3. UTF-8 without BOM for text/config/code files ---
 Write-Host "`n== UTF-8 without BOM =="
 $noBomExts = @('.md', '.json', '.jsonc', '.mjs', '.lua')
-$noBomNames = @('.gitignore', '.gitattributes')
+$noBomNames = @('.gitignore', '.gitattributes', 'setup.cmd')
 $noBomFiles = @($repoFiles | Where-Object {
     ($noBomExts -contains $_.Extension) -or ($noBomNames -contains $_.Name)
 } | Sort-Object FullName)
@@ -137,7 +140,7 @@ Assert-True $portable ("No hardcoded user paths in {0} files" -f $repoFiles.Coun
 
 # --- 5. Git executable mode checks ---
 Write-Host "`n== Git executable permissions =="
-$execTargets = @('setup.sh', 'dotagents/scripts/sync.sh', '.githooks/post-merge', '.githooks/post-rewrite')
+$execTargets = @('setup', 'dotagents/scripts/sync.sh', '.githooks/post-merge', '.githooks/post-rewrite')
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if ((Test-Path -LiteralPath (Join-Path $RepoRoot '.git')) -and ($null -ne $gitCmd)) {
     foreach ($rel in $execTargets) {
@@ -185,7 +188,7 @@ if ($SkipGlobalCheck) {
             Assert-True $false ("Could not parse .dotfiles-state.json: " + $_.Exception.Message)
         }
     } else {
-        Write-Host "[SKIP] .dotfiles-state.json not present yet (run .\setup.ps1)"
+        Write-Host "[SKIP] .dotfiles-state.json not present yet (run ./setup)"
     }
 }
 

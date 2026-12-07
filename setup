@@ -1,0 +1,774 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
+# On Windows Git Bash / MSYS2 / Cygwin, delegate directly to Windows setup.ps1 so
+# ./setup behaves identically in Git Bash, PowerShell, and cmd.exe.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    SETUP_PS1="$REPO_ROOT/scripts/setup.ps1"
+    if command -v cygpath >/dev/null 2>&1; then
+      SETUP_PS1="$(cygpath -w "$SETUP_PS1")"
+    fi
+    if command -v powershell.exe >/dev/null 2>&1; then
+      exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$SETUP_PS1" ${1+"$@"}
+    elif command -v pwsh.exe >/dev/null 2>&1; then
+      exec pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "$SETUP_PS1" ${1+"$@"}
+    else
+      printf 'powershell.exe/pwsh.exe not found; cannot run Windows setup.\n' >&2
+      exit 1
+    fi
+    ;;
+esac
+
+STATE_FILE="$REPO_ROOT/.dotfiles-state.json"
+
+MODULE_NAMES=("dotagents" "nvim")
+MODULE_DESCS=(
+  "Agent rules, skills, hooks, and OpenCode defaults"
+  "Neovim (LazyVim) configuration"
+)
+
+MODULES_ARG=""
+ALL_MODE=0
+CHECK_ONLY=0
+UPDATE_MODE=0
+VALIDATE_MODE=0
+SKIP_GLOBAL=0
+SYNC_SAVED=0
+SKIP_HOOK=0
+SKIP_CLAUDE=0
+
+show_help() {
+  local i
+  cat <<'EOF'
+setup - cross-platform dotfiles setup, update, and validation
+
+Usage:
+  ./setup                         Interactive module selection and apply
+  ./setup --all                   Apply all modules without prompt (-a)
+  ./setup nvim                    Apply specific module(s) by name
+  ./setup dotagents nvim          Apply multiple modules
+  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)
+  ./setup --check                 Check status without making changes
+  ./setup --update                git pull --ff-only and sync saved modules (-u)
+  ./setup --validate              Run validation checks (add --skip-global for local only)
+  ./setup --skip-hook             Do not configure git core.hooksPath
+  ./setup --skip-claude           Skip ~/.claude/skills symlink (dotagents)
+  ./setup --help                  Show this help (-h)
+
+Available modules:
+EOF
+  for i in "${!MODULE_NAMES[@]}"; do
+    printf '  - %-12s %s\n' "${MODULE_NAMES[$i]}" "${MODULE_DESCS[$i]}"
+  done
+}
+
+append_modules_arg() {
+  local val="$1"
+  if [ -n "$MODULES_ARG" ]; then
+    MODULES_ARG="$MODULES_ARG,$val"
+  else
+    MODULES_ARG="$val"
+  fi
+}
+
+POSITIONAL_ONLY=0
+while [ $# -gt 0 ]; do
+  if [ "$POSITIONAL_ONLY" -eq 1 ]; then
+    append_modules_arg "$1"
+    shift
+    continue
+  fi
+  case "$1" in
+    --)
+      POSITIONAL_ONLY=1
+      ;;
+    -m|--modules)
+      if [ $# -lt 2 ]; then
+        printf 'Missing value for %s\n' "$1" >&2
+        exit 1
+      fi
+      append_modules_arg "$2"
+      shift
+      ;;
+    --modules=*)
+      append_modules_arg "${1#--modules=}"
+      ;;
+    -m=*)
+      append_modules_arg "${1#-m=}"
+      ;;
+    -a|--all)
+      ALL_MODE=1
+      ;;
+    --check)
+      CHECK_ONLY=1
+      ;;
+    -u|--update)
+      UPDATE_MODE=1
+      ;;
+    --validate)
+      VALIDATE_MODE=1
+      ;;
+    --skip-global)
+      SKIP_GLOBAL=1
+      ;;
+    --sync-saved)
+      SYNC_SAVED=1
+      ;;
+    --skip-hook)
+      SKIP_HOOK=1
+      ;;
+    --skip-claude)
+      SKIP_CLAUDE=1
+      ;;
+    -h|--help)
+      show_help
+      exit 0
+      ;;
+    -*)
+      printf 'Unknown option: %s\n' "$1" >&2
+      show_help >&2
+      exit 1
+      ;;
+    *)
+      append_modules_arg "$1"
+      ;;
+  esac
+  shift
+done
+
+if [ "$SKIP_GLOBAL" -eq 1 ] && [ "$VALIDATE_MODE" -ne 1 ]; then
+  printf '%s\n' '--skip-global can only be used with --validate.' >&2
+  exit 1
+fi
+
+canonical_module_name() {
+  local needle_lc cand
+  needle_lc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  for cand in "${MODULE_NAMES[@]}"; do
+    if [ "$cand" = "$needle_lc" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+array_contains() {
+  local target="$1"
+  shift || true
+  local item
+  for item in "$@"; do
+    if [ "$item" = "$target" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+SAVED_MODULES=()
+read_saved_modules() {
+  SAVED_MODULES=()
+  if [ ! -f "$STATE_FILE" ]; then
+    return 1
+  fi
+  local flat inner item canonical
+  flat="$(tr -d '\r\n' < "$STATE_FILE")"
+  if [[ "$flat" =~ \"modules\"[[:space:]]*:[[:space:]]*\[([^\]]*)\] ]]; then
+    inner="${BASH_REMATCH[1]}"
+    while [[ "$inner" =~ \"([A-Za-z0-9_-]+)\"(.*) ]]; do
+      item="${BASH_REMATCH[1]}"
+      inner="${BASH_REMATCH[2]}"
+      if canonical="$(canonical_module_name "$item")"; then
+        if ! array_contains "$canonical" ${SAVED_MODULES[@]+"${SAVED_MODULES[@]}"}; then
+          SAVED_MODULES+=("$canonical")
+        fi
+      fi
+    done
+  elif [[ "$flat" =~ \"modules\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9_-]+)\" ]]; then
+    item="${BASH_REMATCH[1]}"
+    if canonical="$(canonical_module_name "$item")"; then
+      SAVED_MODULES+=("$canonical")
+    fi
+  fi
+  [ "${#SAVED_MODULES[@]}" -gt 0 ]
+}
+
+has_utf8_bom() {
+  local file="$1"
+  local hex
+  hex="$(LC_ALL=C od -An -N3 -tx1 "$file" 2>/dev/null | tr -d ' \n' || true)"
+  [ "$hex" = "efbbbf" ]
+}
+
+has_cr_byte() {
+  local file="$1"
+  LC_ALL=C grep -q $'\r' "$file" 2>/dev/null
+}
+
+resolve_link_target() {
+  local link_path="$1"
+  local raw_target link_parent candidate cand_dir cand_base
+  raw_target="$(readlink "$link_path" 2>/dev/null || true)"
+  [ -z "$raw_target" ] && return 0
+  link_parent="$(cd -- "$(dirname -- "$link_path")" && pwd -P 2>/dev/null || true)"
+  [ -z "$link_parent" ] && return 0
+  if [[ "$raw_target" != /* ]]; then
+    candidate="$link_parent/$raw_target"
+  else
+    candidate="$raw_target"
+  fi
+  if [ -d "$candidate" ]; then
+    cd -- "$candidate" && pwd -P 2>/dev/null || true
+  elif [ -e "$candidate" ]; then
+    cand_dir="$(dirname -- "$candidate")"
+    cand_base="$(basename -- "$candidate")"
+    if [ -d "$cand_dir" ]; then
+      printf '%s/%s\n' "$(cd -- "$cand_dir" && pwd -P 2>/dev/null || true)" "$cand_base"
+    fi
+  fi
+}
+
+run_validate_linux() {
+  local pass_count=0
+  local fail_count=0
+
+  assert_true() {
+    local cond="$1"
+    local msg="$2"
+    if [ "$cond" -eq 1 ]; then
+      printf '[PASS] %s\n' "$msg"
+      pass_count=$((pass_count + 1))
+    else
+      printf '[FAIL] %s\n' "$msg"
+      fail_count=$((fail_count + 1))
+    fi
+  }
+
+  local -a repo_files=()
+  local f rel
+  while IFS= read -r -d '' f; do
+    rel="${f#"$REPO_ROOT/"}"
+    case "$rel" in
+      .git/*|.dotfiles-state.json|*.bak|*.bak.*) continue ;;
+    esac
+    repo_files+=("$f")
+  done < <(find "$REPO_ROOT" -path "$REPO_ROOT/.git" -prune -o -type f -print0 | LC_ALL=C sort -z)
+
+  printf '\n== PowerShell scripts ==\n'
+  local ps_count=0
+  for f in "${repo_files[@]}"; do
+    [[ "$f" == *.ps1 ]] || continue
+    ps_count=$((ps_count + 1))
+    rel="${f#"$REPO_ROOT/"}"
+    if has_utf8_bom "$f"; then
+      assert_true 1 "$rel: UTF-8 with BOM"
+    else
+      assert_true 0 "$rel: UTF-8 with BOM"
+    fi
+  done
+  assert_true "$([ "$ps_count" -gt 0 ] && echo 1 || echo 0)" "Found $ps_count PowerShell scripts"
+
+  printf '\n== Shell scripts & Git hooks ==\n'
+  local sh_count=0
+  for f in "${repo_files[@]}"; do
+    rel="${f#"$REPO_ROOT/"}"
+    if [ "$rel" = "setup" ] || [[ "$rel" == *.sh ]] || [[ "$rel" == .githooks/* ]]; then
+      sh_count=$((sh_count + 1))
+      if has_utf8_bom "$f"; then
+        assert_true 0 "$rel: UTF-8 without BOM"
+      else
+        assert_true 1 "$rel: UTF-8 without BOM"
+      fi
+      if has_cr_byte "$f"; then
+        assert_true 0 "$rel: LF line endings (no CR)"
+      else
+        assert_true 1 "$rel: LF line endings (no CR)"
+      fi
+      if bash -n "$f"; then
+        assert_true 1 "$rel: passes bash -n"
+      else
+        assert_true 0 "$rel: passes bash -n"
+      fi
+    fi
+  done
+  assert_true "$([ "$sh_count" -gt 0 ] && echo 1 || echo 0)" "Found $sh_count shell/hook files"
+
+  printf '\n== UTF-8 without BOM ==\n'
+  local nb_count=0
+  local base
+  for f in "${repo_files[@]}"; do
+    rel="${f#"$REPO_ROOT/"}"
+    base="$(basename "$f")"
+    case "$base" in
+      *.md|*.json|*.jsonc|*.mjs|*.lua|.gitignore|.gitattributes|setup.cmd)
+        nb_count=$((nb_count + 1))
+        if has_utf8_bom "$f"; then
+          assert_true 0 "$rel: UTF-8 without BOM"
+        else
+          assert_true 1 "$rel: UTF-8 without BOM"
+        fi
+        ;;
+    esac
+  done
+  assert_true "$([ "$nb_count" -gt 0 ] && echo 1 || echo 0)" "Checked $nb_count text/config/code files"
+
+  printf '\n== Portability ==\n'
+  local cur_user portable=1
+  cur_user="${USER:-$(id -un 2>/dev/null || true)}"
+  if [ -n "$cur_user" ]; then
+    local pat_esc
+    pat_esc="$(printf '%s' "$cur_user" | sed 's/[][\\.^$*+?(){}|/]/\\&/g')"
+    for f in "${repo_files[@]}"; do
+      rel="${f#"$REPO_ROOT/"}"
+      if grep -qiE "([A-Za-z]:[/\\\\]+Users[/\\\\]+${pat_esc}|/(home|Users)/${pat_esc}(/|$))" "$f" 2>/dev/null; then
+        assert_true 0 "Hardcoded user path in $rel"
+        portable=0
+      fi
+    done
+  fi
+  assert_true "$portable" "No hardcoded user paths in ${#repo_files[@]} files"
+
+  printf '\n== Git executable permissions ==\n'
+  if [ -d "$REPO_ROOT/.git" ] && command -v git >/dev/null 2>&1; then
+    local exec_rel ls_out
+    for exec_rel in setup dotagents/scripts/sync.sh .githooks/post-merge .githooks/post-rewrite; do
+      ls_out="$(git -C "$REPO_ROOT" ls-files -s -- "$exec_rel" 2>/dev/null || true)"
+      if [[ "$ls_out" =~ ^100755[[:space:]] ]]; then
+        assert_true 1 "$exec_rel: git mode is 100755"
+      else
+        assert_true 0 "$exec_rel: git mode is 100755"
+      fi
+    done
+  else
+    printf '[SKIP] Git mode check skipped\n'
+  fi
+
+  printf '\n== dotagents local manifests & hooks ==\n'
+  if command -v node >/dev/null 2>&1; then
+    if node --check "$REPO_ROOT/dotagents/.agents/hooks/session-start.mjs"; then
+      assert_true 1 "dotagents/.agents/hooks/session-start.mjs passes node --check"
+    else
+      assert_true 0 "dotagents/.agents/hooks/session-start.mjs passes node --check"
+    fi
+  else
+    printf '[SKIP] node --check skipped (node not installed)\n'
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    if python3 - "$REPO_ROOT" <<'PYEOF'
+import json, os, sys
+root = sys.argv[1]
+for rel in ("dotagents/.agents/rules.json", "dotagents/.agents/opencode.defaults.json"):
+    p = os.path.join(root, rel)
+    with open(p, "r", encoding="utf-8") as f:
+        json.load(f)
+PYEOF
+    then
+      assert_true 1 "dotagents JSON configs are valid"
+    else
+      assert_true 0 "dotagents JSON configs are valid"
+    fi
+  fi
+
+  printf '\n== Global wiring ==\n'
+  if [ "$SKIP_GLOBAL" -eq 1 ]; then
+    printf '[SKIP] Global wiring checks skipped (--skip-global)\n'
+  elif [ -f "$STATE_FILE" ]; then
+    if has_utf8_bom "$STATE_FILE"; then
+      assert_true 0 ".dotfiles-state.json has no BOM"
+    else
+      assert_true 1 ".dotfiles-state.json has no BOM"
+    fi
+    if [ -d "$REPO_ROOT/.git" ] && command -v git >/dev/null 2>&1; then
+      local hp
+      hp="$(git -C "$REPO_ROOT" config --local --get core.hooksPath 2>/dev/null || true)"
+      assert_true "$([ "$hp" = ".githooks" ] && echo 1 || echo 0)" "git config --local core.hooksPath is .githooks"
+    fi
+    if read_saved_modules; then
+      local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+      if array_contains "nvim" "${SAVED_MODULES[@]}"; then
+        local nvim_link="$xdg_cfg/nvim"
+        local nvim_exp resolved
+        nvim_exp="$(cd -- "$REPO_ROOT/nvim" && pwd -P)"
+        if [ -L "$nvim_link" ]; then
+          resolved="$(resolve_link_target "$nvim_link")"
+          assert_true "$([ "$resolved" = "$nvim_exp" ] && echo 1 || echo 0)" "$nvim_link symlink points to dotfiles/nvim"
+        else
+          assert_true 0 "$nvim_link symlink points to dotfiles/nvim"
+        fi
+      fi
+      if array_contains "dotagents" "${SAVED_MODULES[@]}"; then
+        local skills_exp skills_res
+        skills_exp="$(cd -- "$REPO_ROOT/dotagents/.agents/skills" && pwd -P)"
+        if [ -L "$HOME/.agents/skills" ]; then
+          skills_res="$(resolve_link_target "$HOME/.agents/skills")"
+          assert_true "$([ "$skills_res" = "$skills_exp" ] && echo 1 || echo 0)" "~/.agents/skills symlink points to dotagents/.agents/skills"
+        else
+          assert_true 0 "~/.agents/skills symlink points to dotagents/.agents/skills"
+        fi
+        if [ -L "$HOME/.claude/skills" ]; then
+          skills_res="$(resolve_link_target "$HOME/.claude/skills")"
+          assert_true "$([ "$skills_res" = "$skills_exp" ] && echo 1 || echo 0)" "~/.claude/skills symlink points to dotagents/.agents/skills"
+        fi
+        local mf
+        for mf in skills.json rules.json hooks.json; do
+          if [ -f "$HOME/.gemini/config/$mf" ] && grep -q "$REPO_ROOT/dotagents" "$HOME/.gemini/config/$mf"; then
+            assert_true 1 "~/.gemini/config/$mf references this repository"
+          else
+            assert_true 0 "~/.gemini/config/$mf references this repository"
+          fi
+        done
+        local oc_path="$xdg_cfg/opencode/opencode.jsonc"
+        if [ -f "$oc_path" ] && grep -q "$REPO_ROOT/dotagents/.agents/rules/common/env-and-safety.md" "$oc_path" && ! grep -q "rules/commander" "$oc_path"; then
+          assert_true 1 "$oc_path has rules/common only"
+        else
+          assert_true 0 "$oc_path has rules/common only"
+        fi
+      fi
+    fi
+  else
+    printf '[SKIP] .dotfiles-state.json not present yet (run ./setup)\n'
+  fi
+
+  printf '\nSummary: %d passed, %d failed\n' "$pass_count" "$fail_count"
+  [ "$fail_count" -eq 0 ]
+}
+
+if [ "$VALIDATE_MODE" -eq 1 ]; then
+  if [ "$ALL_MODE" -eq 1 ] || [ -n "$MODULES_ARG" ] || [ "$UPDATE_MODE" -eq 1 ] || [ "$SYNC_SAVED" -eq 1 ] || [ "$CHECK_ONLY" -eq 1 ]; then
+    printf '%s\n' 'Cannot combine --validate with setup/update/check flags or module arguments.' >&2
+    exit 1
+  fi
+  run_validate_linux
+  exit $?
+fi
+
+if [ "$ALL_MODE" -eq 1 ] && [ -n "$MODULES_ARG" ]; then
+  printf 'Cannot combine --all and explicit module names.\n' >&2
+  exit 1
+fi
+if [ "$SYNC_SAVED" -eq 1 ] && { [ "$ALL_MODE" -eq 1 ] || [ -n "$MODULES_ARG" ] || [ "$UPDATE_MODE" -eq 1 ]; }; then
+  printf 'Cannot combine --sync-saved with --all, module names, or --update.\n' >&2
+  exit 1
+fi
+
+SELECTED_MODULES=()
+
+resolve_modules_csv() {
+  local raw="$1"
+  local part trimmed canonical
+  local IFS=','
+  SELECTED_MODULES=()
+  for part in $raw; do
+    trimmed="${part#"${part%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [ -z "$trimmed" ] && continue
+    if ! canonical="$(canonical_module_name "$trimmed")"; then
+      printf 'Unknown module '\''%s'\''. Valid modules: %s\n' "$trimmed" "${MODULE_NAMES[*]}" >&2
+      exit 1
+    fi
+    if ! array_contains "$canonical" ${SELECTED_MODULES[@]+"${SELECTED_MODULES[@]}"}; then
+      SELECTED_MODULES+=("$canonical")
+    fi
+  done
+  if [ "${#SELECTED_MODULES[@]}" -eq 0 ]; then
+    printf 'No valid modules specified.\n' >&2
+    exit 1
+  fi
+}
+
+save_modules_state() {
+  local i
+  {
+    printf '{\n  "modules": [\n'
+    for i in "${!SELECTED_MODULES[@]}"; do
+      if [ "$i" -lt $((${#SELECTED_MODULES[@]} - 1)) ]; then
+        printf '    "%s",\n' "${SELECTED_MODULES[$i]}"
+      else
+        printf '    "%s"\n' "${SELECTED_MODULES[$i]}"
+      fi
+    done
+    printf '  ]\n}\n'
+  } > "$STATE_FILE"
+}
+
+select_modules_interactive() {
+  local -a initial=("$@")
+  local -a flags=()
+  local i j line eof tok had_input=0 any_selected
+  for i in "${!MODULE_NAMES[@]}"; do
+    if array_contains "${MODULE_NAMES[$i]}" ${initial[@]+"${initial[@]}"}; then
+      flags+=(1)
+    else
+      flags+=(0)
+    fi
+  done
+
+  while true; do
+    printf '\nDotfiles setup (%s)\n' "$REPO_ROOT"
+    for i in "${!MODULE_NAMES[@]}"; do
+      local mark="[ ]"
+      [ "${flags[$i]}" -eq 1 ] && mark="[x]"
+      printf '  [%d] %s %-12s - %s\n' "$((i + 1))" "$mark" "${MODULE_NAMES[$i]}" "${MODULE_DESCS[$i]}"
+    done
+    printf "Select modules (1-%d to toggle, 'a'=all, 'n'=none, 'q'=quit, Enter=apply): " "${#MODULE_NAMES[@]}"
+    eof=0
+    if ! IFS= read -r line; then
+      eof=1
+    fi
+    if [ "$eof" -eq 1 ] && [ -z "${line:-}" ]; then
+      printf '\n'
+      if [ "$had_input" -eq 0 ]; then
+        printf 'Interactive input ended immediately (EOF). Use --all or module names.\n' >&2
+        exit 1
+      fi
+      any_selected=0
+      for i in "${!flags[@]}"; do
+        [ "${flags[$i]}" -eq 1 ] && any_selected=1
+      done
+      if [ "$any_selected" -eq 1 ]; then
+        break
+      fi
+      printf 'No modules selected at EOF; cancelled.\n'
+      exit 0
+    fi
+    had_input=1
+    line="${line//$'\r'/}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+
+    if [ -z "$line" ]; then
+      any_selected=0
+      for i in "${!flags[@]}"; do
+        [ "${flags[$i]}" -eq 1 ] && any_selected=1
+      done
+      if [ "$any_selected" -eq 0 ]; then
+        printf "At least one module must be selected (or enter 'q' to cancel).\n"
+        continue
+      fi
+      break
+    fi
+
+    case "$line" in
+      q|quit|Q|QUIT)
+        printf 'Cancelled.\n'
+        exit 0
+        ;;
+      a|all|A|ALL)
+        for i in "${!flags[@]}"; do flags[$i]=1; done
+        continue
+        ;;
+      n|none|N|NONE)
+        for i in "${!flags[@]}"; do flags[$i]=0; done
+        continue
+        ;;
+    esac
+
+    line="${line//,/ }"
+    for tok in $line; do
+      if [[ "$tok" =~ ^[0-9]+$ ]] && [ "$tok" -ge 1 ] && [ "$tok" -le "${#MODULE_NAMES[@]}" ]; then
+        j=$((tok - 1))
+        if [ "${flags[$j]}" -eq 1 ]; then
+          flags[$j]=0
+        else
+          flags[$j]=1
+        fi
+      else
+        printf "Invalid selection '%s'. Enter 1-%d, 'a', 'n', 'q', or Enter.\n" "$tok" "${#MODULE_NAMES[@]}"
+      fi
+    done
+  done
+
+  SELECTED_MODULES=()
+  for i in "${!MODULE_NAMES[@]}"; do
+    if [ "${flags[$i]}" -eq 1 ]; then
+      SELECTED_MODULES+=("${MODULE_NAMES[$i]}")
+    fi
+  done
+}
+
+make_unique_backup_path() {
+  local orig="$1"
+  local stamp candidate suffix
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  candidate="${orig}.bak.${stamp}"
+  suffix=1
+  while [ -e "$candidate" ] || [ -L "$candidate" ]; do
+    candidate="${orig}.bak.${stamp}-${suffix}"
+    suffix=$((suffix + 1))
+  done
+  printf '%s\n' "$candidate"
+}
+
+SUMMARY_ROWS=()
+HAS_ERROR=0
+
+sync_nvim() {
+  local src="$REPO_ROOT/nvim"
+  local xdg_config="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local link_path="$xdg_config/nvim"
+  local expected resolved raw_target bak_path
+
+  if [ ! -d "$src" ]; then
+    SUMMARY_ROWS+=("nvim config|$link_path|[ERROR]|Source missing: $src")
+    HAS_ERROR=1
+    return
+  fi
+  expected="$(cd -- "$src" && pwd -P)"
+
+  if [ -L "$link_path" ]; then
+    resolved="$(resolve_link_target "$link_path")"
+    if [ -n "$resolved" ] && [ "$resolved" = "$expected" ]; then
+      SUMMARY_ROWS+=("nvim config|$link_path|[OK]|Symlink points to target")
+      return
+    fi
+    raw_target="$(readlink "$link_path" 2>/dev/null || true)"
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+      if [ -n "$raw_target" ]; then
+        SUMMARY_ROWS+=("nvim config|$link_path|[PENDING]|Symlink points elsewhere: $raw_target")
+      else
+        SUMMARY_ROWS+=("nvim config|$link_path|[PENDING]|Symlink points elsewhere")
+      fi
+      return
+    fi
+    if rm -f -- "$link_path" && ln -s -- "$src" "$link_path"; then
+      SUMMARY_ROWS+=("nvim config|$link_path|[UPDATED]|Symlink -> $src")
+    else
+      SUMMARY_ROWS+=("nvim config|$link_path|[ERROR]|Failed to replace symlink")
+      HAS_ERROR=1
+    fi
+    return
+  fi
+
+  if [ -e "$link_path" ]; then
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+      SUMMARY_ROWS+=("nvim config|$link_path|[PENDING]|Real directory/file exists; will back up to *.bak.<timestamp> and link")
+      return
+    fi
+    bak_path="$(make_unique_backup_path "$link_path")"
+    if mv -- "$link_path" "$bak_path" && ln -s -- "$src" "$link_path"; then
+      SUMMARY_ROWS+=("nvim config|$link_path|[UPDATED]|Backed up to $bak_path; Symlink -> $src")
+    else
+      SUMMARY_ROWS+=("nvim config|$link_path|[ERROR]|Failed to back up and create symlink")
+      HAS_ERROR=1
+    fi
+    return
+  fi
+
+  if [ "$CHECK_ONLY" -eq 1 ]; then
+    SUMMARY_ROWS+=("nvim config|$link_path|[PENDING]|Symlink missing")
+    return
+  fi
+  if mkdir -p -- "$(dirname -- "$link_path")" && ln -s -- "$src" "$link_path"; then
+    SUMMARY_ROWS+=("nvim config|$link_path|[UPDATED]|Symlink -> $src")
+  else
+    SUMMARY_ROWS+=("nvim config|$link_path|[ERROR]|Failed to create symlink")
+    HAS_ERROR=1
+  fi
+}
+
+sync_dotagents() {
+  local sync_sh="$REPO_ROOT/dotagents/scripts/sync.sh"
+  local -a args=("--backup-existing")
+  if [ "$CHECK_ONLY" -eq 1 ]; then
+    args+=("--check")
+  fi
+  if [ "$SKIP_CLAUDE" -eq 1 ]; then
+    args+=("--skip-claude")
+  fi
+  if [ ! -f "$sync_sh" ]; then
+    SUMMARY_ROWS+=("dotagents|$sync_sh|[ERROR]|sync.sh missing")
+    HAS_ERROR=1
+    return
+  fi
+  if bash "$sync_sh" "${args[@]}"; then
+    SUMMARY_ROWS+=("dotagents|$REPO_ROOT/dotagents|[DONE]|dotagents sync completed")
+  else
+    SUMMARY_ROWS+=("dotagents|$REPO_ROOT/dotagents|[ERROR]|dotagents sync failed")
+    HAS_ERROR=1
+  fi
+}
+
+if [ "$UPDATE_MODE" -eq 1 ]; then
+  if [ ! -d "$REPO_ROOT/.git" ]; then
+    printf 'Not a git repository: %s\n' "$REPO_ROOT" >&2
+    exit 1
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    printf 'git command not found in PATH.\n' >&2
+    exit 1
+  fi
+  if ! DOTFILES_SKIP_HOOK=1 git -C "$REPO_ROOT" pull --ff-only; then
+    printf 'git pull --ff-only failed. Resolve conflicts before syncing.\n' >&2
+    exit 1
+  fi
+fi
+
+if [ "$SYNC_SAVED" -eq 1 ]; then
+  if ! read_saved_modules; then
+    exit 0
+  fi
+  SELECTED_MODULES=("${SAVED_MODULES[@]}")
+elif [ "$ALL_MODE" -eq 1 ]; then
+  SELECTED_MODULES=("${MODULE_NAMES[@]}")
+elif [ -n "$MODULES_ARG" ]; then
+  resolve_modules_csv "$MODULES_ARG"
+elif [ "$UPDATE_MODE" -eq 1 ]; then
+  if ! read_saved_modules; then
+    printf 'Pull succeeded, but no saved selection (.dotfiles-state.json) was found. Run ./setup to choose modules.\n'
+    exit 0
+  fi
+  SELECTED_MODULES=("${SAVED_MODULES[@]}")
+elif [ "$CHECK_ONLY" -eq 1 ]; then
+  if read_saved_modules; then
+    SELECTED_MODULES=("${SAVED_MODULES[@]}")
+  else
+    SELECTED_MODULES=("${MODULE_NAMES[@]}")
+  fi
+else
+  if read_saved_modules; then
+    select_modules_interactive "${SAVED_MODULES[@]}"
+  else
+    select_modules_interactive "${MODULE_NAMES[@]}"
+  fi
+fi
+
+for mod in "${SELECTED_MODULES[@]}"; do
+  case "$mod" in
+    dotagents) sync_dotagents ;;
+    nvim) sync_nvim ;;
+    *)
+      SUMMARY_ROWS+=("$mod||[ERROR]|No handler registered")
+      HAS_ERROR=1
+      ;;
+  esac
+done
+
+if [ "$CHECK_ONLY" -eq 0 ] && [ "$HAS_ERROR" -eq 0 ]; then
+  if [ "$SYNC_SAVED" -eq 0 ]; then
+    save_modules_state
+  fi
+  if [ "$SKIP_HOOK" -eq 0 ] && [ -d "$REPO_ROOT/.git" ] && command -v git >/dev/null 2>&1; then
+    if [ "$(git -C "$REPO_ROOT" config --local --get core.hooksPath 2>/dev/null || true)" != ".githooks" ]; then
+      if ! git -C "$REPO_ROOT" config --local core.hooksPath .githooks; then
+        printf '[WARN] Failed to configure git core.hooksPath = .githooks\n' >&2
+      fi
+    fi
+  fi
+fi
+
+MODE_LABEL="apply"
+[ "$CHECK_ONLY" -eq 1 ] && MODE_LABEL="check-only"
+printf '\nDotfiles setup summary (%s) - modules: %s\n\n' "$MODE_LABEL" "${SELECTED_MODULES[*]}"
+for row in "${SUMMARY_ROWS[@]}"; do
+  IFS='|' read -r comp target status detail <<< "$row"
+  printf '  %-14s %-8s %s (%s)\n' "$comp" "$status" "$target" "$detail"
+done
+printf '\n'
+
+if [ "$HAS_ERROR" -ne 0 ]; then
+  exit 1
+fi
+exit 0
