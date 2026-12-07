@@ -81,9 +81,9 @@ function Sync-JsonObject {
     try {
         $parent = Split-Path -Parent $Path
         if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
         }
-        if ($exists) { Copy-Item -LiteralPath $Path -Destination ($Path + '.bak') -Force }
+        if ($exists) { Copy-Item -LiteralPath $Path -Destination ($Path + '.bak') -Force -ErrorAction Stop }
         $text = (ConvertTo-Json -InputObject $DesiredObject -Depth 20) + "`r`n"
         $null = $text | ConvertFrom-Json
         Write-Utf8NoBom -Path $Path -Text $text
@@ -101,9 +101,9 @@ function Sync-Link {
         try {
             $parent = Split-Path -Parent $LinkPath
             if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-                New-Item -ItemType Directory -Path $parent -Force | Out-Null
+                New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
             }
-            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -ErrorAction Stop | Out-Null
             return New-Result $Component $LinkPath '[UPDATED]' ("Junction -> " + $TargetPath)
         } catch {
             return New-Result $Component $LinkPath '[ERROR]' ("Failed to create junction: " + $_.Exception.Message)
@@ -124,8 +124,8 @@ function Sync-Link {
                 $bakPath = "$LinkPath.bak.$stamp-$suffix"
                 $suffix++
             }
-            Move-Item -LiteralPath $LinkPath -Destination $bakPath -Force
-            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+            Move-Item -LiteralPath $LinkPath -Destination $bakPath -Force -ErrorAction Stop
+            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -ErrorAction Stop | Out-Null
             return New-Result $Component $LinkPath '[UPDATED]' ("Backed up to $bakPath; Junction -> " + $TargetPath)
         } catch {
             return New-Result $Component $LinkPath '[ERROR]' ("Failed to back up and create junction: " + $_.Exception.Message)
@@ -142,7 +142,7 @@ function Sync-Link {
     }
     try {
         if ($item.PSIsContainer) { [System.IO.Directory]::Delete($LinkPath) } else { [System.IO.File]::Delete($LinkPath) }
-        New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+        New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -ErrorAction Stop | Out-Null
         return New-Result $Component $LinkPath '[UPDATED]' ("Junction -> " + $TargetPath)
     } catch {
         return New-Result $Component $LinkPath '[ERROR]' ("Failed to replace junction: " + $_.Exception.Message)

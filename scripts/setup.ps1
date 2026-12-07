@@ -296,9 +296,9 @@ function Sync-DirectoryJunction {
         try {
             $parent = Split-Path -Parent $LinkPath
             if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-                New-Item -ItemType Directory -Path $parent -Force | Out-Null
+                New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
             }
-            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -ErrorAction Stop | Out-Null
             return [PSCustomObject]@{ Component = $Component; Target = $LinkPath; Status = '[UPDATED]'; Detail = ("Junction -> " + $TargetPath) }
         } catch {
             return [PSCustomObject]@{ Component = $Component; Target = $LinkPath; Status = '[ERROR]'; Detail = ("Failed to create junction: " + $_.Exception.Message) }
@@ -316,11 +316,11 @@ function Sync-DirectoryJunction {
                 $bakPath = "$LinkPath.bak.$stamp-$suffix"
                 $suffix++
             }
-            Move-Item -LiteralPath $LinkPath -Destination $bakPath -Force
-            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+            Move-Item -LiteralPath $LinkPath -Destination $bakPath -Force -ErrorAction Stop
+            New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -ErrorAction Stop | Out-Null
             return [PSCustomObject]@{ Component = $Component; Target = $LinkPath; Status = '[UPDATED]'; Detail = ("Backed up to $bakPath; Junction -> " + $TargetPath) }
         } catch {
-            return [PSCustomObject]@{ Component = $Component; Target = $LinkPath; Status = '[ERROR]'; Detail = ("Failed to back up and create junction: " + $_.Exception.Message) }
+            return [PSCustomObject]@{ Component = $Component; Target = $LinkPath; Status = '[ERROR]'; Detail = ("Failed to back up and create junction (close any open terminal/editor using it): " + $_.Exception.Message) }
         }
     }
     $currentTarget = Get-LinkTargetPath -Item $item
@@ -334,7 +334,7 @@ function Sync-DirectoryJunction {
     }
     try {
         if ($item.PSIsContainer) { [System.IO.Directory]::Delete($LinkPath) } else { [System.IO.File]::Delete($LinkPath) }
-        New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
+        New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath -ErrorAction Stop | Out-Null
         return [PSCustomObject]@{ Component = $Component; Target = $LinkPath; Status = '[UPDATED]'; Detail = ("Junction -> " + $TargetPath) }
     } catch {
         return [PSCustomObject]@{ Component = $Component; Target = $LinkPath; Status = '[ERROR]'; Detail = ("Failed to replace junction: " + $_.Exception.Message) }
