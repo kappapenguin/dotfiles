@@ -9,4 +9,5 @@ setup.cmd text eol=crlf
 *.md text eol=lf
 *.json text eol=lf
 *.jsonc text eol=lf
+*.yml text eol=lf
 *.ps1 text eol=crlf

@@ -18,13 +18,14 @@ dotfiles/
 ## 前提条件と 1 コマンドセットアップ
 
 - **Python 3.8+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.13`）。
+- **Neovim 0.10+** が必要です（`nvim` モジュール）。
 
 ```bash
 git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup   # Windows cmd.exe のみ .\setup
 ```
 
-既存の設定ディレクトリは `*.bak.<timestamp>`、JSON/JSONC は `*.bak` に退避されます。
+既存の設定ディレクトリと JSON/JSONC は `*.bak.<timestamp>` に退避されます。
 
 ## モジュール選択と統一コマンド
 
@@ -41,9 +42,11 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup --check                  # 変更なしの状態確認
 ./setup --update                 # git pull --ff-only + 保存済みモジュールを再同期 (-u)
 ./setup --validate               # 静的・環境リンクの一括検証 (--skip-global でローカルのみ)
-./setup --skip-claude            # ~/.claude/skills リンクを省略 (dotagents)
-./setup --skip-hook              # git core.hooksPath の自動設定をスキップ
+./setup --skip-claude            # ~/.claude/skills リンクを省略 (--no-skip-claude で解除)
+./setup --skip-hook              # git core.hooksPath の自動設定をスキップ (--no-skip-hook で解除)
 ```
+
+指定モジュールのみの適用は保存済みの選択へマージされ、`--all` または対話選択では全選択がそのまま保存されます。
 
 ## 更新とモジュールの追加
 

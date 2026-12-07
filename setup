@@ -8,7 +8,7 @@ PY_CHECK='import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'
 has_py() {
   cmd="$1"
   shift
-  command -v "$cmd" >/dev/null 2>&1 && "$cmd" "$@" -c "$PY_CHECK" >/dev/null 2>&1
+  command -v "$cmd" >/dev/null 2>&1 && "$cmd" ${1+"$@"} -c "$PY_CHECK" >/dev/null 2>&1
 }
 
 case "$(uname -s)" in
@@ -16,6 +16,8 @@ case "$(uname -s)" in
     if command -v cygpath >/dev/null 2>&1; then
       SETUP_PY="$(cygpath -w "$SETUP_PY")"
     fi
+    # Require native Windows Python: skip MSYS2/Cygwin builds (sys.platform != win32).
+    PY_CHECK='import sys; sys.exit(0 if sys.platform == "win32" and sys.version_info >= (3, 8) else 1)'
     has_py py -3 && exec py -3 "$SETUP_PY" ${1+"$@"}
     has_py python && exec python "$SETUP_PY" ${1+"$@"}
     has_py python3 && exec python3 "$SETUP_PY" ${1+"$@"}
