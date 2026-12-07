@@ -1,0 +1,6 @@
+{
+  "entries": [
+    { "path": ".agents/rules/common" },
+    { "path": ".agents/rules/commander" }
+  ]
+}
