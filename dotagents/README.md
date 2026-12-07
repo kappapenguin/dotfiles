@@ -9,7 +9,7 @@ dotagents/
 ├─ .agents/            # rules/common/ · rules/commander/ · rules.json
 │                      # opencode.defaults.json · hooks/session-start.mjs
 │                      # skills/  (3 スキル)
-├─ AGENTS.md · README.md · .gitignore
+├─ AGENTS.md · README.md
 ```
 
 ## 使い方

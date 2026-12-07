@@ -1,11 +1,12 @@
 @echo off
 setlocal
 set "SETUP_PY=%~dp0setup.py"
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >nul 2>nul
+set "PY_CHECK=import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)"
+py -3 -c "%PY_CHECK%" >nul 2>nul
 if not errorlevel 1 goto run_py
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >nul 2>nul
+python -c "%PY_CHECK%" >nul 2>nul
 if not errorlevel 1 goto run_python
-python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >nul 2>nul
+python3 -c "%PY_CHECK%" >nul 2>nul
 if not errorlevel 1 goto run_python3
 echo Python 3.8+ not found. Install via: winget install -e --id Python.Python.3.13 1>&2
 exit /b 1

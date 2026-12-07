@@ -3,29 +3,28 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 SETUP_PY="$SCRIPT_DIR/setup.py"
+PY_CHECK='import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'
+
+has_py() {
+  cmd="$1"
+  shift
+  command -v "$cmd" >/dev/null 2>&1 && "$cmd" "$@" -c "$PY_CHECK" >/dev/null 2>&1
+}
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     if command -v cygpath >/dev/null 2>&1; then
       SETUP_PY="$(cygpath -w "$SETUP_PY")"
     fi
-    if command -v py >/dev/null 2>&1 && py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1; then
-      exec py -3 "$SETUP_PY" ${1+"$@"}
-    fi
-    if command -v python >/dev/null 2>&1 && python -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1; then
-      exec python "$SETUP_PY" ${1+"$@"}
-    fi
-    if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1; then
-      exec python3 "$SETUP_PY" ${1+"$@"}
-    fi
+    has_py py -3 && exec py -3 "$SETUP_PY" ${1+"$@"}
+    has_py python && exec python "$SETUP_PY" ${1+"$@"}
+    has_py python3 && exec python3 "$SETUP_PY" ${1+"$@"}
     printf 'Python 3.8+ not found. Install via: winget install -e --id Python.Python.3.13\n' >&2
     exit 1
     ;;
   *)
     for cand in python3 python; do
-      if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1; then
-        exec "$cand" "$SETUP_PY" ${1+"$@"}
-      fi
+      has_py "$cand" && exec "$cand" "$SETUP_PY" ${1+"$@"}
     done
     printf 'Python 3.8+ not found. Please install python3.\n' >&2
     exit 1

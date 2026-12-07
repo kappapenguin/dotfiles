@@ -1,4 +1,6 @@
 .dotfiles-state.json
+__pycache__/
+*.pyc
 *.bak
 *.bak.*
 *.tmp

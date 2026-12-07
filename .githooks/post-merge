@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 set -eu
 
 if [ "${DOTFILES_SKIP_HOOK:-0}" = "1" ]; then
