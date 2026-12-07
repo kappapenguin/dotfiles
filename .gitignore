@@ -1,0 +1,8 @@
+.dotfiles-state.json
+*.bak
+*.bak.*
+*.tmp
+.DS_Store
+Thumbs.db
+tmp/
+logs/
