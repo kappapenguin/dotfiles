@@ -1,25 +1,25 @@
 # dotfiles
 
 Windows / Linux の好きな場所にクローンし、対話選択または 1 コマンド (`./setup`) でセットアップできるクロスプラットフォーム dotfiles リポジトリです。
-設定の実体はクローン先に置いたままシンボリックリンク / ジャンクションで各環境へ接続するため、本体の編集がそのまま反映され、`git pull` で最新化と再同期も行えます。
+本体ロジックはすべて単一ファイル [setup.py](setup.py)（Python 3.8+ 標準ライブラリのみ）に集約されており、`setup` / `setup.cmd` は各 OS から `setup.py` を呼び出すだけの薄いランチャーです。設定の実体はクローン先に置いたままリンクで接続するため編集が即座に反映され、`git pull` で自動更新も行えます。
 
 ## 構成
 
 ```text
 dotfiles/
-├─ setup                  # 統一エントリポイント (Linux/macOS/WSL/Git Bash; Windows PowerShell へも自動転送)
-├─ setup.cmd              # Windows (PowerShell / cmd) から ./setup (.\setup) で呼ぶためのランチャー
+├─ setup.py               # 統一セットアップ / 同期 / 更新 / 検証本体 (単一ファイル)
+├─ setup                  # POSIX (Linux/macOS/WSL/Git Bash) 用薄いランチャー
+├─ setup.cmd              # Windows (PowerShell/cmd) から ./setup (.\setup) で呼ぶ薄いランチャー
 ├─ dotagents/             # AI エージェント共通ルール・スキル・フック・OpenCode 既定設定
 ├─ nvim/                  # LazyVim ベースの Neovim 設定
-├─ scripts/
-│  ├─ setup.ps1           # Windows 側セットアップ本体
-│  └─ validate.ps1        # リポジトリ全体・エンコーディング・リンク状態の一括検証
 └─ .githooks/             # git pull (merge / rebase) 後に選択済みモジュールを自動再同期
 ```
 
-## 1 コマンドセットアップ
+## 前提条件と 1 コマンドセットアップ
 
-任意のディレクトリにクローンし、Windows / Linux 共通の `./setup` コマンドを実行します（cmd.exe のみ `.\setup`）。
+- **Python 3.8+** が必要です（新しい Windows 環境で未導入の場合は `winget install -e --id Python.Python.3.13`）。
+
+任意のディレクトリにクローンし、Windows / Linux 共通の `./setup` コマンドを実行します（`cmd.exe` のみ `.\setup`）。
 
 ```bash
 git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
@@ -59,4 +59,4 @@ Windows (PowerShell / Git Bash) でも Linux / macOS でもオプションは完
 ## モジュールの追加方法
 
 1. リポジトリ直下に新しいディレクトリ（例: `wezterm/`）を追加します。
-2. `scripts/setup.ps1` の `$ModuleRegistry` と `Invoke-ModuleSync`、`setup` の `MODULE_NAMES` / `MODULE_DESCS` と `case "$mod"` にハンドラを追記します。
+2. `setup.py` の `MODULES` と同期ハンドラに追記するだけで Windows / Linux 両方に反映されます。
