@@ -17,5 +17,5 @@ Never write general knowledge Neon already knows. Record only personal policies,
 
 ## Encoding and portability
 
-- `.ps1` = UTF-8 **with** BOM (PS 5.1: no `&&`/`||`, use `;` and `$LASTEXITCODE`); `.md`/`.json`/`.jsonc`/`.gitignore` = UTF-8 **without** BOM.
+- `.ps1` = UTF-8 **with** BOM; `.md`/`.json`/`.jsonc`/`.gitignore` = UTF-8 **without** BOM.
 - Zero machine-local paths or usernames; use `~`, `<REPO>`, or relative paths.
