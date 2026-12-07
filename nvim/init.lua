@@ -12,7 +12,7 @@ local last_scroll_time = 0
 local function mark_scroll(cmd)
   local keys = vim.api.nvim_replace_termcodes(cmd, true, false, true)
   return function()
-    local now = vim.uv.now()
+    local now = (vim.uv or vim.loop).now()
 
     if now - last_scroll_time > 700 then
       vim.cmd("normal! m'")
@@ -45,7 +45,9 @@ local function options(expandtab)
   end
 
   -- options
-  vim.opt.clipboard = "unnamedplus"
+  if not vim.env.SSH_TTY then
+    vim.opt.clipboard = "unnamedplus"
+  end
   vim.opt_local.formatoptions:remove({ "c", "r", "o" })
   vim.opt.spell = false
   vim.opt.wrap = true
@@ -61,7 +63,9 @@ end
 -- apply options
 options()
 --   space indent
+local opt_group = vim.api.nvim_create_augroup("user_options", { clear = true })
 vim.api.nvim_create_autocmd("FileType", {
+  group = opt_group,
   pattern = "*",
   callback = function()
     options()
@@ -69,7 +73,8 @@ vim.api.nvim_create_autocmd("FileType", {
 })
 --   tab indent
 vim.api.nvim_create_autocmd("FileType", {
-  pattern = "gdscript",
+  group = opt_group,
+  pattern = { "gdscript", "make" },
   callback = function()
     options(false)
   end,
