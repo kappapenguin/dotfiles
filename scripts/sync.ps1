@@ -9,18 +9,13 @@ if ($Help) {
     Write-Host "sync.ps1 - wire this repository's .agents/ into global agent environments"
     Write-Host ""
     Write-Host "Usage:"
-    Write-Host "  .\scripts\sync.ps1              Apply changes (existing files are backed up to *.bak)"
-    Write-Host "  .\scripts\sync.ps1 -CheckOnly   Report [OK]/[PENDING]/[ERROR] without writing anything"
+    Write-Host "  .\scripts\sync.ps1              Apply (existing files are backed up to *.bak)"
+    Write-Host "  .\scripts\sync.ps1 -CheckOnly   Report [OK]/[PENDING]/[ERROR] without writing"
     Write-Host "  .\scripts\sync.ps1 -SkipClaude  Do not manage the ~/.claude/skills junction"
     Write-Host "  .\scripts\sync.ps1 -Help        Show this help"
     Write-Host ""
-    Write-Host "Targets:"
-    Write-Host "  ~/.gemini/config/skills.json"
-    Write-Host "  ~/.gemini/config/rules.json"
-    Write-Host "  ~/.gemini/config/hooks.json"
-    Write-Host "  ~/.agents/skills            (junction)"
-    Write-Host "  ~/.claude/skills            (junction, unless -SkipClaude)"
-    Write-Host "  ~/.config/opencode/opencode.jsonc"
+    Write-Host "Targets: ~/.gemini/config/{skills,rules,hooks}.json, ~/.agents/skills, ~/.claude/skills,"
+    Write-Host "         ~/.config/opencode/opencode.jsonc"
     exit 0
 }
 
@@ -31,474 +26,229 @@ $RepoRootSlash = $RepoRoot -replace '\\', '/'
 $results = @()
 
 function New-Result {
-    param(
-        [string]$Component,
-        [string]$Target,
-        [string]$Status,
-        [string]$Detail
-    )
-    return [PSCustomObject]@{
-        Component = $Component
-        Target    = $Target
-        Status    = $Status
-        Detail    = $Detail
-    }
+    param([string]$Component, [string]$Target, [string]$Status, [string]$Detail)
+    [PSCustomObject]@{ Component = $Component; Target = $Target; Status = $Status; Detail = $Detail }
 }
 
-function Test-JsonEquivalent {
-    param(
-        [string]$ExistingText,
-        [string]$DesiredText
-    )
+# Reads a JSON/JSONC file into @{ Exists; Object; Compressed; Error } for diffing.
+function Get-JsonState {
+    param([string]$Path)
+    $state = @{ Exists = $false; Object = $null; Compressed = ''; Error = '' }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $state }
+    $state.Exists = $true
     try {
-        $existingObject = $ExistingText | ConvertFrom-Json
-        $desiredObject = $DesiredText | ConvertFrom-Json
-        $existingCompressed = $existingObject | ConvertTo-Json -Depth 20 -Compress
-        $desiredCompressed = $desiredObject | ConvertTo-Json -Depth 20 -Compress
-        return ($existingCompressed -eq $desiredCompressed)
-    } catch {
-        return $false
-    }
+        $object = ConvertFrom-Jsonc -Text (Read-Utf8Text -Path $Path)
+        if ($null -eq $object) { $object = [PSCustomObject]@{} }
+        $state.Object = $object
+        $state.Compressed = Get-CompressedJson -Object $object
+    } catch { $state.Error = $_.Exception.Message }
+    return $state
 }
 
-function Sync-JsonFile {
+# One writer for every JSON/JSONC target: diff, -CheckOnly, .bak, no-BOM write, round-trip check.
+function Sync-JsonObject {
     param(
         [string]$Component,
         [string]$Path,
-        [string]$DesiredText,
-        [switch]$CheckOnly
+        [object]$DesiredObject,
+        [string]$ExistingCompressed = '',
+        [string]$ParseError = '',
+        [switch]$CheckOnly,
+        [string]$OkDetail = 'Content matches',
+        [string]$CreateDetail = 'Written (UTF-8, no BOM)',
+        [string]$UpdateDetail = 'Written (UTF-8, no BOM)'
     )
+    if ($ParseError -ne '') {
+        return New-Result $Component $Path '[ERROR]' ("Cannot parse existing JSON: " + $ParseError)
+    }
     $exists = Test-Path -LiteralPath $Path -PathType Leaf
     if ($exists) {
-        $existingText = Read-Utf8Text -Path $Path
-        $equivalent = Test-JsonEquivalent -ExistingText $existingText -DesiredText $DesiredText
         $hasBom = Test-HasBom -Path $Path
-        if ($equivalent -and (-not $hasBom)) {
-            return New-Result -Component $Component -Target $Path -Status '[OK]' -Detail 'Content matches'
-        }
+        $upToDate = ($ExistingCompressed -ne '') -and (-not $hasBom) -and ($ExistingCompressed -eq (Get-CompressedJson -Object $DesiredObject))
+        if ($upToDate) { return New-Result $Component $Path '[OK]' $OkDetail }
         if ($CheckOnly) {
             $detail = 'Content differs'
-            if ($hasBom) {
-                $detail = 'Unexpected BOM'
-            }
-            return New-Result -Component $Component -Target $Path -Status '[PENDING]' -Detail $detail
+            if ($hasBom) { $detail = 'Unexpected BOM' }
+            return New-Result $Component $Path '[PENDING]' $detail
         }
-        Copy-Item -LiteralPath $Path -Destination ($Path + '.bak') -Force
     } elseif ($CheckOnly) {
-        return New-Result -Component $Component -Target $Path -Status '[PENDING]' -Detail 'File missing'
+        return New-Result $Component $Path '[PENDING]' 'File missing'
     }
-
-    Write-Utf8NoBom -Path $Path -Text $DesiredText
-    return New-Result -Component $Component -Target $Path -Status '[UPDATED]' -Detail 'Written (UTF-8, no BOM)'
+    $detail = $UpdateDetail
+    if (-not $exists) { $detail = $CreateDetail }
+    try {
+        $parent = Split-Path -Parent $Path
+        if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        if ($exists) { Copy-Item -LiteralPath $Path -Destination ($Path + '.bak') -Force }
+        $text = (ConvertTo-Json -InputObject $DesiredObject -Depth 20) + "`r`n"
+        $null = $text | ConvertFrom-Json
+        Write-Utf8NoBom -Path $Path -Text $text
+        return New-Result $Component $Path '[UPDATED]' $detail
+    } catch {
+        return New-Result $Component $Path '[ERROR]' ("Failed to write JSON: " + $_.Exception.Message)
+    }
 }
 
 function Sync-Link {
-    param(
-        [string]$Component,
-        [string]$LinkPath,
-        [string]$TargetPath,
-        [string]$ExpectedTarget,
-        [switch]$CheckOnly
-    )
-
+    param([string]$Component, [string]$LinkPath, [string]$TargetPath, [string]$ExpectedTarget, [switch]$CheckOnly)
     if (-not (Test-Path -LiteralPath $LinkPath)) {
-        if ($CheckOnly) {
-            return New-Result -Component $Component -Target $LinkPath -Status '[PENDING]' -Detail 'Junction missing'
-        }
+        if ($CheckOnly) { return New-Result $Component $LinkPath '[PENDING]' 'Junction missing' }
         try {
             $parent = Split-Path -Parent $LinkPath
             if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
                 New-Item -ItemType Directory -Path $parent -Force | Out-Null
             }
             New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
-            return New-Result -Component $Component -Target $LinkPath -Status '[UPDATED]' -Detail ("Junction -> " + $TargetPath)
+            return New-Result $Component $LinkPath '[UPDATED]' ("Junction -> " + $TargetPath)
         } catch {
-            return New-Result -Component $Component -Target $LinkPath -Status '[ERROR]' -Detail ("Failed to create junction: " + $_.Exception.Message)
+            return New-Result $Component $LinkPath '[ERROR]' ("Failed to create junction: " + $_.Exception.Message)
         }
     }
-
     $item = Get-Item -LiteralPath $LinkPath -Force
-    $isReparsePoint = (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-
-    if (-not $isReparsePoint) {
-        return New-Result -Component $Component -Target $LinkPath -Status '[ERROR]' -Detail 'Real directory/file exists; refusing to delete'
+    if ((($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+        return New-Result $Component $LinkPath '[ERROR]' 'Real directory/file exists; refusing to delete'
     }
-
     $currentTarget = Get-LinkTargetPath -Item $item
     if (($currentTarget -ne '') -and ($currentTarget -eq $ExpectedTarget)) {
-        return New-Result -Component $Component -Target $LinkPath -Status '[OK]' -Detail 'Junction points to target'
+        return New-Result $Component $LinkPath '[OK]' 'Junction points to target'
     }
-
     if ($CheckOnly) {
         $detail = 'Junction points elsewhere'
-        if ($currentTarget -ne '') {
-            $detail = "Junction points elsewhere: $currentTarget"
-        }
-        return New-Result -Component $Component -Target $LinkPath -Status '[PENDING]' -Detail $detail
+        if ($currentTarget -ne '') { $detail = "Junction points elsewhere: $currentTarget" }
+        return New-Result $Component $LinkPath '[PENDING]' $detail
     }
-
     try {
-        if ($item.PSIsContainer) {
-            [System.IO.Directory]::Delete($LinkPath)
-        } else {
-            [System.IO.File]::Delete($LinkPath)
-        }
+        if ($item.PSIsContainer) { [System.IO.Directory]::Delete($LinkPath) } else { [System.IO.File]::Delete($LinkPath) }
         New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath | Out-Null
-        return New-Result -Component $Component -Target $LinkPath -Status '[UPDATED]' -Detail ("Junction -> " + $TargetPath)
+        return New-Result $Component $LinkPath '[UPDATED]' ("Junction -> " + $TargetPath)
     } catch {
-        return New-Result -Component $Component -Target $LinkPath -Status '[ERROR]' -Detail ("Failed to replace junction: " + $_.Exception.Message)
+        return New-Result $Component $LinkPath '[ERROR]' ("Failed to replace junction: " + $_.Exception.Message)
     }
 }
 
-# ---------------------------------------------------------------------------
-# Step A - Antigravity global manifests
-# ---------------------------------------------------------------------------
-$geminiConfigDir = Join-Path $env:USERPROFILE '.gemini\config'
-$skillsJsonPath = Join-Path $geminiConfigDir 'skills.json'
-$rulesJsonPath = Join-Path $geminiConfigDir 'rules.json'
+# --- Step A - Antigravity global manifests and SessionStart hook ---
+$geminiDir = Join-Path $env:USERPROFILE '.gemini\config'
+$skillsPath = Join-Path $geminiDir 'skills.json'
+$rulesPath = Join-Path $geminiDir 'rules.json'
+$hooksPath = Join-Path $geminiDir 'hooks.json'
 
-$skillsObject = [PSCustomObject]@{
-    entries = @(
-        [PSCustomObject]@{ path = "$RepoRootSlash/.agents/skills" }
-    )
+$skillsObject = [PSCustomObject]@{ entries = @([PSCustomObject]@{ path = "$RepoRootSlash/.agents/skills" }) }
+$rulesObject = [PSCustomObject]@{ entries = @(
+    [PSCustomObject]@{ path = "$RepoRootSlash/.agents/rules/common" },
+    [PSCustomObject]@{ path = "$RepoRootSlash/.agents/rules/commander" }
+) }
+
+$skillsState = Get-JsonState -Path $skillsPath
+$results += Sync-JsonObject -Component 'Antigravity skills.json' -Path $skillsPath -DesiredObject $skillsObject -ExistingCompressed $skillsState.Compressed -CheckOnly:$CheckOnly
+$rulesState = Get-JsonState -Path $rulesPath
+$results += Sync-JsonObject -Component 'Antigravity rules.json' -Path $rulesPath -DesiredObject $rulesObject -ExistingCompressed $rulesState.Compressed -CheckOnly:$CheckOnly
+
+$hooksState = Get-JsonState -Path $hooksPath
+$hooksObject = $hooksState.Object
+if ($null -eq $hooksObject) { $hooksObject = [PSCustomObject]@{} }
+if ($hooksState.Error -eq '') {
+    $hookCommand = 'node "' + $RepoRootSlash + '/.agents/hooks/session-start.mjs"'
+    $hooksObject | Add-Member -Force -NotePropertyName 'agentcontrol-session-start' -NotePropertyValue ([PSCustomObject]@{
+        SessionStart = @([PSCustomObject]@{ type = 'command'; command = $hookCommand; timeout = 5 })
+    })
 }
-$rulesObject = [PSCustomObject]@{
-    entries = @(
-        [PSCustomObject]@{ path = "$RepoRootSlash/.agents/rules/common" },
-        [PSCustomObject]@{ path = "$RepoRootSlash/.agents/rules/commander" }
-    )
-}
+$results += Sync-JsonObject -Component 'Antigravity hooks.json' -Path $hooksPath -DesiredObject $hooksObject -ExistingCompressed $hooksState.Compressed -ParseError $hooksState.Error -CheckOnly:$CheckOnly -OkDetail 'SessionStart hook already current' -CreateDetail 'Created with SessionStart hook' -UpdateDetail 'Upserted SessionStart hook (backup written)'
 
-$skillsText = ($skillsObject | ConvertTo-Json -Depth 10) + "`r`n"
-$rulesText = ($rulesObject | ConvertTo-Json -Depth 10) + "`r`n"
-
-$geminiConfigExists = Test-Path -LiteralPath $geminiConfigDir -PathType Container
-if (-not $geminiConfigExists) {
-    if ($CheckOnly) {
-        $results += New-Result -Component 'Antigravity skills.json' -Target $skillsJsonPath -Status '[PENDING]' -Detail 'Config directory missing'
-        $results += New-Result -Component 'Antigravity rules.json' -Target $rulesJsonPath -Status '[PENDING]' -Detail 'Config directory missing'
-    } else {
-        try {
-            New-Item -ItemType Directory -Path $geminiConfigDir -Force | Out-Null
-            $geminiConfigExists = $true
-        } catch {
-            $results += New-Result -Component 'Antigravity config' -Target $geminiConfigDir -Status '[ERROR]' -Detail ("Failed to create directory: " + $_.Exception.Message)
-        }
-    }
-}
-
-if ($geminiConfigExists) {
-    $results += Sync-JsonFile -Component 'Antigravity skills.json' -Path $skillsJsonPath -DesiredText $skillsText -CheckOnly:$CheckOnly
-    $results += Sync-JsonFile -Component 'Antigravity rules.json' -Path $rulesJsonPath -DesiredText $rulesText -CheckOnly:$CheckOnly
-}
-
-# ---------------------------------------------------------------------------
-# Step A2 - Antigravity SessionStart hook (hooks.json)
-# ---------------------------------------------------------------------------
-$hooksJsonPath = Join-Path $geminiConfigDir 'hooks.json'
-$hookCommand = 'node "' + $RepoRootSlash + '/.agents/hooks/session-start.mjs"'
-$desiredHookEntry = [PSCustomObject]@{
-    SessionStart = @(
-        [PSCustomObject]@{
-            type    = 'command'
-            command = $hookCommand
-            timeout = 5
-        }
-    )
-}
-
-$hooksExists = Test-Path -LiteralPath $hooksJsonPath -PathType Leaf
-$hooksObject = $null
-$existingHooksCompressed = ''
-$hooksParseError = ''
-
-if ($hooksExists) {
-    try {
-        $hooksObject = (Read-Utf8Text -Path $hooksJsonPath) | ConvertFrom-Json
-        if ($null -eq $hooksObject) {
-            $hooksObject = [PSCustomObject]@{}
-        }
-        $existingHooksCompressed = ($hooksObject | ConvertTo-Json -Depth 20 -Compress)
-    } catch {
-        $hooksParseError = $_.Exception.Message
-    }
-} else {
-    $hooksObject = [PSCustomObject]@{}
-}
-
-if ($hooksParseError -ne '') {
-    $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[ERROR]' -Detail ("Cannot parse existing JSON: " + $hooksParseError)
-} else {
-    try {
-        $hooksObject | Add-Member -Force -NotePropertyName 'agentcontrol-session-start' -NotePropertyValue $desiredHookEntry
-        $newHooksText = ($hooksObject | ConvertTo-Json -Depth 20) + "`r`n"
-        $null = $newHooksText | ConvertFrom-Json
-
-        $hooksUnchanged = $false
-        if ($hooksExists -and ($existingHooksCompressed -ne '')) {
-            $newHooksCompressed = $hooksObject | ConvertTo-Json -Depth 20 -Compress
-            if (($existingHooksCompressed -eq $newHooksCompressed) -and (-not (Test-HasBom -Path $hooksJsonPath))) {
-                $hooksUnchanged = $true
-            }
-        }
-
-        if (-not $hooksExists) {
-            if ($CheckOnly) {
-                $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[PENDING]' -Detail 'File missing'
-            } else {
-                if (-not (Test-Path -LiteralPath $geminiConfigDir -PathType Container)) {
-                    New-Item -ItemType Directory -Path $geminiConfigDir -Force | Out-Null
-                }
-                Write-Utf8NoBom -Path $hooksJsonPath -Text $newHooksText
-                $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[UPDATED]' -Detail 'Created with SessionStart hook'
-            }
-        } elseif ($hooksUnchanged) {
-            $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[OK]' -Detail 'SessionStart hook already current'
-        } elseif ($CheckOnly) {
-            $hooksDetail = 'SessionStart hook needs update'
-            if (Test-HasBom -Path $hooksJsonPath) {
-                $hooksDetail = 'Unexpected BOM'
-            }
-            $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[PENDING]' -Detail $hooksDetail
-        } else {
-            Copy-Item -LiteralPath $hooksJsonPath -Destination ($hooksJsonPath + '.bak') -Force
-            Write-Utf8NoBom -Path $hooksJsonPath -Text $newHooksText
-            $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[UPDATED]' -Detail 'Upserted SessionStart hook (backup written)'
-        }
-    } catch {
-        $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[ERROR]' -Detail ("Failed to update hooks.json: " + $_.Exception.Message)
-    }
-}
-
-# ---------------------------------------------------------------------------
-# Step B - Cross-editor directory junctions
-# ---------------------------------------------------------------------------
+# --- Step B - Cross-editor directory junctions ---
 $skillsTargetPath = Join-Path $RepoRoot '.agents\skills'
 $skillsTargetNormalized = Get-NormalizedPath -Path $skillsTargetPath
-
-$linkSpecs = @(
-    [PSCustomObject]@{
-        Component = 'Generic agents skill link'
-        Path      = (Join-Path $env:USERPROFILE '.agents\skills')
-    }
-)
+$linkSpecs = @([PSCustomObject]@{ Component = 'Generic agents skill link'; Path = (Join-Path $env:USERPROFILE '.agents\skills') })
 if (-not $SkipClaude) {
-    $linkSpecs += [PSCustomObject]@{
-        Component = 'Claude skill link'
-        Path      = (Join-Path $env:USERPROFILE '.claude\skills')
-    }
+    $linkSpecs += [PSCustomObject]@{ Component = 'Claude skill link'; Path = (Join-Path $env:USERPROFILE '.claude\skills') }
 }
-
 foreach ($linkSpec in $linkSpecs) {
     $results += Sync-Link -Component $linkSpec.Component -LinkPath $linkSpec.Path -TargetPath $skillsTargetPath -ExpectedTarget $skillsTargetNormalized -CheckOnly:$CheckOnly
 }
 
-# ---------------------------------------------------------------------------
-# Step C - OpenCode global opencode.jsonc instructions
-# ---------------------------------------------------------------------------
+# --- Step C - OpenCode global opencode.jsonc defaults and rules/common instructions ---
 $commonRulesDir = Join-Path $RepoRoot '.agents\rules\common'
-$commonRuleFiles = @()
-if (Test-Path -LiteralPath $commonRulesDir -PathType Container) {
-    $commonRuleFiles = @(Get-ChildItem -LiteralPath $commonRulesDir -Filter '*.md' -File | Sort-Object Name)
-}
-
 $commonRulePaths = @()
-foreach ($ruleFile in $commonRuleFiles) {
-    $commonRulePaths += ($ruleFile.FullName -replace '\\', '/')
+if (Test-Path -LiteralPath $commonRulesDir -PathType Container) {
+    $commonRulePaths = @(Get-ChildItem -LiteralPath $commonRulesDir -Filter '*.md' -File | Sort-Object Name | ForEach-Object { $_.FullName -replace '\\', '/' })
 }
-
 $opencodePath = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
-$opencodeExists = Test-Path -LiteralPath $opencodePath -PathType Leaf
-$rawOpencodeText = ''
-$opencodeObject = $null
-$existingCompressed = ''
-$parseError = ''
-
-if ($opencodeExists) {
-    try {
-        $rawOpencodeText = Read-Utf8Text -Path $opencodePath
-        $cleanOpencodeText = Remove-JsoncExtras -Text $rawOpencodeText
-        $opencodeObject = $cleanOpencodeText | ConvertFrom-Json
-        $existingCompressed = ($opencodeObject | ConvertTo-Json -Depth 20 -Compress)
-    } catch {
-        $parseError = $_.Exception.Message
-    }
-} else {
-    $opencodeObject = [PSCustomObject]@{ '$schema' = 'https://opencode.ai/config.json' }
-}
-
-$opencodeDefaultsPath = Join-Path $RepoRoot '.agents\opencode.defaults.json'
-$opencodeDefaults = $null
+$defaultsPath = Join-Path $RepoRoot '.agents\opencode.defaults.json'
+$defaults = $null
 $defaultsError = ''
-
-if (-not (Test-Path -LiteralPath $opencodeDefaultsPath -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath $defaultsPath -PathType Leaf)) {
     $defaultsError = 'File missing'
 } else {
     try {
-        $opencodeDefaults = (Read-Utf8Text -Path $opencodeDefaultsPath) | ConvertFrom-Json
-    } catch {
-        $defaultsError = 'Invalid JSON: ' + $_.Exception.Message
-    }
+        $defaults = (Read-Utf8Text -Path $defaultsPath) | ConvertFrom-Json
+        if ($null -eq $defaults) { $defaultsError = 'Empty JSON document' }
+    } catch { $defaultsError = 'Invalid JSON: ' + $_.Exception.Message }
 }
-if (($defaultsError -eq '') -and ($null -eq $opencodeDefaults)) {
-    $defaultsError = 'Empty JSON document'
-}
+
+$opencodeState = $null
+if ($defaultsError -eq '') { $opencodeState = Get-JsonState -Path $opencodePath }
+
 if ($defaultsError -ne '') {
-    $results += New-Result -Component 'OpenCode defaults' -Target $opencodeDefaultsPath -Status '[ERROR]' -Detail $defaultsError
-}
-
-$newOpencodeText = $null
-
-if ($parseError -ne '') {
-    $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[ERROR]' -Detail ("Cannot parse existing JSONC: " + $parseError)
-} elseif ($defaultsError -eq '') {
+    $results += New-Result 'OpenCode defaults' $defaultsPath '[ERROR]' $defaultsError
+} elseif ($opencodeState.Error -ne '') {
+    $results += New-Result 'OpenCode instructions' $opencodePath '[ERROR]' ("Cannot parse existing JSONC: " + $opencodeState.Error)
+} else {
+    $opencodeObject = $opencodeState.Object
+    if ($null -eq $opencodeObject) { $opencodeObject = [PSCustomObject]@{ '$schema' = 'https://opencode.ai/config.json' } }
     try {
-        $existingInstructions = @()
-        $instructionsProperty = $opencodeObject.PSObject.Properties['instructions']
-        if ($null -ne $instructionsProperty) {
-            if ($null -ne $opencodeObject.instructions) {
-                $existingInstructions = @($opencodeObject.instructions)
-            }
-        }
-
+        $instructions = New-Object System.Collections.Generic.List[string]
         $rulesPrefix = $RepoRootSlash + '/.agents/rules/'
-        $finalInstructions = New-Object System.Collections.Generic.List[string]
-
-        foreach ($entry in $existingInstructions) {
-            if ($null -eq $entry) {
-                continue
-            }
+        foreach ($entry in @($opencodeObject.instructions)) {
+            if ($null -eq $entry) { continue }
             $entryText = [string]$entry
-            $entryNormalized = $entryText -replace '\\', '/'
-            if ($entryNormalized.StartsWith($rulesPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                continue
-            }
-            if (-not $finalInstructions.Contains($entryText)) {
-                $finalInstructions.Add($entryText)
-            }
+            if (($entryText -replace '\\', '/').StartsWith($rulesPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (-not $instructions.Contains($entryText)) { $instructions.Add($entryText) }
         }
-
         foreach ($rulePath in $commonRulePaths) {
-            if (-not $finalInstructions.Contains($rulePath)) {
-                $finalInstructions.Add($rulePath)
-            }
+            if (-not $instructions.Contains($rulePath)) { $instructions.Add($rulePath) }
         }
+        $opencodeObject | Add-Member -Force -NotePropertyName 'instructions' -NotePropertyValue $instructions.ToArray()
 
-        $opencodeObject | Add-Member -Force -NotePropertyName 'instructions' -NotePropertyValue ($finalInstructions.ToArray())
-
-        # Merge repository defaults (model, formatter, tool_output, agents, policies)
-        $opencodeObject | Add-Member -Force -NotePropertyName 'model' -NotePropertyValue $opencodeDefaults.model
-        $opencodeObject | Add-Member -Force -NotePropertyName 'formatter' -NotePropertyValue $opencodeDefaults.formatter
-        $opencodeObject | Add-Member -Force -NotePropertyName 'tool_output' -NotePropertyValue $opencodeDefaults.tool_output
-
-        $agentsObj = $null
-        $agentsProperty = $opencodeObject.PSObject.Properties['agents']
-        if (($null -ne $agentsProperty) -and ($null -ne $agentsProperty.Value)) {
-            $agentsObj = $agentsProperty.Value
-        } else {
-            $agentsObj = [PSCustomObject]@{}
+        foreach ($key in @('model', 'formatter', 'tool_output')) {
+            $opencodeObject | Add-Member -Force -NotePropertyName $key -NotePropertyValue $defaults.PSObject.Properties[$key].Value
         }
-        $defaultAgentsProperty = $opencodeDefaults.PSObject.Properties['agents']
-        if (($null -ne $defaultAgentsProperty) -and ($null -ne $defaultAgentsProperty.Value)) {
-            foreach ($agentProperty in $defaultAgentsProperty.Value.PSObject.Properties) {
-                $agentsObj | Add-Member -Force -NotePropertyName $agentProperty.Name -NotePropertyValue $agentProperty.Value
-            }
+        $agentsObject = $opencodeObject.agents
+        if ($null -eq $agentsObject) { $agentsObject = [PSCustomObject]@{} }
+        foreach ($agentProperty in @($defaults.agents.PSObject.Properties)) {
+            if ($null -ne $agentProperty) { $agentsObject | Add-Member -Force -NotePropertyName $agentProperty.Name -NotePropertyValue $agentProperty.Value }
         }
-        $opencodeObject | Add-Member -Force -NotePropertyName 'agents' -NotePropertyValue $agentsObj
+        $opencodeObject | Add-Member -Force -NotePropertyName 'agents' -NotePropertyValue $agentsObject
 
-        $mergedPolicies = New-Object System.Collections.Generic.List[object]
-        $policiesProperty = $opencodeObject.PSObject.Properties['policies']
-        if (($null -ne $policiesProperty) -and ($null -ne $policiesProperty.Value)) {
-            foreach ($existingPolicy in @($policiesProperty.Value)) {
-                if ($null -ne $existingPolicy) {
-                    $mergedPolicies.Add($existingPolicy)
+        $policies = New-Object System.Collections.Generic.List[object]
+        foreach ($policy in @($opencodeObject.policies)) {
+            if ($null -ne $policy) { $policies.Add($policy) }
+        }
+        foreach ($policy in @($defaults.policies)) {
+            if ($null -eq $policy) { continue }
+            $isDuplicate = $false
+            foreach ($merged in $policies) {
+                if ((([string]$merged.action -eq [string]$policy.action) -and ([string]$merged.resource -eq [string]$policy.resource) -and ([string]$merged.effect -eq [string]$policy.effect))) {
+                    $isDuplicate = $true
+                    break
                 }
             }
+            if (-not $isDuplicate) { $policies.Add($policy) }
         }
-        $defaultPoliciesProperty = $opencodeDefaults.PSObject.Properties['policies']
-        if (($null -ne $defaultPoliciesProperty) -and ($null -ne $defaultPoliciesProperty.Value)) {
-            foreach ($defaultPolicy in @($defaultPoliciesProperty.Value)) {
-                if ($null -eq $defaultPolicy) {
-                    continue
-                }
-                $isDuplicate = $false
-                foreach ($mergedPolicy in $mergedPolicies) {
-                    $sameAction = ([string]$mergedPolicy.action -eq [string]$defaultPolicy.action)
-                    $sameResource = ([string]$mergedPolicy.resource -eq [string]$defaultPolicy.resource)
-                    $sameEffect = ([string]$mergedPolicy.effect -eq [string]$defaultPolicy.effect)
-                    if ($sameAction -and $sameResource -and $sameEffect) {
-                        $isDuplicate = $true
-                        break
-                    }
-                }
-                if (-not $isDuplicate) {
-                    $mergedPolicies.Add($defaultPolicy)
-                }
-            }
-        }
-        $opencodeObject | Add-Member -Force -NotePropertyName 'policies' -NotePropertyValue ($mergedPolicies.ToArray())
+        $opencodeObject | Add-Member -Force -NotePropertyName 'policies' -NotePropertyValue $policies.ToArray()
 
-        $newOpencodeText = ($opencodeObject | ConvertTo-Json -Depth 20) + "`r`n"
-        $null = $newOpencodeText | ConvertFrom-Json
+        $results += Sync-JsonObject -Component 'OpenCode instructions' -Path $opencodePath -DesiredObject $opencodeObject -ExistingCompressed $opencodeState.Compressed -CheckOnly:$CheckOnly -OkDetail 'defaults/instructions already current' -CreateDetail 'Created with defaults and rules/common instructions' -UpdateDetail 'Updated defaults and rules/common instructions (backup written)'
     } catch {
-        $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[ERROR]' -Detail ("Failed to build JSON: " + $_.Exception.Message)
-        $newOpencodeText = $null
+        $results += New-Result 'OpenCode instructions' $opencodePath '[ERROR]' ("Failed to build JSON: " + $_.Exception.Message)
     }
 }
 
-if ($null -ne $newOpencodeText) {
-    $unchanged = $false
-    if ($opencodeExists -and ($existingCompressed -ne '')) {
-        $newCompressed = $opencodeObject | ConvertTo-Json -Depth 20 -Compress
-        if (($existingCompressed -eq $newCompressed) -and (-not (Test-HasBom -Path $opencodePath))) {
-            $unchanged = $true
-        }
-    }
-
-    if (-not $opencodeExists) {
-        if ($CheckOnly) {
-            $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[PENDING]' -Detail 'File missing'
-        } else {
-            try {
-                $opencodeParent = Split-Path -Parent $opencodePath
-                if (-not (Test-Path -LiteralPath $opencodeParent -PathType Container)) {
-                    New-Item -ItemType Directory -Path $opencodeParent -Force | Out-Null
-                }
-                Write-Utf8NoBom -Path $opencodePath -Text $newOpencodeText
-                $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[UPDATED]' -Detail 'Created with defaults and rules/common instructions'
-            } catch {
-                $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[ERROR]' -Detail ("Failed to write file: " + $_.Exception.Message)
-            }
-        }
-    } elseif ($unchanged) {
-        $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[OK]' -Detail 'defaults/instructions already current'
-    } elseif ($CheckOnly) {
-        $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[PENDING]' -Detail 'defaults/instructions need update'
-    } else {
-        try {
-            Copy-Item -LiteralPath $opencodePath -Destination ($opencodePath + '.bak') -Force
-            Write-Utf8NoBom -Path $opencodePath -Text $newOpencodeText
-            $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[UPDATED]' -Detail 'Updated defaults and rules/common instructions (backup written)'
-        } catch {
-            $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[ERROR]' -Detail ("Failed to update file: " + $_.Exception.Message)
-        }
-    }
-}
-
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
+# --- Summary ---
 $modeLabel = 'apply'
-if ($CheckOnly) {
-    $modeLabel = 'check-only'
-}
-
+if ($CheckOnly) { $modeLabel = 'check-only' }
 Write-Host ""
 Write-Host ("Sync summary ({0})" -f $modeLabel)
 $results | Format-Table -AutoSize Component, Target, Status, Detail | Out-String -Width 4096 | Write-Host
-
 $errorCount = @($results | Where-Object { $_.Status -eq '[ERROR]' }).Count
-if ($errorCount -gt 0) {
-    exit 1
-}
+if ($errorCount -gt 0) { exit 1 }
 exit 0

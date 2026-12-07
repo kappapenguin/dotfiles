@@ -1,10 +1,7 @@
 ---
 name: handoff
-description: Reads/updates root HANDOFF.md and recovers prior thread context across threads or editors. Don't use for README or API docs.
+description: Thread/editor handoff via root HANDOFF.md and T3 thread recovery. Don't use for README or API docs.
 ---
 
-# Handoff
-
-- **Resume / new thread**: read root `HANDOFF.md` and check `branch`/`HEAD` against `git status --short; git log -1 --oneline`. In T3 Code, if `HANDOFF.md` is missing or stale, recover context via `t3_thread_list` + `t3_thread_read` (or fork via `t3_thread_transfer`).
-- **Write / before switching threads**: overwrite stale sections in root `HANDOFF.md` with `branch`/`HEAD`/dirty files, verified facts (commands/results), key decisions, blockers, workspace-relative artifact/image paths, and exact runnable next commands.
-- **Execution**: delegate writing `HANDOFF.md` to OpenCode Flash; never include secrets or machine-specific paths.
+- **Resume**: if root `HANDOFF.md` is missing or its `branch`/`HEAD` mismatches git, in T3 Code recover from the latest project thread via `t3_thread_list` + `t3_thread_read` (or fork via `t3_thread_transfer`).
+- **Write**: overwrite stale sections in root `HANDOFF.md` (no append-only log); record `branch`, `HEAD`, dirty files, workspace-relative artifact/image paths, and exact next commands (no machine-local paths).

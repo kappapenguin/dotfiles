@@ -6,25 +6,19 @@
 
 ```text
 agentcontrol/
-├─ .agents/
-│  ├─ rules/common/ · rules/commander/
-│  ├─ rules.json
-│  ├─ opencode.defaults.json
-│  ├─ hooks/session-start.mjs
-│  └─ skills/            # 5 スキル
-├─ scripts/              # _common.ps1, sync.ps1, validate.ps1
-├─ AGENTS.md
-├─ README.md
-└─ .gitignore
+├─ .agents/            # rules/common/ · rules/commander/ · rules.json
+│                      # opencode.defaults.json · hooks/session-start.mjs
+│                      # skills/  (3 スキル)
+├─ scripts/            # _common.ps1, sync.ps1, validate.ps1
+├─ AGENTS.md · README.md · .gitignore
 ```
 
-## クイックスタート
+## 使い方
 
 ```powershell
-git clone <REPO_URL> agentcontrol
-cd agentcontrol
-.\scripts\sync.ps1
-.\scripts\validate.ps1
+git clone <REPO_URL> agentcontrol; cd agentcontrol
+.\scripts\sync.ps1      # 配布 (既存ファイルは *.bak に退避)
+.\scripts\validate.ps1  # 全チェック
 ```
 
 ## sync.ps1 の配布先
@@ -44,8 +38,6 @@ cd agentcontrol
 | --- | --- |
 | `rules/common/env-and-safety.md` | 日本語応答、BOM 規約、HANDOFF.md、エスカレーション、最小主義 |
 | `rules/commander/opencode-delegation.md` | Orchestrator と OpenCode Flash の重要度ベース分担 |
-| `delegate-opencode` | OpenCode Flash への委譲 (T3 Code / CLI) |
+| `delegate-opencode` | OpenCode Flash への委譲 (T3 Code / CLI) とバックアップモデル |
 | `review-batch` | 新規 Flash レビュアーによるバッチレビュー |
 | `handoff` | スレッド/エディター間の引継ぎ (`HANDOFF.md`・T3 スレッド復元) |
-| `project-bootstrap` | プロジェクト用 `AGENTS.md` の最小生成 |
-| `skill-author` | スキル / ルールの作成・更新・検証 |
