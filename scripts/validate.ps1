@@ -282,6 +282,68 @@ if ($script:FailCount -eq $manifestFailuresBefore) {
 }
 
 # ---------------------------------------------------------------------------
+# 3.5 Local OpenCode defaults and SessionStart hook
+# ---------------------------------------------------------------------------
+Write-Host ""
+Write-Host "== Local defaults and hooks =="
+$defaultsFailuresBefore = $script:FailCount
+$localDefaultsPath = Join-Path $RepoRoot '.agents\opencode.defaults.json'
+
+if (-not (Test-Path -LiteralPath $localDefaultsPath -PathType Leaf)) {
+    Add-Fail "Local defaults are missing: .agents/opencode.defaults.json"
+} else {
+    if (Test-HasBom -Path $localDefaultsPath) {
+        Add-Fail ".agents/opencode.defaults.json must be UTF-8 without BOM"
+    }
+    try {
+        $localDefaults = (Read-Utf8Text -Path $localDefaultsPath) | ConvertFrom-Json
+        if ($null -eq $localDefaults.PSObject.Properties['model']) {
+            Add-Fail ".agents/opencode.defaults.json has no 'model'"
+        }
+        if ($null -eq $localDefaults.PSObject.Properties['formatter']) {
+            Add-Fail ".agents/opencode.defaults.json has no 'formatter'"
+        }
+        if ($null -eq $localDefaults.PSObject.Properties['tool_output']) {
+            Add-Fail ".agents/opencode.defaults.json has no 'tool_output'"
+        }
+        $defaultAgentsProperty = $localDefaults.PSObject.Properties['agents']
+        if (($null -eq $defaultAgentsProperty) -or ($null -eq $defaultAgentsProperty.Value)) {
+            Add-Fail ".agents/opencode.defaults.json has no 'agents'"
+        } else {
+            $titleAgentProperty = $defaultAgentsProperty.Value.PSObject.Properties['title']
+            if (($null -eq $titleAgentProperty) -or ($null -eq $titleAgentProperty.Value) -or ($null -eq $titleAgentProperty.Value.PSObject.Properties['model'])) {
+                Add-Fail ".agents/opencode.defaults.json has no 'agents.title.model'"
+            }
+        }
+        if ($null -eq $localDefaults.PSObject.Properties['policies']) {
+            Add-Fail ".agents/opencode.defaults.json has no 'policies'"
+        }
+    } catch {
+        Add-Fail (".agents/opencode.defaults.json is not valid JSON: {0}" -f $_.Exception.Message)
+    }
+}
+
+$hookScriptPath = Join-Path $RepoRoot '.agents\hooks\session-start.mjs'
+if (-not (Test-Path -LiteralPath $hookScriptPath -PathType Leaf)) {
+    Add-Fail "SessionStart hook is missing: .agents/hooks/session-start.mjs"
+} else {
+    if (Test-HasBom -Path $hookScriptPath) {
+        Add-Fail ".agents/hooks/session-start.mjs must be UTF-8 without BOM"
+    }
+    $nodeCommand = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -ne $nodeCommand) {
+        & $nodeCommand.Source --check $hookScriptPath
+        if ($LASTEXITCODE -ne 0) {
+            Add-Fail ".agents/hooks/session-start.mjs failed 'node --check'"
+        }
+    }
+}
+
+if ($script:FailCount -eq $defaultsFailuresBefore) {
+    Add-Pass "Local defaults and SessionStart hook are valid"
+}
+
+# ---------------------------------------------------------------------------
 # 4. Portability
 # ---------------------------------------------------------------------------
 Write-Host ""
@@ -347,13 +409,13 @@ foreach ($powerShellFile in $powerShellFiles) {
 }
 
 # ---------------------------------------------------------------------------
-# 6. No-BOM for markdown / JSON / .gitignore
+# 6. No-BOM for markdown / JSON / MJS / .gitignore
 # ---------------------------------------------------------------------------
 Write-Host ""
 Write-Host "== UTF-8 without BOM =="
 $noBomFailuresBefore = $script:FailCount
 $noBomFiles = @(Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -Force | Where-Object {
-    ($_.Extension -eq '.md') -or ($_.Extension -eq '.json') -or ($_.Name -eq '.gitignore')
+    ($_.Extension -eq '.md') -or ($_.Extension -eq '.json') -or ($_.Extension -eq '.mjs') -or ($_.Name -eq '.gitignore')
 })
 
 foreach ($noBomFile in $noBomFiles) {
@@ -364,7 +426,7 @@ foreach ($noBomFile in $noBomFiles) {
 }
 
 if ($script:FailCount -eq $noBomFailuresBefore) {
-    Add-Pass ("{0} markdown/JSON/.gitignore files have no BOM" -f $noBomFiles.Count)
+    Add-Pass ("{0} markdown/JSON/MJS/.gitignore files have no BOM" -f $noBomFiles.Count)
 }
 
 # ---------------------------------------------------------------------------
@@ -542,12 +604,94 @@ if ($SkipGlobalCheck) {
                     }
                 }
             }
+
+            if ([string]$opencodeConfig.model -ne 'opencode-go/deepseek-v4.1-flash') {
+                Add-Fail "Global opencode.jsonc 'model' is not 'opencode-go/deepseek-v4.1-flash'"
+            }
+            if ($opencodeConfig.formatter -ne $true) {
+                Add-Fail "Global opencode.jsonc 'formatter' is not true"
+            }
+            if ($null -eq $opencodeConfig.tool_output.max_lines) {
+                Add-Fail "Global opencode.jsonc has no 'tool_output.max_lines'"
+            }
+            if ($null -eq $opencodeConfig.agents.title.model) {
+                Add-Fail "Global opencode.jsonc has no 'agents.title.model'"
+            } elseif ([string]$opencodeConfig.agents.title.model -ne 'opencode/deepseek-v4.1-flash-free') {
+                Add-Fail "Global opencode.jsonc 'agents.title.model' is not 'opencode/deepseek-v4.1-flash-free'"
+            }
+            $policiesProperty = $opencodeConfig.PSObject.Properties['policies']
+            if (($null -eq $policiesProperty) -or ($null -eq $policiesProperty.Value)) {
+                Add-Fail "Global opencode.jsonc has no 'policies'"
+            } elseif (-not ($policiesProperty.Value -is [System.Array])) {
+                Add-Fail "Global opencode.jsonc 'policies' is not an array"
+            } else {
+                $hasDelegateDeny = $false
+                foreach ($policy in @($policiesProperty.Value)) {
+                    if ($null -eq $policy) {
+                        continue
+                    }
+                    if (([string]$policy.action -eq 'skill.use') -and ([string]$policy.resource -eq 'delegate-opencode') -and ([string]$policy.effect -eq 'deny')) {
+                        $hasDelegateDeny = $true
+                    }
+                }
+                if (-not $hasDelegateDeny) {
+                    Add-Fail "Global opencode.jsonc policies do not deny skill.use for delegate-opencode"
+                }
+            }
         } catch {
             Add-Fail ("Global opencode.jsonc does not parse cleanly: {0}" -f $_.Exception.Message)
         }
     }
     if ($script:FailCount -eq $opencodeBefore) {
-        Add-Pass "Global opencode.jsonc parses and includes only rules/common instructions"
+        Add-Pass "Global opencode.jsonc parses, includes only rules/common instructions, and applies defaults"
+    }
+
+    # 7.6 Antigravity hooks.json (SessionStart)
+    $geminiHooksPath = Join-Path $env:USERPROFILE '.gemini\config\hooks.json'
+    $geminiHooksBefore = $script:FailCount
+    $expectedHookPath = $RepoRootSlash + '/.agents/hooks/session-start.mjs'
+    if (-not (Test-Path -LiteralPath $geminiHooksPath -PathType Leaf)) {
+        Add-Fail "Global hooks.json is missing (run scripts/sync.ps1)"
+    } else {
+        if (Test-HasBom -Path $geminiHooksPath) {
+            Add-Fail "Global hooks.json must be UTF-8 without BOM"
+        }
+        try {
+            $geminiHooks = (Read-Utf8Text -Path $geminiHooksPath) | ConvertFrom-Json
+            $sessionStartProperty = $null
+            if ($null -ne $geminiHooks) {
+                $sessionStartProperty = $geminiHooks.PSObject.Properties['agentcontrol-session-start']
+            }
+            if (($null -eq $sessionStartProperty) -or ($null -eq $sessionStartProperty.Value)) {
+                Add-Fail "Global hooks.json has no 'agentcontrol-session-start' entry"
+            } else {
+                $sessionStartHooks = @($sessionStartProperty.Value.SessionStart)
+                if ($sessionStartHooks.Count -eq 0) {
+                    Add-Fail "Global hooks.json 'agentcontrol-session-start.SessionStart' is empty"
+                } else {
+                    $sessionStartCommands = @()
+                    foreach ($sessionStartHook in $sessionStartHooks) {
+                        if (($null -ne $sessionStartHook) -and ($null -ne $sessionStartHook.PSObject.Properties['command'])) {
+                            $sessionStartCommands += (([string]$sessionStartHook.command) -replace '\\', '/')
+                        }
+                    }
+                    $referencesHook = $false
+                    foreach ($sessionStartCommand in $sessionStartCommands) {
+                        if ($sessionStartCommand -like ('*' + $expectedHookPath + '*')) {
+                            $referencesHook = $true
+                        }
+                    }
+                    if (-not $referencesHook) {
+                        Add-Fail ("Global hooks.json SessionStart command does not reference {0}" -f $expectedHookPath)
+                    }
+                }
+            }
+        } catch {
+            Add-Fail ("Global hooks.json is not valid JSON: {0}" -f $_.Exception.Message)
+        }
+    }
+    if ($script:FailCount -eq $geminiHooksBefore) {
+        Add-Pass "Global hooks.json wires the SessionStart hook"
     }
 }
 

@@ -9,6 +9,8 @@ agentcontrol/
 ├─ .agents/
 │  ├─ rules/common/ · rules/commander/
 │  ├─ rules.json
+│  ├─ opencode.defaults.json
+│  ├─ hooks/session-start.mjs
 │  └─ skills/            # 5 スキル
 ├─ scripts/              # _common.ps1, sync.ps1, validate.ps1
 ├─ AGENTS.md
@@ -29,10 +31,10 @@ cd agentcontrol
 
 | 対象 | 内容 |
 | --- | --- |
-| Antigravity | `~/.gemini/config/skills.json` / `rules.json` に `.agents/skills`、`rules/common`、`rules/commander` を登録 |
+| Antigravity | `~/.gemini/config/skills.json` / `rules.json` に加え、`hooks.json` の `SessionStart` で Git 状態と `HANDOFF.md` を 0 ターンで自動注入 |
 | 共通 | `~/.agents/skills` に `<REPO>/.agents/skills` への junction を作成 (OpenCode / VS Code / Cursor / Codex) |
 | Claude | `~/.claude/skills` に junction を作成 (`-SkipClaude` で省略) |
-| OpenCode | `~/.config/opencode/opencode.jsonc` の `instructions` に `rules/common/*.md` のみ追加 |
+| OpenCode | `~/.config/opencode/opencode.jsonc` に `rules/common/*.md` の `instructions`、既定の model / `tool_output` / `agents`、`delegate-opencode` 非表示 (`policies`) をマージ |
 
 `-CheckOnly` で書き込みなしの差分レポート。`rules/commander/` は Antigravity 専用で、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
 

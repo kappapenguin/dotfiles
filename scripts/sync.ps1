@@ -17,6 +17,7 @@ if ($Help) {
     Write-Host "Targets:"
     Write-Host "  ~/.gemini/config/skills.json"
     Write-Host "  ~/.gemini/config/rules.json"
+    Write-Host "  ~/.gemini/config/hooks.json"
     Write-Host "  ~/.agents/skills            (junction)"
     Write-Host "  ~/.claude/skills            (junction, unless -SkipClaude)"
     Write-Host "  ~/.config/opencode/opencode.jsonc"
@@ -192,6 +193,84 @@ if ($geminiConfigExists) {
 }
 
 # ---------------------------------------------------------------------------
+# Step A2 - Antigravity SessionStart hook (hooks.json)
+# ---------------------------------------------------------------------------
+$hooksJsonPath = Join-Path $geminiConfigDir 'hooks.json'
+$hookCommand = 'node "' + $RepoRootSlash + '/.agents/hooks/session-start.mjs"'
+$desiredHookEntry = [PSCustomObject]@{
+    SessionStart = @(
+        [PSCustomObject]@{
+            type    = 'command'
+            command = $hookCommand
+            timeout = 5
+        }
+    )
+}
+
+$hooksExists = Test-Path -LiteralPath $hooksJsonPath -PathType Leaf
+$hooksObject = $null
+$existingHooksCompressed = ''
+$hooksParseError = ''
+
+if ($hooksExists) {
+    try {
+        $hooksObject = (Read-Utf8Text -Path $hooksJsonPath) | ConvertFrom-Json
+        if ($null -eq $hooksObject) {
+            $hooksObject = [PSCustomObject]@{}
+        }
+        $existingHooksCompressed = ($hooksObject | ConvertTo-Json -Depth 20 -Compress)
+    } catch {
+        $hooksParseError = $_.Exception.Message
+    }
+} else {
+    $hooksObject = [PSCustomObject]@{}
+}
+
+if ($hooksParseError -ne '') {
+    $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[ERROR]' -Detail ("Cannot parse existing JSON: " + $hooksParseError)
+} else {
+    try {
+        $hooksObject | Add-Member -Force -NotePropertyName 'agentcontrol-session-start' -NotePropertyValue $desiredHookEntry
+        $newHooksText = ($hooksObject | ConvertTo-Json -Depth 20) + "`r`n"
+        $null = $newHooksText | ConvertFrom-Json
+
+        $hooksUnchanged = $false
+        if ($hooksExists -and ($existingHooksCompressed -ne '')) {
+            $newHooksCompressed = $hooksObject | ConvertTo-Json -Depth 20 -Compress
+            if (($existingHooksCompressed -eq $newHooksCompressed) -and (-not (Test-HasBom -Path $hooksJsonPath))) {
+                $hooksUnchanged = $true
+            }
+        }
+
+        if (-not $hooksExists) {
+            if ($CheckOnly) {
+                $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[PENDING]' -Detail 'File missing'
+            } else {
+                if (-not (Test-Path -LiteralPath $geminiConfigDir -PathType Container)) {
+                    New-Item -ItemType Directory -Path $geminiConfigDir -Force | Out-Null
+                }
+                Write-Utf8NoBom -Path $hooksJsonPath -Text $newHooksText
+                $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[UPDATED]' -Detail 'Created with SessionStart hook'
+            }
+        } elseif ($hooksUnchanged) {
+            $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[OK]' -Detail 'SessionStart hook already current'
+        } elseif ($CheckOnly) {
+            $hooksDetail = 'SessionStart hook needs update'
+            if (Test-HasBom -Path $hooksJsonPath) {
+                $hooksDetail = 'Unexpected BOM'
+            }
+            $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[PENDING]' -Detail $hooksDetail
+        } else {
+            Copy-Item -LiteralPath $hooksJsonPath -Destination ($hooksJsonPath + '.bak') -Force
+            Write-Utf8NoBom -Path $hooksJsonPath -Text $newHooksText
+            $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[UPDATED]' -Detail 'Upserted SessionStart hook (backup written)'
+        }
+    } catch {
+        $results += New-Result -Component 'Antigravity hooks.json' -Target $hooksJsonPath -Status '[ERROR]' -Detail ("Failed to update hooks.json: " + $_.Exception.Message)
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Step B - Cross-editor directory junctions
 # ---------------------------------------------------------------------------
 $skillsTargetPath = Join-Path $RepoRoot '.agents\skills'
@@ -248,11 +327,31 @@ if ($opencodeExists) {
     $opencodeObject = [PSCustomObject]@{ '$schema' = 'https://opencode.ai/config.json' }
 }
 
+$opencodeDefaultsPath = Join-Path $RepoRoot '.agents\opencode.defaults.json'
+$opencodeDefaults = $null
+$defaultsError = ''
+
+if (-not (Test-Path -LiteralPath $opencodeDefaultsPath -PathType Leaf)) {
+    $defaultsError = 'File missing'
+} else {
+    try {
+        $opencodeDefaults = (Read-Utf8Text -Path $opencodeDefaultsPath) | ConvertFrom-Json
+    } catch {
+        $defaultsError = 'Invalid JSON: ' + $_.Exception.Message
+    }
+}
+if (($defaultsError -eq '') -and ($null -eq $opencodeDefaults)) {
+    $defaultsError = 'Empty JSON document'
+}
+if ($defaultsError -ne '') {
+    $results += New-Result -Component 'OpenCode defaults' -Target $opencodeDefaultsPath -Status '[ERROR]' -Detail $defaultsError
+}
+
 $newOpencodeText = $null
 
 if ($parseError -ne '') {
     $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[ERROR]' -Detail ("Cannot parse existing JSONC: " + $parseError)
-} else {
+} elseif ($defaultsError -eq '') {
     try {
         $existingInstructions = @()
         $instructionsProperty = $opencodeObject.PSObject.Properties['instructions']
@@ -286,6 +385,59 @@ if ($parseError -ne '') {
         }
 
         $opencodeObject | Add-Member -Force -NotePropertyName 'instructions' -NotePropertyValue ($finalInstructions.ToArray())
+
+        # Merge repository defaults (model, formatter, tool_output, agents, policies)
+        $opencodeObject | Add-Member -Force -NotePropertyName 'model' -NotePropertyValue $opencodeDefaults.model
+        $opencodeObject | Add-Member -Force -NotePropertyName 'formatter' -NotePropertyValue $opencodeDefaults.formatter
+        $opencodeObject | Add-Member -Force -NotePropertyName 'tool_output' -NotePropertyValue $opencodeDefaults.tool_output
+
+        $agentsObj = $null
+        $agentsProperty = $opencodeObject.PSObject.Properties['agents']
+        if (($null -ne $agentsProperty) -and ($null -ne $agentsProperty.Value)) {
+            $agentsObj = $agentsProperty.Value
+        } else {
+            $agentsObj = [PSCustomObject]@{}
+        }
+        $defaultAgentsProperty = $opencodeDefaults.PSObject.Properties['agents']
+        if (($null -ne $defaultAgentsProperty) -and ($null -ne $defaultAgentsProperty.Value)) {
+            foreach ($agentProperty in $defaultAgentsProperty.Value.PSObject.Properties) {
+                $agentsObj | Add-Member -Force -NotePropertyName $agentProperty.Name -NotePropertyValue $agentProperty.Value
+            }
+        }
+        $opencodeObject | Add-Member -Force -NotePropertyName 'agents' -NotePropertyValue $agentsObj
+
+        $mergedPolicies = New-Object System.Collections.Generic.List[object]
+        $policiesProperty = $opencodeObject.PSObject.Properties['policies']
+        if (($null -ne $policiesProperty) -and ($null -ne $policiesProperty.Value)) {
+            foreach ($existingPolicy in @($policiesProperty.Value)) {
+                if ($null -ne $existingPolicy) {
+                    $mergedPolicies.Add($existingPolicy)
+                }
+            }
+        }
+        $defaultPoliciesProperty = $opencodeDefaults.PSObject.Properties['policies']
+        if (($null -ne $defaultPoliciesProperty) -and ($null -ne $defaultPoliciesProperty.Value)) {
+            foreach ($defaultPolicy in @($defaultPoliciesProperty.Value)) {
+                if ($null -eq $defaultPolicy) {
+                    continue
+                }
+                $isDuplicate = $false
+                foreach ($mergedPolicy in $mergedPolicies) {
+                    $sameAction = ([string]$mergedPolicy.action -eq [string]$defaultPolicy.action)
+                    $sameResource = ([string]$mergedPolicy.resource -eq [string]$defaultPolicy.resource)
+                    $sameEffect = ([string]$mergedPolicy.effect -eq [string]$defaultPolicy.effect)
+                    if ($sameAction -and $sameResource -and $sameEffect) {
+                        $isDuplicate = $true
+                        break
+                    }
+                }
+                if (-not $isDuplicate) {
+                    $mergedPolicies.Add($defaultPolicy)
+                }
+            }
+        }
+        $opencodeObject | Add-Member -Force -NotePropertyName 'policies' -NotePropertyValue ($mergedPolicies.ToArray())
+
         $newOpencodeText = ($opencodeObject | ConvertTo-Json -Depth 20) + "`r`n"
         $null = $newOpencodeText | ConvertFrom-Json
     } catch {
@@ -313,20 +465,20 @@ if ($null -ne $newOpencodeText) {
                     New-Item -ItemType Directory -Path $opencodeParent -Force | Out-Null
                 }
                 Write-Utf8NoBom -Path $opencodePath -Text $newOpencodeText
-                $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[UPDATED]' -Detail 'Created with rules/common instructions'
+                $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[UPDATED]' -Detail 'Created with defaults and rules/common instructions'
             } catch {
                 $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[ERROR]' -Detail ("Failed to write file: " + $_.Exception.Message)
             }
         }
     } elseif ($unchanged) {
-        $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[OK]' -Detail 'instructions already current'
+        $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[OK]' -Detail 'defaults/instructions already current'
     } elseif ($CheckOnly) {
-        $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[PENDING]' -Detail 'instructions need update'
+        $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[PENDING]' -Detail 'defaults/instructions need update'
     } else {
         try {
             Copy-Item -LiteralPath $opencodePath -Destination ($opencodePath + '.bak') -Force
             Write-Utf8NoBom -Path $opencodePath -Text $newOpencodeText
-            $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[UPDATED]' -Detail 'Updated rules/common instructions (backup written)'
+            $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[UPDATED]' -Detail 'Updated defaults and rules/common instructions (backup written)'
         } catch {
             $results += New-Result -Component 'OpenCode instructions' -Target $opencodePath -Status '[ERROR]' -Detail ("Failed to update file: " + $_.Exception.Message)
         }
