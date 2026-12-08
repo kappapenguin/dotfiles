@@ -48,7 +48,7 @@ end, { range = true })
 ---------------
 --  Options  --
 ---------------
-if not vim.env.SSH_TTY then
+if (vim.env.SSH_CONNECTION or "") == "" and (vim.env.SSH_TTY or "") == "" then
   vim.opt.clipboard = "unnamedplus"
 end
 vim.opt.spell = false

@@ -12,7 +12,7 @@ return {
         -- Godot
         gdscript = {
           name = "godot",
-          cmd = vim.lsp.rpc.connect("127.0.0.1", 6005),
+          cmd = vim.lsp.rpc.connect("127.0.0.1", tonumber(vim.env.GDScript_Port) or 6005),
         },
         -- Dioxus Tailwind
         tailwindcss = {
