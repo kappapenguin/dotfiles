@@ -12,6 +12,14 @@ if [ ! -f "$REPO_ROOT/.dotfiles-state.json" ]; then
   exit 0
 fi
 
+if [ -f "$REPO_ROOT/.git" ]; then
+  gitdir_line=$(sed -n '1p' "$REPO_ROOT/.git" 2>/dev/null | tr '\\' '/' | tr -d '\r' || true)
+  if printf '%s\n' "$gitdir_line" | grep -Eq '^[Gg][Ii][Tt][Dd][Ii][Rr]:.*/worktrees/[^/]+/?$'; then
+    printf '[dotfiles hook] Skipping auto-sync in linked git worktree (run ./setup --allow-worktree explicitly if intended).\n' >&2
+    exit 0
+  fi
+fi
+
 if ! "$REPO_ROOT/setup" --sync-saved; then
   printf '[dotfiles hook] Warning: failed to sync saved modules after merge.\n' >&2
 fi

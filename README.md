@@ -13,21 +13,22 @@ dotfiles/
 ├─ dotagents/   # AI エージェント共通ルール・スキル・フック・OpenCode 既定設定
 ├─ nvim/        # LazyVim ベースの Neovim 設定
 ├─ tests/       # setup.py 単体・E2E テスト
-├─ .githooks/   # git pull (merge / rebase) 後に保存済みモジュールを自動再同期
+├─ .githooks/   # 自動検証 (pre-commit / pre-push) と pull 後自動再同期
 └─ .github/     # クロスプラットフォーム CI ワークフロー
 ```
 
 ## 前提条件と 1 コマンドセットアップ
 
 - **Python 3.8+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.13`）。
-- **Neovim 0.10+** が必要です（`nvim` モジュール）。
+- **Node.js** が必要です（`dotagents` の SessionStart フック `session-start.mjs` 用）。
+- **Neovim 0.11.2+** が必要です（`nvim` モジュール）。`markdownlint-cli2` / `stylua` / `gdformat` などの外部 CLI フォーマッタ・リンタは言語ごとの任意依存です。
 
 ```bash
 git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup   # Windows cmd.exe のみ .\setup
 ```
 
-既存の設定ディレクトリと JSON/JSONC は `*.bak.<timestamp>` に退避されます。
+既存の設定ディレクトリ（`nvim`・`~/.agents/skills`・`~/.claude/skills`）は `*.bak.<timestamp>` に退避したうえでリンクに置き換え、既存の JSON/JSONC も `*.bak.<timestamp>` に退避します（Linux / macOS では `opencode.jsonc` とそのバックアップの権限を `0600` に制限）。`opencode.jsonc` の管理キーは既定値で上書きされ、JSONC コメントは保持されません。
 
 ## モジュール選択と統一コマンド
 
@@ -44,13 +45,15 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup --check                  # 変更なしの状態確認 (未反映・エラー時は非0終了)
 ./setup --update                 # git pull --ff-only + 保存済みモジュールを再同期 (-u)
 ./setup --validate               # 静的・環境リンクの一括検証 (--skip-global でローカルのみ)
+./setup --test                   # 単体テストの実行 (tests/)
 ./setup --skip-claude            # ~/.claude/skills リンクを省略 (--no-skip-claude で解除)
 ./setup --skip-hook              # git core.hooksPath の設定をスキップ (設定済みの .githooks も解除)
+./setup --allow-worktree         # リンクされた git worktree からのセットアップを許可
 ```
 
 指定モジュールのみの適用は保存済みの選択へマージされ、`--all` または対話選択では全選択がそのまま保存されます。
 
 ## 更新とモジュールの追加
 
-- **編集の即時反映 / 自動同期**: リンク先はクローン先を直接参照します。セットアップ時に `core.hooksPath = .githooks` と `.dotfiles-state.json` が設定されるため、`git pull`（または `./setup --update`）で選択済みモジュールが自動再同期されます。
-- **モジュールの追加**: 直下にディレクトリを追加し、`setup.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。
+- **編集の即時反映 / 自動同期 / フック検証**: リンク先はクローン先を直接参照します。セットアップ時に `core.hooksPath = .githooks` と `.dotfiles-state.json` が設定されるため、`git pull`（または `./setup --update`）で選択済みモジュールが自動再同期され、`pre-commit`（`--validate --skip-global`）・`pre-push`（`--test`）も自動実行されます（`DOTFILES_SKIP_HOOK=1` で一時スキップ可）。
+- **モジュールの追加**: 直下にディレクトリを追加し、`<name>/README.md` と `<name>/AGENTS.md` を作成したうえで、`setup.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。配布先の解決には `link_resolver`（例: `lambda home: home / ".config" / name`）を定義し、リポジトリ内の POSIX 実行スクリプトは `EXEC_TARGETS` に追加して実行権限を維持します。
