@@ -20,6 +20,7 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SETUP_PATH = REPO_ROOT / "setup.py"
 HOOK_PATH = REPO_ROOT / "dotagents" / ".agents" / "hooks" / "session-start.mjs"
+_UNSET = object()
 
 
 def load_setup_module():
@@ -32,11 +33,130 @@ def load_setup_module():
 SETUP = load_setup_module()
 
 
+def make_policy(action="skill.use", resource="delegate-opencode", effect="deny"):
+    return {"action": action, "resource": resource, "effect": effect}
+
+
+def make_defaults(policies=None, model="demo/model"):
+    return {
+        "model": model,
+        "formatter": True,
+        "tool_output": {"max_lines": 10},
+        "agents": {"title": {"model": "title/model"}},
+        "policies": list(policies or []),
+    }
+
+
+def make_stub_module(name, status="[OK]", detail="detail"):
+    return {
+        "name": name,
+        "desc": name,
+        "sync": lambda _home, _check, _skip: (
+            status != "[ERROR]",
+            [(name, "target", status, detail)],
+        ),
+        "validate": lambda _home, _assert, _opts=None: None,
+    }
+
+
+def _proc_result(returncode=0, stdout="", stderr=""):
+    return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
 class _TempWorkspaceMixin:
     def make_temp_dir(self) -> Path:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         return Path(tmp.name)
+
+    def _cleanup_link(self, path):
+        if SETUP.is_link_or_junction(path) or os.path.lexists(path):
+            try:
+                SETUP.remove_link(path)
+            except OSError:
+                pass
+
+    def run_main(
+        self,
+        argv,
+        root,
+        mods=None,
+        *,
+        state=_UNSET,
+        home=_UNSET,
+        which=_UNSET,
+        run_git=_UNSET,
+        run_subprocess=_UNSET,
+        patch_root=False,
+    ):
+        state_path = root / ".dotfiles-state.json"
+        if state is not _UNSET and state is not None:
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(SETUP, "STATE_FILE", state_path))
+            if patch_root:
+                stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
+            if mods is not None:
+                stack.enter_context(mock.patch.object(SETUP, "MODULES", mods))
+                stack.enter_context(
+                    mock.patch.object(SETUP, "MODULE_MAP", {m["name"]: m for m in mods})
+                )
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP, "get_home_dir", return_value=root if home is _UNSET else home
+                )
+            )
+            if which is not _UNSET:
+                stack.enter_context(
+                    mock.patch.object(SETUP.shutil, "which", return_value=which)
+                )
+            if run_git is not _UNSET:
+                if callable(run_git):
+                    stack.enter_context(
+                        mock.patch.object(SETUP, "_run_git", side_effect=run_git)
+                    )
+                else:
+                    stack.enter_context(
+                        mock.patch.object(SETUP, "_run_git", return_value=run_git)
+                    )
+            if run_subprocess is not _UNSET:
+                stack.enter_context(
+                    mock.patch.object(
+                        SETUP.subprocess, "run", side_effect=run_subprocess
+                    )
+                )
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            code = SETUP.main(argv)
+        saved = (
+            json.loads(state_path.read_text(encoding="utf-8"))
+            if state_path.is_file()
+            else None
+        )
+        return types.SimpleNamespace(
+            code=code, stdout=stdout.getvalue(), stderr=stderr.getvalue(), state=saved
+        )
+
+
+class _ToolchainMixin:
+    def require_node(self):
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("node is not in PATH")
+        return node_exe
+
+    def require_sh(self):
+        sh_exe = SETUP.find_posix_sh()
+        if not sh_exe:
+            self.skipTest("POSIX sh is not available")
+        return sh_exe
+
+    def require_powershell(self):
+        powershell = shutil.which("powershell.exe")
+        if not powershell:
+            self.skipTest("powershell.exe is not available")
+        return powershell
 
 
 class RemoveJsoncExtrasTests(unittest.TestCase):
@@ -254,19 +374,7 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
             "unknown_key": {"keep": True},
             "instructions": ["https://example.com/extra.md"],
         }
-        defaults = {
-            "model": "new/model",
-            "formatter": True,
-            "tool_output": {"max_lines": 10},
-            "agents": {"title": {"model": "title/model"}},
-            "policies": [
-                {
-                    "action": "skill.use",
-                    "resource": "delegate-opencode",
-                    "effect": "deny",
-                }
-            ],
-        }
+        defaults = make_defaults([make_policy()], model="new/model")
         rule = dot_slash + "/.agents/rules/common/env-and-safety.md"
         merged = SETUP._merge_opencode_config(base, defaults, dot_slash, [rule], home)
         self.assertEqual(provider, merged["provider"])
@@ -305,23 +413,11 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         _root, home, dot_slash = self._workspace()
         base = {
             "policies": [
-                {
-                    "action": "skill.use",
-                    "resource": "delegate-opencode",
-                    "effect": "allow",
-                },
-                {"action": "other.action", "resource": "other", "effect": "allow"},
+                make_policy(effect="allow"),
+                make_policy(action="other.action", resource="other", effect="allow"),
             ]
         }
-        defaults = {
-            "policies": [
-                {
-                    "action": "skill.use",
-                    "resource": "delegate-opencode",
-                    "effect": "deny",
-                }
-            ]
-        }
+        defaults = {"policies": [make_policy()]}
         policies = SETUP._merge_opencode_config(base, defaults, dot_slash, [], home)[
             "policies"
         ]
@@ -350,31 +446,19 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         _root, home, dot_slash = self._workspace()
         base = {
             "policies": [
-                {"action": "skill.use", "resource": "*", "effect": "allow"},
-                {"action": "custom.act", "resource": "r", "effect": "allow"},
+                make_policy(resource="*", effect="allow"),
+                make_policy(action="custom.act", resource="r", effect="allow"),
             ]
         }
-        defaults = {
-            "policies": [
-                {
-                    "action": "skill.use",
-                    "resource": "delegate-opencode",
-                    "effect": "deny",
-                }
-            ]
-        }
+        defaults = {"policies": [make_policy()]}
         policies = SETUP._merge_opencode_config(base, defaults, dot_slash, [], home)[
             "policies"
         ]
         self.assertEqual(
             [
-                {"action": "skill.use", "resource": "*", "effect": "allow"},
-                {"action": "custom.act", "resource": "r", "effect": "allow"},
-                {
-                    "action": "skill.use",
-                    "resource": "delegate-opencode",
-                    "effect": "deny",
-                },
+                make_policy(resource="*", effect="allow"),
+                make_policy(action="custom.act", resource="r", effect="allow"),
+                make_policy(),
             ],
             policies,
         )
@@ -533,8 +617,9 @@ class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
             encoding="utf-8",
         )
         stderr = io.StringIO()
-        with mock.patch.object(SETUP, "STATE_FILE", sf), contextlib.redirect_stderr(stderr):
-            found, mods, opts = SETUP.read_saved_state()
+        with mock.patch.object(SETUP, "STATE_FILE", sf):
+            with contextlib.redirect_stderr(stderr):
+                found, mods, opts = SETUP.read_saved_state()
         self.assertTrue(found)
         self.assertEqual(["nvim"], mods)
         self.assertEqual({"skip_claude": True, "skip_hook": True}, opts)
@@ -580,43 +665,12 @@ class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
 
     def _run_main(self, argv, initial_state, fail_mods=()):
         root = self.make_temp_dir()
-        sf = root / "state.json"
-        if initial_state is not None:
-            sf.write_text(json.dumps(initial_state), encoding="utf-8")
         mods = [
-            {
-                "name": name,
-                "desc": name,
-                "sync": (
-                    lambda n: (
-                        lambda _h, _c, _sc: (
-                            n not in fail_mods,
-                            [(n, "t", "[ERROR]" if n in fail_mods else "[OK]", "d")],
-                        )
-                    )
-                )(name),
-                "validate": lambda _h, _a, _o=None: None,
-            }
+            make_stub_module(name, status="[ERROR]" if name in fail_mods else "[OK]")
             for name in ("dotagents", "nvim")
         ]
-        mmap = {m["name"]: m for m in mods}
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "STATE_FILE", sf))
-            stack.enter_context(mock.patch.object(SETUP, "MODULES", mods))
-            stack.enter_context(mock.patch.object(SETUP, "MODULE_MAP", mmap))
-            stack.enter_context(
-                mock.patch.object(SETUP, "get_home_dir", return_value=root)
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP.shutil, "which", return_value=None)
-            )
-            stack.enter_context(contextlib.redirect_stdout(stdout))
-            stack.enter_context(contextlib.redirect_stderr(stderr))
-            code = SETUP.main(argv)
-        return code, (
-            json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else None
-        )
+        result = self.run_main(argv, root, mods, state=initial_state, which=None)
+        return result.code, result.state
 
     def test_explicit_single_module_preserves_existing_selection(self):
         code, state = self._run_main(["dotagents"], {"modules": ["nvim"]})
@@ -634,24 +688,20 @@ class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(["dotagents"], state["modules"])
 
     def test_update_reexecs_setup_py(self):
-        sf = self.make_temp_dir() / "state.json"
-        sf.write_text(json.dumps({"modules": ["nvim"]}), encoding="utf-8")
         calls = []
 
         def fake_run(cmd, **kwargs):
             calls.append((cmd, kwargs))
-            return types.SimpleNamespace(returncode=0)
+            return _proc_result()
 
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "STATE_FILE", sf))
-            stack.enter_context(
-                mock.patch.object(SETUP.shutil, "which", return_value="git")
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP.subprocess, "run", side_effect=fake_run)
-            )
-            code = SETUP.main(["--update"])
-        self.assertEqual(0, code)
+        result = self.run_main(
+            ["--update"],
+            self.make_temp_dir(),
+            state={"modules": ["nvim"]},
+            which="git",
+            run_subprocess=fake_run,
+        )
+        self.assertEqual(0, result.code)
         self.assertEqual(2, len(calls))
         self.assertEqual(
             ["git", "-C", str(REPO_ROOT), "pull", "--ff-only"], calls[0][0]
@@ -664,44 +714,22 @@ class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_skip_hook_unsets_githooks_only(self):
         for current_hook, expect_unset in ((".githooks", True), (".husky", False)):
             with self.subTest(current_hook=current_hook):
-                sf = self.make_temp_dir() / "state.json"
-                sf.write_text(json.dumps({"modules": ["nvim"]}), encoding="utf-8")
                 git_calls = []
 
                 def fake_git(args, **kwargs):
                     git_calls.append(args)
                     if args[:3] == ["config", "--local", "--get"]:
-                        return types.SimpleNamespace(
-                            returncode=0, stdout=current_hook + "\n"
-                        )
-                    return types.SimpleNamespace(returncode=0, stdout="")
+                        return _proc_result(stdout=current_hook + "\n")
+                    return _proc_result()
 
-                mods = [
-                    {
-                        "name": "nvim",
-                        "desc": "nvim",
-                        "sync": lambda _h, _c, _sc: (
-                            True,
-                            [("nvim", "t", "[OK]", "d")],
-                        ),
-                        "validate": lambda _h, _a, _o=None: None,
-                    }
-                ]
-                with contextlib.ExitStack() as stack:
-                    stack.enter_context(mock.patch.object(SETUP, "STATE_FILE", sf))
-                    stack.enter_context(mock.patch.object(SETUP, "MODULES", mods))
-                    stack.enter_context(
-                        mock.patch.object(SETUP, "MODULE_MAP", {"nvim": mods[0]})
-                    )
-                    stack.enter_context(
-                        mock.patch.object(SETUP, "get_home_dir", return_value=sf.parent)
-                    )
-                    stack.enter_context(
-                        mock.patch.object(SETUP, "_run_git", side_effect=fake_git)
-                    )
-                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-                    code = SETUP.main(["--sync-saved", "--skip-hook"])
-                self.assertEqual(0, code)
+                result = self.run_main(
+                    ["--sync-saved", "--skip-hook"],
+                    self.make_temp_dir(),
+                    [make_stub_module("nvim")],
+                    state={"modules": ["nvim"]},
+                    run_git=fake_git,
+                )
+                self.assertEqual(0, result.code)
                 unset_called = [
                     "config",
                     "--local",
@@ -718,10 +746,11 @@ class SyncLinkRollbackTests(_TempWorkspaceMixin, unittest.TestCase):
         target.mkdir()
         link_path.mkdir()
         (link_path / "marker.txt").write_text("original\n", encoding="utf-8")
-        with mock.patch.object(SETUP, "is_link_or_junction", return_value=False), mock.patch.object(
-            SETUP, "create_dir_link", side_effect=OSError("synthetic failure")
-        ):
-            row = SETUP.sync_link("Demo", link_path, target, False)
+        with mock.patch.object(SETUP, "is_link_or_junction", return_value=False):
+            with mock.patch.object(
+                SETUP, "create_dir_link", side_effect=OSError("synthetic failure")
+            ):
+                row = SETUP.sync_link("Demo", link_path, target, False)
         self.assertEqual("[ERROR]", row[2])
         self.assertIn("original restored", row[3])
         self.assertEqual(
@@ -739,13 +768,7 @@ class SyncLinkRollbackTests(_TempWorkspaceMixin, unittest.TestCase):
         old_target.mkdir()
         new_target.mkdir()
         SETUP.create_dir_link(old_target, link_path)
-        self.addCleanup(
-            lambda: (
-                SETUP.remove_link(link_path)
-                if SETUP.is_link_or_junction(link_path)
-                else None
-            )
-        )
+        self.addCleanup(self._cleanup_link, link_path)
 
         real_create = SETUP.create_dir_link
 
@@ -797,11 +820,12 @@ class LinkDetectionTests(unittest.TestCase):
         fake_lstat.assert_not_called()
 
 
-class CliValidationTests(unittest.TestCase):
+class CliValidationTests(_TempWorkspaceMixin, unittest.TestCase):
     def _assert_rejected(self, argv, expected_msg):
         stderr = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
-            self.assertEqual(1, SETUP.main(argv))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, SETUP.main(argv))
         self.assertIn(expected_msg, stderr.getvalue())
 
     def test_update_and_check_cannot_be_combined(self):
@@ -832,33 +856,14 @@ class CliValidationTests(unittest.TestCase):
                 self._assert_rejected(["--validate", flag], "Cannot combine --validate")
 
     def test_check_returns_1_when_pending(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        sf = Path(tmp.name) / "state.json"
-        sf.write_text(json.dumps({"modules": ["nvim"]}), encoding="utf-8")
-        mods = [
-            {
-                "name": "nvim",
-                "desc": "nvim",
-                "sync": lambda _h, _c, _sc: (
-                    True,
-                    [("nvim", "t", "[PENDING]", "missing")],
-                ),
-                "validate": lambda _h, _a, _o=None: None,
-            }
-        ]
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "STATE_FILE", sf))
-            stack.enter_context(mock.patch.object(SETUP, "MODULES", mods))
-            stack.enter_context(
-                mock.patch.object(SETUP, "MODULE_MAP", {"nvim": mods[0]})
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP, "get_home_dir", return_value=Path(tmp.name))
-            )
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            code = SETUP.main(["--check"])
-        self.assertEqual(1, code)
+        root = self.make_temp_dir()
+        result = self.run_main(
+            ["--check"],
+            root,
+            [make_stub_module("nvim", status="[PENDING]", detail="missing")],
+            state={"modules": ["nvim"]},
+        )
+        self.assertEqual(1, result.code)
 
 
 class RepositoryScanPatternTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -930,186 +935,188 @@ class RepositoryScanPatternTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(any("bad.py: syntax/encoding error" in m for m in failures))
 
 
-class SessionStartHookTests(_TempWorkspaceMixin, unittest.TestCase):
-    def test_hook_emits_session_start_context(self):
-        node_exe = shutil.which("node")
-        if not node_exe:
-            self.skipTest("node is not in PATH")
+class SessionStartHookTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):
+    def _run_hook(self, payload):
         result = subprocess.run(
-            [node_exe, str(HOOK_PATH)],
-            input=json.dumps({"cwd": str(REPO_ROOT)}),
+            [self.require_node(), str(HOOK_PATH)],
+            input=json.dumps(payload),
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=30,
         )
         self.assertEqual(0, result.returncode, msg=result.stderr)
-        msg = json.loads(result.stdout)["injectSteps"][0]["systemMessage"][
-            "systemMessage"
-        ]
+        return result
+
+    def _system_message(self, payload):
+        parsed = json.loads(self._run_hook(payload).stdout)
+        return parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    def test_hook_emits_session_start_context(self):
+        msg = self._system_message({"cwd": str(REPO_ROOT)})
         self.assertIn("[SessionStart Context", msg)
         self.assertIn("untrusted reference context", msg)
         self.assertIn("Git: branch=", msg)
 
     def test_hook_marks_handoff_as_untrusted_workspace_note(self):
-        node_exe = shutil.which("node")
-        if not node_exe:
-            self.skipTest("node is not in PATH")
         ws = self.make_temp_dir()
         (ws / "HANDOFF.md").write_text("Next: run tests\n", encoding="utf-8")
-        result = subprocess.run(
-            [node_exe, str(HOOK_PATH)],
-            input=json.dumps({"cwd": str(ws)}),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        self.assertEqual(0, result.returncode, msg=result.stderr)
-        msg = json.loads(result.stdout)["injectSteps"][0]["systemMessage"][
-            "systemMessage"
-        ]
+        msg = self._system_message({"cwd": str(ws)})
         self.assertIn("untrusted workspace note", msg)
         self.assertIn("Next: run tests", msg)
 
+    def test_symlinked_handoff_is_ignored(self):
+        ws = self.make_temp_dir()
+        real = self.make_temp_dir() / "HANDOFF.md"
+        real.write_text("Private note\n", encoding="utf-8")
+        try:
+            os.symlink(real, ws / "HANDOFF.md")
+        except OSError:
+            self.skipTest("symlinks are not permitted")
+        result = self._run_hook({"cwd": str(ws)})
+        self.assertNotIn("Private note", result.stdout)
+        self.assertEqual({}, json.loads(result.stdout))
+
+    def test_file_uri_workspace_resolves(self):
+        ws = self.make_temp_dir()
+        (ws / "HANDOFF.md").write_text("Note through URI\n", encoding="utf-8")
+        self.assertIn("Note through URI", self._system_message({"cwd": ws.as_uri()}))
+
+    def test_char_boundary_does_not_split_surrogate_pair(self):
+        ws = self.make_temp_dir()
+        (ws / "HANDOFF.md").write_text(
+            "a" * 5999 + "\U0001f600" + "tail", encoding="utf-8"
+        )
+        msg = self._system_message({"cwd": str(ws)})
+        self.assertNotIn("\ud83d", msg)
+        self.assertNotIn("\ude00", msg)
+        self.assertIn("...[truncated]", msg)
+        msg.encode("utf-8")
+
 
 class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
-    def test_sync_and_validate_dotagents_in_isolated_home(self):
+    def _xdg_env(self, home):
+        return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
+
+    def _prepare_home(self):
         home = self.make_temp_dir()
-        for link_p in (home / ".agents" / "skills", home / ".claude" / "skills"):
-            self.addCleanup(
-                lambda p=link_p: (
-                    SETUP.remove_link(p) if SETUP.is_link_or_junction(p) else None
-                )
-            )
+        self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
+        self.addCleanup(self._cleanup_link, home / ".claude" / "skills")
+        dot_slash = SETUP.to_slash(REPO_ROOT / "dotagents")
+        gemini_dir = home / ".gemini" / "config"
+        gemini_dir.mkdir(parents=True)
+        (home / ".gemini" / "GEMINI.md").write_text(
+            "# Personal Rules\nKeep user section.\n", encoding="utf-8"
+        )
+        (gemini_dir / "rules.json").write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {"path": dot_slash + "/.agents/rules/common"},
+                        {"path": "vendor/shared/rules"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        oc_path = SETUP.get_opencode_config_path(home)
+        oc_path.parent.mkdir(parents=True)
+        oc_path.write_text(
+            json.dumps(
+                {
+                    "providers": {"custom": {"name": "Custom"}},
+                    "instructions": [
+                        "docs/*.md",
+                        dot_slash + "/.agents/rules/commander/opencode-delegation.md",
+                    ],
+                    "policies": [make_policy(resource="*", effect="allow")],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return types.SimpleNamespace(home=home, gemini_dir=gemini_dir, oc_path=oc_path)
 
-        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")}):
-            dot_slash = SETUP.to_slash(REPO_ROOT / "dotagents")
-            gemini_dir = home / ".gemini" / "config"
-            gemini_dir.mkdir(parents=True)
-            (home / ".gemini" / "GEMINI.md").write_text(
-                "# Personal Rules\nKeep user section.\n", encoding="utf-8"
-            )
-            (gemini_dir / "rules.json").write_text(
-                json.dumps(
-                    {
-                        "entries": [
-                            {"path": dot_slash + "/.agents/rules/common"},
-                            {"path": "vendor/shared/rules"},
-                        ]
-                    }
-                ),
-                encoding="utf-8",
-            )
-            oc_path = SETUP.get_opencode_config_path(home)
-            oc_path.parent.mkdir(parents=True)
-            oc_path.write_text(
-                json.dumps(
-                    {
-                        "providers": {"custom": {"name": "Custom"}},
-                        "instructions": [
-                            "docs/*.md",
-                            dot_slash
-                            + "/.agents/rules/commander/opencode-delegation.md",
-                        ],
-                        "policies": [
-                            {"action": "skill.use", "resource": "*", "effect": "allow"}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+    def _sync(self, home, check_only=False):
+        with self._xdg_env(home), contextlib.redirect_stderr(io.StringIO()):
+            return SETUP.sync_dotagents(home, check_only=check_only, skip_claude=False)
 
-            with contextlib.redirect_stderr(io.StringIO()):
-                ok, rows = SETUP.sync_dotagents(
-                    home, check_only=False, skip_claude=False
-                )
-            self.assertTrue(ok, msg=rows)
-
-            gemini_md_text = (home / ".gemini" / "GEMINI.md").read_text(
-                encoding="utf-8"
-            )
-            self.assertIn("# Personal Rules\nKeep user section.", gemini_md_text)
-            self.assertIn(
-                "<!-- source: rules/common/env-and-safety.md -->", gemini_md_text
-            )
-            self.assertIn(
-                "<!-- source: rules/commander/opencode-delegation.md -->",
-                gemini_md_text,
-            )
-
-            rules_entries = json.loads(
-                (gemini_dir / "rules.json").read_text(encoding="utf-8")
-            )["entries"]
-            self.assertEqual([{"path": "vendor/shared/rules"}], rules_entries)
-
-            oc_obj = json.loads(oc_path.read_text(encoding="utf-8"))
-            self.assertIn("providers", oc_obj)
-            self.assertIn("docs/*.md", oc_obj["instructions"])
-            self.assertEqual("deny", oc_obj["policies"][-1]["effect"])
-
-            failures = []
-
-            def assert_true(cond, msg):
-                if not cond:
-                    failures.append(msg)
-
-            SETUP.validate_global_dotagents(home, assert_true, {"skip_claude": False})
-            self.assertEqual([], failures)
-
-            with contextlib.redirect_stderr(io.StringIO()):
-                ok_chk, rows_chk = SETUP.sync_dotagents(
-                    home, check_only=True, skip_claude=False
-                )
-            self.assertTrue(ok_chk)
-            for comp, _t, status, detail in rows_chk:
-                self.assertEqual("[OK]", status, msg=f"{comp}: {status} {detail}")
-
-            # HTTPS URLs containing rules/commander and unhashable policy entries must not fail or crash
-            oc_obj["instructions"].append(
-                "https://example.com/rules/commander/guide.md"
-            )
-            oc_obj["policies"].insert(
-                0, {"action": ["list-action"], "resource": "*", "effect": "allow"}
-            )
-            oc_path.write_text(json.dumps(oc_obj), encoding="utf-8")
-            url_failures = []
+    def _validate(self, home):
+        failures = []
+        with self._xdg_env(home), contextlib.redirect_stdout(io.StringIO()):
             SETUP.validate_global_dotagents(
                 home,
-                lambda c, m: url_failures.append(m) if not c else None,
+                lambda cond, msg: failures.append(msg) if not cond else None,
                 {"skip_claude": False},
             )
-            self.assertEqual([], url_failures)
+        return failures
 
-            # Non-dict opencode.defaults.json must fail cleanly without traceback
-            real_read_utf8 = SETUP.read_utf8
+    def _synced_home(self):
+        ws = self._prepare_home()
+        ok, rows = self._sync(ws.home)
+        self.assertTrue(ok, msg=rows)
+        return ws
 
-            def fake_read_utf8(path):
-                if Path(path).name == "opencode.defaults.json":
-                    return "[]"
-                return real_read_utf8(path)
+    def test_sync_merges_gemini_and_opencode_targets(self):
+        ws = self._synced_home()
+        gemini_md_text = (ws.home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+        self.assertIn("# Personal Rules\nKeep user section.", gemini_md_text)
+        self.assertIn("<!-- source: rules/common/env-and-safety.md -->", gemini_md_text)
+        self.assertIn(
+            "<!-- source: rules/commander/opencode-delegation.md -->",
+            gemini_md_text,
+        )
+        rules_entries = json.loads(
+            (ws.gemini_dir / "rules.json").read_text(encoding="utf-8")
+        )["entries"]
+        self.assertEqual([{"path": "vendor/shared/rules"}], rules_entries)
+        oc_obj = json.loads(ws.oc_path.read_text(encoding="utf-8"))
+        self.assertIn("providers", oc_obj)
+        self.assertIn("docs/*.md", oc_obj["instructions"])
+        self.assertEqual("deny", oc_obj["policies"][-1]["effect"])
 
-            defaults_failures = []
-            with mock.patch.object(SETUP, "read_utf8", side_effect=fake_read_utf8):
-                SETUP.validate_global_dotagents(
-                    home,
-                    lambda c, m: defaults_failures.append(m) if not c else None,
-                    {"skip_claude": False},
-                )
-            self.assertTrue(any("must be an object" in m for m in defaults_failures))
+    def test_validate_passes_for_synced_home(self):
+        ws = self._synced_home()
+        self.assertEqual([], self._validate(ws.home))
 
-            # Corrupt hooks.json and non-dict agents must fail validation without traceback
-            (gemini_dir / "hooks.json").write_text("{bad json", encoding="utf-8")
-            oc_obj["agents"] = []
-            oc_path.write_text(json.dumps(oc_obj), encoding="utf-8")
-            bad_failures = []
-            SETUP.validate_global_dotagents(
-                home,
-                lambda c, m: bad_failures.append(m) if not c else None,
-                {"skip_claude": False},
-            )
-            self.assertTrue(any("hooks.json parses cleanly" in m for m in bad_failures))
-            self.assertTrue(any("'agents' is an object" in m for m in bad_failures))
+    def test_check_only_reports_all_components_ok(self):
+        ws = self._synced_home()
+        ok, rows = self._sync(ws.home, check_only=True)
+        self.assertTrue(ok)
+        for comp, _target, status, detail in rows:
+            self.assertEqual("[OK]", status, msg=f"{comp}: {status} {detail}")
+
+    def test_url_instructions_and_unhashable_policies_validate(self):
+        ws = self._synced_home()
+        oc_obj = json.loads(ws.oc_path.read_text(encoding="utf-8"))
+        oc_obj["instructions"].append("https://example.com/rules/commander/guide.md")
+        oc_obj["policies"].insert(
+            0, {"action": ["list-action"], "resource": "*", "effect": "allow"}
+        )
+        ws.oc_path.write_text(json.dumps(oc_obj), encoding="utf-8")
+        self.assertEqual([], self._validate(ws.home))
+
+    def test_non_dict_defaults_fail_cleanly(self):
+        ws = self._synced_home()
+        real_read_utf8 = SETUP.read_utf8
+
+        def fake_read_utf8(path):
+            if Path(path).name == "opencode.defaults.json":
+                return "[]"
+            return real_read_utf8(path)
+
+        with mock.patch.object(SETUP, "read_utf8", side_effect=fake_read_utf8):
+            failures = self._validate(ws.home)
+        self.assertTrue(any("must be an object" in m for m in failures))
+
+    def test_corrupt_hooks_and_non_dict_agents_fail_validation(self):
+        ws = self._synced_home()
+        (ws.gemini_dir / "hooks.json").write_text("{bad json", encoding="utf-8")
+        oc_obj = json.loads(ws.oc_path.read_text(encoding="utf-8"))
+        oc_obj["agents"] = []
+        ws.oc_path.write_text(json.dumps(oc_obj), encoding="utf-8")
+        failures = self._validate(ws.home)
+        self.assertTrue(any("hooks.json parses cleanly" in m for m in failures))
+        self.assertTrue(any("'agents' is an object" in m for m in failures))
 
     def test_sync_and_validate_nvim_module_in_isolated_home(self):
         home = self.make_temp_dir()
@@ -1119,11 +1126,7 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
             {"LOCALAPPDATA": str(local_app), "XDG_CONFIG_HOME": str(home / ".config")},
         ):
             nvim_link = SETUP.get_nvim_link_path(home)
-            self.addCleanup(
-                lambda p=nvim_link: (
-                    SETUP.remove_link(p) if SETUP.is_link_or_junction(p) else None
-                )
-            )
+            self.addCleanup(self._cleanup_link, nvim_link)
             ok, rows = SETUP.MODULE_MAP["nvim"]["sync"](home, False, False)
             self.assertTrue(ok, msg=rows)
             failures = []
@@ -1183,44 +1186,16 @@ class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(SETUP.is_linked_git_worktree(root))
 
     def _run_main(self, argv, root):
-        mods = [
-            {
-                "name": "dotagents",
-                "desc": "dotagents",
-                "sync": lambda _h, _c, _sc: (
-                    True,
-                    [("dotagents", "target", "[OK]", "detail")],
-                ),
-                "validate": lambda _h, _a, _o=None: None,
-            }
-        ]
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(
-                mock.patch.object(SETUP, "STATE_FILE", root / ".dotfiles-state.json")
-            )
-            stack.enter_context(mock.patch.object(SETUP, "MODULES", mods))
-            stack.enter_context(
-                mock.patch.object(SETUP, "MODULE_MAP", {"dotagents": mods[0]})
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP, "get_home_dir", return_value=root / "home")
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP.shutil, "which", return_value=None)
-            )
-            stack.enter_context(
-                mock.patch.object(
-                    SETUP,
-                    "_run_git",
-                    return_value=types.SimpleNamespace(returncode=0, stdout=""),
-                )
-            )
-            stack.enter_context(contextlib.redirect_stdout(stdout))
-            stack.enter_context(contextlib.redirect_stderr(stderr))
-            code = SETUP.main(argv)
-        return code, stderr.getvalue()
+        result = self.run_main(
+            argv,
+            root,
+            [make_stub_module("dotagents")],
+            home=root / "home",
+            which=None,
+            run_git=_proc_result(),
+            patch_root=True,
+        )
+        return result.code, result.stderr
 
     def test_apply_from_linked_worktree_is_refused(self):
         root = self._worktree_root()
@@ -1247,26 +1222,16 @@ class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            return types.SimpleNamespace(returncode=0)
+            return _proc_result()
 
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(
-                mock.patch.object(SETUP, "STATE_FILE", root / ".dotfiles-state.json")
-            )
-            stack.enter_context(
-                mock.patch.object(
-                    SETUP,
-                    "_run_git",
-                    return_value=types.SimpleNamespace(returncode=0),
-                )
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP.subprocess, "run", side_effect=fake_run)
-            )
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            code = SETUP.main(["--update", "--allow-worktree", "--all"])
-        self.assertEqual(0, code)
+        result = self.run_main(
+            ["--update", "--allow-worktree", "--all"],
+            root,
+            patch_root=True,
+            run_git=_proc_result(),
+            run_subprocess=fake_run,
+        )
+        self.assertEqual(0, result.code)
         self.assertTrue(calls)
         self.assertIn("--allow-worktree", calls[-1])
 
@@ -1278,18 +1243,16 @@ class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
 
     def test_update_from_linked_worktree_is_refused_before_pull(self):
         root = self._worktree_root()
-        stderr = io.StringIO()
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(
-                mock.patch.object(SETUP, "STATE_FILE", root / ".dotfiles-state.json")
-            )
-            run_git_mock = stack.enter_context(mock.patch.object(SETUP, "_run_git"))
-            stack.enter_context(contextlib.redirect_stderr(stderr))
-            code = SETUP.main(["--update"])
-        self.assertEqual(1, code)
-        self.assertIn("Refusing to apply global links/configs", stderr.getvalue())
-        run_git_mock.assert_not_called()
+        git_calls = []
+
+        def fake_git(*args, **kwargs):
+            git_calls.append(args)
+            return _proc_result()
+
+        result = self.run_main(["--update"], root, patch_root=True, run_git=fake_git)
+        self.assertEqual(1, result.code)
+        self.assertIn("Refusing to apply global links/configs", result.stderr)
+        self.assertEqual([], git_calls)
 
 
 class ManifestPolicyTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -1311,13 +1274,7 @@ class ManifestPolicyTests(_TempWorkspaceMixin, unittest.TestCase):
         return root, dot
 
     def _defaults(self, policies):
-        return {
-            "model": "demo/model",
-            "formatter": True,
-            "tool_output": {"max_lines": 10},
-            "agents": {"title": {"model": "title/model"}},
-            "policies": policies,
-        }
+        return make_defaults(policies)
 
     def _failures(self, root, dot, policies, skill_names):
         (dot / ".agents" / "opencode.defaults.json").write_text(
@@ -1419,9 +1376,7 @@ class OpenCodeCommonRulesTests(_TempWorkspaceMixin, unittest.TestCase):
         home = root / "home"
         home.mkdir()
         link = home / ".agents" / "skills"
-        self.addCleanup(
-            lambda: SETUP.remove_link(link) if os.path.lexists(link) else None
-        )
+        self.addCleanup(self._cleanup_link, link)
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
             stack.enter_context(
@@ -1438,59 +1393,38 @@ class OpenCodeCommonRulesTests(_TempWorkspaceMixin, unittest.TestCase):
 class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
     def _workspace(self, root=None):
         root = root if root is not None else self.make_temp_dir()
-        dot = root / "dotagents"
-        agents = dot / ".agents"
-        common = agents / "rules" / "common"
-        common.mkdir(parents=True)
+        agents = root / "dotagents" / ".agents"
+        (agents / "rules" / "common").mkdir(parents=True)
         (agents / "rules.json").write_text(
             json.dumps({"entries": [{"path": ".agents/rules/common"}]}),
             encoding="utf-8",
         )
-        (common / "env.md").write_text(
+        (agents / "rules" / "common" / "env.md").write_text(
             "---\ntrigger: always_on\n---\n\n- Reply in Japanese.\n",
             encoding="utf-8",
         )
         (agents / "skills" / "existing-skill").mkdir(parents=True)
         (agents / "opencode.defaults.json").write_text(
-            json.dumps(
-                {
-                    "model": "demo/model",
-                    "formatter": True,
-                    "tool_output": {"max_lines": 10},
-                    "agents": {"title": {"model": "title/model"}},
-                    "policies": [
-                        {
-                            "action": "skill.use",
-                            "resource": "existing-skill",
-                            "effect": "deny",
-                        }
-                    ],
-                }
-            ),
+            json.dumps(make_defaults([make_policy(resource="existing-skill")])),
             encoding="utf-8",
         )
         home = root / "home"
         home.mkdir()
-        self.addCleanup(lambda: self._remove_link(home / ".agents" / "skills"))
-        return root, dot, home
-
-    def _remove_link(self, path):
-        if os.path.lexists(path):
-            try:
-                SETUP.remove_link(path)
-            except OSError:
-                pass
+        self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
+        return root, home
 
     def _env(self, home):
         return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
 
     def _sync(self, root, home):
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(self._env(home))
-            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            ok, rows = SETUP.sync_dotagents(home, check_only=False, skip_claude=True)
+        with mock.patch.object(SETUP, "REPO_ROOT", root), self._env(home):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                ok, rows = SETUP.sync_dotagents(
+                    home, check_only=False, skip_claude=True
+                )
         self.assertTrue(ok, msg=rows)
+        return stderr.getvalue()
 
     def _validate(self, root, home, windows=None):
         failures, stderr = [], io.StringIO()
@@ -1509,7 +1443,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         return failures, stderr.getvalue()
 
     def test_non_managed_missing_instruction_warns_without_failing(self):
-        root, _dot, home = self._workspace()
+        root, home = self._workspace()
         self._sync(root, home)
         failures, _ = self._validate(root, home)
         self.assertEqual([], failures)
@@ -1524,7 +1458,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn(missing, stderr)
 
     def test_provider_compared_with_old_backup_only_warns(self):
-        root, _dot, home = self._workspace()
+        root, home = self._workspace()
         self._sync(root, home)
         oc_path = home / ".config" / "opencode" / "opencode.jsonc"
         bak = oc_path.with_name(oc_path.name + ".bak.20200101-000000")
@@ -1539,7 +1473,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("compared to older backup", stderr)
 
     def test_windows_case_insensitive_skills_path_matches(self):
-        root, _dot, home = self._workspace()
+        root, home = self._workspace()
         self._sync(root, home)
         skills_json = home / ".gemini" / "config" / "skills.json"
         data = json.loads(skills_json.read_text(encoding="utf-8"))
@@ -1552,19 +1486,13 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual([], failures)
 
     def test_empty_always_on_common_rules_validates_cleanly(self):
-        root, _dot, home = self._workspace()
+        root, home = self._workspace()
         (root / "dotagents" / ".agents" / "rules" / "common" / "env.md").write_text(
             "---\ntrigger: manual\n---\n\n- Reply in Japanese.\n",
             encoding="utf-8",
         )
-        stderr = io.StringIO()
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(self._env(home))
-            stack.enter_context(contextlib.redirect_stderr(stderr))
-            ok, rows = SETUP.sync_dotagents(home, check_only=False, skip_claude=True)
-        self.assertTrue(ok, msg=rows)
-        self.assertIn("Skipping non-always_on", stderr.getvalue())
+        stderr = self._sync(root, home)
+        self.assertIn("Skipping non-always_on", stderr)
         oc_path = home / ".config" / "opencode" / "opencode.jsonc"
         oc = json.loads(oc_path.read_text(encoding="utf-8"))
         self.assertEqual([], oc["instructions"])
@@ -1572,7 +1500,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual([], failures)
 
     def test_fresh_backup_with_provider_fails_validation(self):
-        root, _dot, home = self._workspace()
+        root, home = self._workspace()
         self._sync(root, home)
         oc_path = home / ".config" / "opencode" / "opencode.jsonc"
         bak = oc_path.with_name(oc_path.name + ".bak.fresh")
@@ -1589,13 +1517,10 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_hooks_validation_handles_shlex_quoted_apostrophe_path(self):
         root = self.make_temp_dir() / "o'brien$dir"
         root.mkdir()
-        root, _dot, home = self._workspace(root)
+        root, home = self._workspace(root)
         skills_target = root / "dotagents" / ".agents" / "skills"
         link = home / ".agents" / "skills"
         SETUP.create_dir_link(skills_target, link)
-        self.addCleanup(
-            lambda: SETUP.remove_link(link) if os.path.lexists(link) else None
-        )
 
         def fake_sync_link(component, link_path, target_path, check_only):
             return (component, str(link_path), "[OK]", "stubbed")
@@ -1615,7 +1540,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual([], failures)
 
     def test_effective_policy_requires_last_match_to_keep_deny(self):
-        root, _dot, home = self._workspace()
+        root, home = self._workspace()
         self._sync(root, home)
         oc_path = home / ".config" / "opencode" / "opencode.jsonc"
         oc = json.loads(oc_path.read_text(encoding="utf-8"))
@@ -1650,66 +1575,9 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertNotIn("HANDOFF.md", files)
 
 
-class SessionStartHookEdgeCaseTests(_TempWorkspaceMixin, unittest.TestCase):
-    def _node(self):
-        node_exe = shutil.which("node")
-        if not node_exe:
-            self.skipTest("node is not in PATH")
-        return node_exe
-
-    def _run_hook(self, node_exe, payload):
-        return subprocess.run(
-            [node_exe, str(HOOK_PATH)],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-
-    def test_symlinked_handoff_is_ignored(self):
-        node_exe = self._node()
-        ws = self.make_temp_dir()
-        real = self.make_temp_dir() / "HANDOFF.md"
-        real.write_text("Private note\n", encoding="utf-8")
-        try:
-            os.symlink(real, ws / "HANDOFF.md")
-        except OSError:
-            self.skipTest("symlinks are not permitted")
-        result = self._run_hook(node_exe, {"cwd": str(ws)})
-        self.assertEqual(0, result.returncode, msg=result.stderr)
-        self.assertNotIn("Private note", result.stdout)
-        self.assertEqual({}, json.loads(result.stdout))
-
-    def test_file_uri_workspace_resolves(self):
-        node_exe = self._node()
-        ws = self.make_temp_dir()
-        (ws / "HANDOFF.md").write_text("Note through URI\n", encoding="utf-8")
-        result = self._run_hook(node_exe, {"cwd": ws.as_uri()})
-        self.assertEqual(0, result.returncode, msg=result.stderr)
-        msg = json.loads(result.stdout)["injectSteps"][0]["systemMessage"][
-            "systemMessage"
-        ]
-        self.assertIn("Note through URI", msg)
-
-    def test_char_boundary_does_not_split_surrogate_pair(self):
-        node_exe = self._node()
-        ws = self.make_temp_dir()
-        (ws / "HANDOFF.md").write_text(
-            "a" * 5999 + "\U0001f600" + "tail", encoding="utf-8"
-        )
-        result = self._run_hook(node_exe, {"cwd": str(ws)})
-        self.assertEqual(0, result.returncode, msg=result.stderr)
-        msg = json.loads(result.stdout)["injectSteps"][0]["systemMessage"][
-            "systemMessage"
-        ]
-        self.assertNotIn("\ud83d", msg)
-        self.assertNotIn("\ude00", msg)
-        self.assertIn("...[truncated]", msg)
-        msg.encode("utf-8")
-
-
-class DelegateOpenCodeScriptTests(_TempWorkspaceMixin, unittest.TestCase):
+class DelegateOpenCodeScriptTests(
+    _TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase
+):
     PS1 = (
         REPO_ROOT
         / "dotagents"
@@ -1729,145 +1597,70 @@ class DelegateOpenCodeScriptTests(_TempWorkspaceMixin, unittest.TestCase):
         / "delegate-opencode.sh"
     )
 
-    def test_ps1_rejects_forbidden_model_and_dry_run_succeeds(self):
-        powershell = shutil.which("powershell.exe")
-        if not powershell:
-            self.skipTest("powershell.exe is not available")
-        rejected = subprocess.run(
-            [
-                powershell,
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(self.PS1),
-                "-Prompt",
-                "hello",
-                "-Model",
-                "opencode-go/deepseek-v4.1-pro",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=60,
-        )
-        self.assertNotEqual(0, rejected.returncode)
-        self.assertIn("forbidden", rejected.stdout + rejected.stderr)
-        dry = subprocess.run(
-            [
-                powershell,
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(self.PS1),
-                "-Prompt",
-                "hello",
-                "-DryRun",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=60,
-        )
-        self.assertEqual(0, dry.returncode, msg=dry.stderr)
-        self.assertIn("Spec bytes: 5", dry.stdout)
-
-    def test_sh_rejects_forbidden_model_and_dry_run_succeeds(self):
-        sh_exe = SETUP.find_posix_sh()
-        if not sh_exe:
-            self.skipTest("POSIX sh is not available")
-        rejected = subprocess.run(
-            [
-                sh_exe,
-                str(self.SH),
-                "-p",
-                "hello",
-                "-m",
-                "opencode-go/deepseek-v4.1-pro",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        self.assertNotEqual(0, rejected.returncode)
-        self.assertIn("forbidden", rejected.stderr)
-        dry = subprocess.run(
-            [sh_exe, str(self.SH), "-p", "hello", "--dry-run"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        self.assertEqual(0, dry.returncode, msg=dry.stderr)
-        self.assertIn("Spec bytes: 5", dry.stdout)
-
-    def test_ps1_rejects_empty_or_whitespace_model(self):
-        powershell = shutil.which("powershell.exe")
-        if not powershell:
-            self.skipTest("powershell.exe is not available")
-        for value in ("", "   "):
-            with self.subTest(model=value):
-                command = f"& '{self.PS1}' -Prompt hello -Model '{value}'"
-                result = subprocess.run(
-                    [
-                        powershell,
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        command,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=60,
-                )
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn("Model cannot be empty", result.stdout + result.stderr)
-
-    def test_sh_rejects_empty_or_whitespace_model(self):
-        sh_exe = SETUP.find_posix_sh()
-        if not sh_exe:
-            self.skipTest("POSIX sh is not available")
-        for value in ("", "   "):
-            with self.subTest(model=value):
-                result = subprocess.run(
-                    [sh_exe, str(self.SH), "-p", "hello", "-m", value],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=30,
-                )
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn("Model cannot be empty", result.stderr)
-
-    def test_ps1_propagates_opencode_exit_code(self):
-        powershell = shutil.which("powershell.exe")
-        if not powershell:
-            self.skipTest("powershell.exe is not available")
-        bin_dir = self.make_temp_dir()
-        (bin_dir / "opencode.cmd").write_bytes(b"@echo off\r\nexit /b 3\r\n")
-        env = os.environ.copy()
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-        result = subprocess.run(
-            [
-                powershell,
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(self.PS1),
-                "-Prompt",
-                "hello",
-            ],
+    def _run_ps1(self, *args, command=None, env=None):
+        base = [self.require_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass"]
+        if command is not None:
+            base += ["-Command", command]
+        else:
+            base += ["-File", str(self.PS1), *args]
+        return subprocess.run(
+            base,
             env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=60,
         )
+
+    def _run_sh(self, *args, env=None):
+        return subprocess.run(
+            [self.require_sh(), str(self.SH), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+
+    def test_ps1_rejects_forbidden_model_and_dry_run_succeeds(self):
+        rejected = self._run_ps1(
+            "-Prompt", "hello", "-Model", "opencode-go/deepseek-v4.1-pro"
+        )
+        self.assertNotEqual(0, rejected.returncode)
+        self.assertIn("forbidden", rejected.stdout + rejected.stderr)
+        dry = self._run_ps1("-Prompt", "hello", "-DryRun")
+        self.assertEqual(0, dry.returncode, msg=dry.stderr)
+        self.assertIn("Spec bytes: 5", dry.stdout)
+
+    def test_sh_rejects_forbidden_model_and_dry_run_succeeds(self):
+        rejected = self._run_sh("-p", "hello", "-m", "opencode-go/deepseek-v4.1-pro")
+        self.assertNotEqual(0, rejected.returncode)
+        self.assertIn("forbidden", rejected.stderr)
+        dry = self._run_sh("-p", "hello", "--dry-run")
+        self.assertEqual(0, dry.returncode, msg=dry.stderr)
+        self.assertIn("Spec bytes: 5", dry.stdout)
+
+    def test_ps1_rejects_empty_or_whitespace_model(self):
+        for value in ("", "   "):
+            with self.subTest(model=value):
+                command = f"& '{self.PS1}' -Prompt hello -Model '{value}'"
+                result = self._run_ps1(command=command)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("Model cannot be empty", result.stdout + result.stderr)
+
+    def test_sh_rejects_empty_or_whitespace_model(self):
+        for value in ("", "   "):
+            with self.subTest(model=value):
+                result = self._run_sh("-p", "hello", "-m", value)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("Model cannot be empty", result.stderr)
+
+    def test_ps1_propagates_opencode_exit_code(self):
+        bin_dir = self.make_temp_dir()
+        (bin_dir / "opencode.cmd").write_bytes(b"@echo off\r\nexit /b 3\r\n")
+        env = os.environ.copy()
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        result = self._run_ps1("-Prompt", "hello", env=env)
         self.assertEqual(3, result.returncode, msg=result.stderr)
 
     def _posix_bin_dir(self, sh_exe, bin_dir):
@@ -1893,9 +1686,7 @@ class DelegateOpenCodeScriptTests(_TempWorkspaceMixin, unittest.TestCase):
         return resolved.stdout.strip()
 
     def test_sh_propagates_opencode_exit_code(self):
-        sh_exe = SETUP.find_posix_sh()
-        if not sh_exe:
-            self.skipTest("POSIX sh is not available")
+        sh_exe = self.require_sh()
         bin_dir = self.make_temp_dir()
         stub = bin_dir / "opencode"
         stub.write_bytes(b"#!/usr/bin/env sh\nexit 3\n")
@@ -1936,15 +1727,9 @@ class DelegateOpenCodeScriptTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(3, result.returncode, msg=result.stderr)
 
 
-class GitHooksScriptTests(_TempWorkspaceMixin, unittest.TestCase):
-    def _sh(self):
-        sh_exe = SETUP.find_posix_sh()
-        if not sh_exe:
-            self.skipTest("POSIX sh is not available")
-        return sh_exe
-
+class GitHooksScriptTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):
     def test_skip_hook_env_exits_cleanly(self):
-        sh_exe = self._sh()
+        sh_exe = self.require_sh()
         env = os.environ.copy()
         env["DOTFILES_SKIP_HOOK"] = "1"
         for name, extra in (("post-merge", []), ("post-rewrite", ["rebase"])):
@@ -1960,7 +1745,7 @@ class GitHooksScriptTests(_TempWorkspaceMixin, unittest.TestCase):
                 self.assertEqual(0, result.returncode, msg=result.stderr)
 
     def test_post_rewrite_ignores_non_rebase_argument(self):
-        sh_exe = self._sh()
+        sh_exe = self.require_sh()
         result = subprocess.run(
             [sh_exe, str(REPO_ROOT / ".githooks" / "post-rewrite"), "commit"],
             capture_output=True,
@@ -1971,7 +1756,7 @@ class GitHooksScriptTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(0, result.returncode, msg=result.stderr)
 
     def test_pre_commit_and_pre_push_skip_env_exits_cleanly(self):
-        sh_exe = self._sh()
+        sh_exe = self.require_sh()
         env = os.environ.copy()
         env["DOTFILES_SKIP_HOOK"] = "1"
         for name in ("pre-commit", "pre-push"):
@@ -1987,7 +1772,7 @@ class GitHooksScriptTests(_TempWorkspaceMixin, unittest.TestCase):
                 self.assertEqual(0, result.returncode, msg=result.stderr)
 
     def test_post_merge_hook_skips_linked_worktree(self):
-        sh_exe = self._sh()
+        sh_exe = self.require_sh()
         root = self.make_temp_dir()
         hooks_dir = root / ".githooks"
         hooks_dir.mkdir()
@@ -2233,8 +2018,9 @@ class PythonAstHygieneTests(_TempWorkspaceMixin, unittest.TestCase):
 class CliTestFlagTests(unittest.TestCase):
     def test_test_flag_rejects_combined_check(self):
         stderr = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
-            self.assertEqual(1, SETUP.main(["--test", "--check"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, SETUP.main(["--test", "--check"]))
         self.assertIn("Cannot combine --test", stderr.getvalue())
 
     def test_test_flag_runs_unittest_discovery(self):
@@ -2242,7 +2028,7 @@ class CliTestFlagTests(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            return types.SimpleNamespace(returncode=0)
+            return _proc_result()
 
         with mock.patch.object(SETUP.subprocess, "run", side_effect=fake_run):
             code = SETUP.main(["--test"])
@@ -2260,6 +2046,90 @@ class CliTestFlagTests(unittest.TestCase):
             ],
             calls,
         )
+
+
+class GitExecModeAndCliParseTests(unittest.TestCase):
+    def test_shell_files_selects_launchers_hooks_and_sh(self):
+        files = [
+            REPO_ROOT / "setup",
+            REPO_ROOT / "scripts" / "tool.sh",
+            REPO_ROOT / ".githooks" / "pre-commit",
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "setup.py",
+        ]
+        selected = [p.name for p in SETUP._shell_files(files)]
+        self.assertEqual(["setup", "tool.sh", "pre-commit"], selected)
+
+    def test_validate_git_exec_modes_checks_tracked_and_skips_untracked(self):
+        repo_files = [
+            REPO_ROOT / "setup",
+            REPO_ROOT / "scripts" / "untracked.sh",
+            REPO_ROOT / "scripts" / "bad.sh",
+        ]
+        ls_out = (
+            "100755 deadbeef 0\tsetup\n"
+            "100755 deadbeef 0\tsetup.py\n"
+            "100644 deadbeef 0\tscripts/bad.sh\n"
+            "malformed line without tab\n"
+        )
+        results = []
+        stdout = io.StringIO()
+        with mock.patch.object(
+            SETUP, "_run_git", return_value=_proc_result(returncode=0, stdout=ls_out)
+        ):
+            with contextlib.redirect_stdout(stdout):
+                SETUP._validate_git_exec_modes(
+                    repo_files,
+                    REPO_ROOT / "setup.py",
+                    lambda cond, msg: results.append((cond, msg)),
+                )
+        self.assertIn((True, "setup: git mode is 100755"), results)
+        self.assertIn((True, "setup.py: git mode is 100755"), results)
+        self.assertIn((False, "scripts/bad.sh: git mode is 100755"), results)
+        self.assertFalse(any("untracked.sh" in msg for _, msg in results))
+        self.assertIn("scripts/untracked.sh: not tracked by git", stdout.getvalue())
+
+    def test_validate_git_exec_modes_reports_git_error(self):
+        results = []
+        with mock.patch.object(
+            SETUP,
+            "_run_git",
+            return_value=_proc_result(returncode=128, stderr="fatal: bad index"),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                SETUP._validate_git_exec_modes(
+                    [REPO_ROOT / "setup"],
+                    REPO_ROOT / "setup.py",
+                    lambda cond, msg: results.append((cond, msg)),
+                )
+        self.assertEqual(1, len(results))
+        self.assertFalse(results[0][0])
+        self.assertIn("fatal: bad index", results[0][1])
+
+    def test_parse_cli_args_handles_modules_equals_missing_and_unknown(self):
+        opts, raw, err = SETUP._parse_cli_args(["--modules=dotagents,nvim", "--check"])
+        self.assertIsNone(err)
+        self.assertEqual(["dotagents,nvim"], raw)
+        self.assertTrue(opts["check"])
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            opts, raw, err = SETUP._parse_cli_args(["--modules"])
+        self.assertEqual(1, err)
+        self.assertIsNone(opts)
+        self.assertIn("Missing value for --modules", stderr.getvalue())
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            opts, raw, err = SETUP._parse_cli_args(["--bogus-flag"])
+        self.assertEqual(1, err)
+        self.assertIsNone(opts)
+        self.assertIn("Unknown option: --bogus-flag", stderr.getvalue())
+
+    def test_target_file_mode_guards_zero_mode_for_opencode(self):
+        self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0))
+        self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0o644))
+        self.assertEqual(0o644, SETUP._target_file_mode(Path("other.json"), 0o644))
 
 
 if __name__ == "__main__":
