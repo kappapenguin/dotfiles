@@ -21,14 +21,14 @@ dotfiles/
 
 - **Python 3.8+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.13`）。
 - **Node.js** が必要です（`dotagents` の SessionStart フック `session-start.mjs` 用）。
-- **Neovim 0.11.2+** が必要です（`nvim` モジュール）。`markdownlint-cli2` / `stylua` / `gdformat` などの外部 CLI フォーマッタ・リンタは言語ごとの任意依存です。
+- **Neovim 0.11.2+** が必要です（`nvim` モジュール）。外部 CLI フォーマッタ・リンタは言語ごとの任意依存です。
 
 ```bash
 git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup   # Windows cmd.exe のみ .\setup
 ```
 
-既存の設定ディレクトリ（`nvim`・`~/.agents/skills`・`~/.claude/skills`）は `*.bak.<timestamp>` に退避したうえでリンクに置き換え、既存の JSON/JSONC も `*.bak.<timestamp>` に退避します（Linux / macOS では `opencode.jsonc` とそのバックアップの権限を `0600` に制限）。`opencode.jsonc` の管理キーは既定値で上書きされ、JSONC コメントは保持されません。
+既存の設定ディレクトリ（`nvim`・`~/.agents/skills`・`~/.claude/skills`）は `*.bak.<timestamp>` に退避したうえでリンクに置き換え、既存の JSON/JSONC も `*.bak.<timestamp>` に退避します。管理キーの扱いなど詳細は [dotagents/README.md](dotagents/README.md) と [nvim/README.md](nvim/README.md) を参照してください。
 
 ## モジュール選択と統一コマンド
 
@@ -55,5 +55,5 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 
 ## 更新とモジュールの追加
 
-- **編集の即時反映 / 自動同期 / フック検証**: リンク先はクローン先を直接参照します。セットアップ時に `core.hooksPath = .githooks` と `.dotfiles-state.json` が設定されるため、`git pull`（または `./setup --update`）で選択済みモジュールが自動再同期され、`pre-commit`（`--validate --skip-global`）・`pre-push`（`--test`）も自動実行されます（`DOTFILES_SKIP_HOOK=1` で一時スキップ可）。
-- **モジュールの追加**: 直下にディレクトリを追加し、`<name>/README.md` と `<name>/AGENTS.md` を作成したうえで、`setup.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。配布先の解決には `link_resolver`（例: `lambda home: home / ".config" / name`）を定義し、リポジトリ内の POSIX 実行スクリプトは `EXEC_TARGETS` に追加して実行権限を維持します。
+- **編集の即時反映 / 自動同期 / フック検証**: リンク先はクローン先を直接参照します。セットアップ時に `core.hooksPath = .githooks` と `.dotfiles-state.json` が設定されるため、`git pull`（または `./setup --update`）では `post-merge` が保存済みモジュールを自動再同期し、コミット時の `pre-commit` は `--validate --skip-global`、プッシュ時の `pre-push` は `--test` を実行します（`DOTFILES_SKIP_HOOK=1` で一時スキップ可）。
+- **モジュールの追加**: 直下にディレクトリを追加し、`<name>/README.md` と `<name>/AGENTS.md` を作成したうえで、`setup.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。配布先の解決には `link_resolver`（例: `lambda home: home / ".config" / name`）を定義します。`.sh` / `.githooks/*` の Git 実行モード `100755` は検証で自動チェックされます。

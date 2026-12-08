@@ -104,7 +104,7 @@ vim.api.nvim_create_autocmd("User", {
 ---------------
 --  Keymaps  --
 ---------------
-local opts = { noremap = true, silent = true }
+local opts = { silent = true }
 
 -- insert
 vim.keymap.set("i", "jj", "<Esc>", opts)

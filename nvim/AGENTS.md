@@ -1,4 +1,4 @@
-# AGENTS.md — nvim
+# nvim
 
 LazyVim-based Neovim Lua configuration (`init.lua`, `lua/`, `snippets/`, `.markdownlint.json`).
 

@@ -11,8 +11,3 @@ logs/
 HANDOFF.md
 .venv/
 venv/
-node_modules/
-.pytest_cache/
-.ruff_cache/
-dist/
-build/

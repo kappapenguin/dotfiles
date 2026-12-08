@@ -1,3 +1,7 @@
+local function is_dioxus_project(_, ctx)
+  return vim.fs.find("Dioxus.toml", { upward = true, path = ctx.filename })[1] ~= nil
+end
+
 return {
   {
     "stevearc/conform.nvim",
@@ -8,15 +12,11 @@ return {
       },
       formatters = {
         dioxus = {
-          condition = function(_, ctx)
-            return vim.fs.find("Dioxus.toml", { upward = true, path = ctx.filename })[1] ~= nil
-          end,
+          condition = is_dioxus_project,
         },
         rustywind = {
           prepend_args = { "--custom-regex", [[class:\s*\x22([^\x22]*)\x22]] },
-          condition = function(_, ctx)
-            return vim.fs.find("Dioxus.toml", { upward = true, path = ctx.filename })[1] ~= nil
-          end,
+          condition = is_dioxus_project,
         },
       },
     },

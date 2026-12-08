@@ -8,7 +8,7 @@
 dotagents/
 ├─ .agents/            # rules/common/ · rules/commander/ · rules.json
 │                      # opencode.defaults.json · hooks/session-start.mjs
-│                      # skills/  (3 スキル)
+│                      # skills/
 ├─ AGENTS.md · README.md
 ```
 
@@ -31,7 +31,7 @@ dotagents/
 | Claude | `~/.claude/skills` にリンクを作成 (`--skip-claude` で省略) |
 | OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` に `rules.json` の非 `commander` ディレクトリにある `always_on` ルールの `instructions`、既定の `model` / `formatter` / `tool_output` / `agents`、`delegate-opencode` と `review-batch` の非表示 (`policies`) をマージ。管理キー (`model` / `formatter` / `tool_output` / `agents.*` / 該当する `policies`) は同期のたびに `opencode.defaults.json` の値で上書きされ、JSONC コメントは再書き込み時に保持されません（Linux / macOS では `opencode.jsonc` と退避先 `.bak.*` の権限も `0600` に制限） |
 
-`./setup --check` で書き込みなしの差分レポート。`rules/commander/` は Antigravity 専用で、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
+`./setup --check` で書き込みなしの差分レポート。`rules/commander/` は Orchestrator 専用で、Antigravity の `GEMINI.md` にのみ配布し、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
 
 ## ルールとスキル
 
