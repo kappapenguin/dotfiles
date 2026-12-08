@@ -38,7 +38,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if printf '%s' "$MODEL" | grep -qi 'deepseek-v4-pro'; then
+if [ -z "$(printf '%s' "$MODEL" | tr -d '[:space:]')" ]; then
+  die "Model cannot be empty. Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md."
+fi
+if printf '%s' "$MODEL" | grep -Eiq 'deepseek-v4(\.[0-9]+)*-pro'; then
   die "Model '$MODEL' is forbidden (deepseek-v4-pro is rejected). Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md."
 fi
 if [ "$spec_given" -eq 1 ] && [ "$prompt_given" -eq 1 ]; then die "Provide either --spec-file or --prompt, not both. Use -h for usage."; fi
@@ -46,25 +49,31 @@ if [ "$spec_given" -eq 0 ] && [ "$prompt_given" -eq 0 ]; then die "Provide --spe
 if [ "$spec_given" -eq 1 ] && [ ! -f "$spec_file" ]; then die "Spec file not found: $spec_file"; fi
 [ -d "$work_dir" ] || die "Working directory not found: $work_dir"
 
-spec_tmp=$(mktemp "${TMPDIR:-/tmp}/delegate-opencode.XXXXXX") || die "Failed to create a temporary file."
-spec_tmp="$(CDPATH='' cd -- "$(dirname -- "$spec_tmp")" && pwd -P)/$(basename -- "$spec_tmp")"
-cleanup() { rm -f "$spec_tmp"; }
+spec_tmp=''
+cleanup() {
+  if [ -n "${spec_tmp:-}" ]; then
+    rm -f -- "$spec_tmp"
+  fi
+}
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-if [ "$spec_given" -eq 1 ]; then cat "$spec_file" > "$spec_tmp"; else printf '%s' "$prompt" > "$spec_tmp"; fi
+spec_tmp=$(mktemp "${TMPDIR:-/tmp}/delegate-opencode.XXXXXX") || die "Failed to create a temporary file."
+spec_tmp="$(CDPATH='' cd -- "$(dirname -- "$spec_tmp")" && pwd -P)/$(basename -- "$spec_tmp")"
+
+if [ "$spec_given" -eq 1 ]; then cat -- "$spec_file" > "$spec_tmp"; else printf '%s' "$prompt" > "$spec_tmp"; fi
 grep -q '[^[:space:]]' "$spec_tmp" || die "The spec / prompt is empty."
 spec_bytes=$(wc -c < "$spec_tmp" | tr -d ' ')
 resolved_dir=$(CDPATH='' cd -- "$work_dir" && pwd -P)
 
 if [ "$dry_run" -eq 1 ]; then
-  printf 'Working directory: %s\nModel: %s\nCommand: opencode run -m %s --auto --standalone "%s"\nSpec bytes: %s\n' \
+  printf 'Working directory: %s\nModel: %s\nCommand: opencode run -m "%s" --auto --standalone "%s"\nSpec bytes: %s\n' \
     "$resolved_dir" "$MODEL" "$MODEL" "$STANDALONE_PROMPT" "$spec_bytes"
   exit 0
 fi
 
 command -v opencode >/dev/null 2>&1 || die "The 'opencode' command was not found on PATH."
-cd "$resolved_dir"
+cd -- "$resolved_dir"
 opencode run -m "$MODEL" --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"

@@ -24,7 +24,8 @@ if ($Help) {
     exit 0
 }
 
-if ($Model -match 'deepseek-v4-pro') { Fail "Model '$Model' is forbidden (deepseek-v4-pro is rejected). Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md." }
+if ([string]::IsNullOrWhiteSpace($Model)) { Fail "Model cannot be empty. Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md." }
+if ($Model -imatch 'deepseek-v4(\.[0-9]+)*-pro') { Fail "Model '$Model' is forbidden (deepseek-v4-pro is rejected). Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md." }
 
 $hasSpec = -not [string]::IsNullOrWhiteSpace($SpecFile)
 $hasPrompt = -not [string]::IsNullOrWhiteSpace($Prompt)
@@ -40,7 +41,7 @@ if ([string]::IsNullOrWhiteSpace($specText)) { Fail "The spec / prompt is empty.
 if (-not (Test-Path -LiteralPath $WorkingDirectory -PathType Container)) { Fail "Working directory not found: $WorkingDirectory" }
 $resolvedDir = (Resolve-Path -LiteralPath $WorkingDirectory).Path
 $standalonePrompt = 'Execute the instructions provided via stdin.'
-$commandText = 'opencode run -m ' + $Model + ' --auto --standalone "' + $standalonePrompt + '"'
+$commandText = 'opencode run -m "' + $Model + '" --auto --standalone "' + $standalonePrompt + '"'
 
 if ($DryRun) {
     Write-Host "Working directory: $resolvedDir"
@@ -51,15 +52,17 @@ if ($DryRun) {
 }
 if ($null -eq (Get-Command opencode -ErrorAction SilentlyContinue)) { Fail "The 'opencode' command was not found on PATH." }
 
+$exitCode = 1
 $prevOutputEncoding = $OutputEncoding
 Push-Location $resolvedDir
 try {
     $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     $specText | & opencode run -m $Model --auto --standalone $standalonePrompt
+    $exitCode = if ($null -eq $LASTEXITCODE) { if ($?) { 0 } else { 1 } } else { [int]$LASTEXITCODE }
 }
 finally {
     $OutputEncoding = $prevOutputEncoding
     Pop-Location
 }
 
-exit $LASTEXITCODE
+exit $exitCode

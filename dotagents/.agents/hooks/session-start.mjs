@@ -3,10 +3,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const MAX_STATUS_LINES = 20;
 const MAX_HANDOFF_LINES = 150;
 const MAX_HANDOFF_CHARS = 6000;
+const MAX_HANDOFF_READ_BYTES = 32768;
 
 const readStdin = () => {
   if (process.stdin.isTTY) return '';
@@ -19,7 +21,8 @@ function runGit(cwd, args, trimOutput = true) {
     const output = execFileSync('git', args, {
       cwd,
       encoding: 'utf8',
-      timeout: 1500,
+      timeout: 3500,
+      maxBuffer: 4 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
       env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
     });
@@ -53,19 +56,69 @@ function getGitContext(targetDir) {
 }
 
 function getHandoffContext(targetDir) {
+  let fd = null;
   try {
     const handoffPath = path.join(targetDir, 'HANDOFF.md');
-    if (!fs.existsSync(handoffPath) || !fs.statSync(handoffPath).isFile()) return '';
-    let text = fs.readFileSync(handoffPath, 'utf8').replace(/^\uFEFF/, '').trim();
+    const lst = fs.lstatSync(handoffPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return '';
+    const openFlags = fs.constants.O_RDONLY | (fs.constants?.O_NOFOLLOW || 0) | (fs.constants?.O_NONBLOCK || 0);
+    fd = fs.openSync(handoffPath, openFlags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return '';
+
+    const toRead = Math.min(st.size, MAX_HANDOFF_READ_BYTES);
+    let truncated = st.size > MAX_HANDOFF_READ_BYTES;
+    if (toRead === 0) return '';
+
+    const buf = Buffer.allocUnsafe(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = fs.readSync(fd, buf, offset, toRead - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+
+    // Trim incomplete trailing UTF-8 multibyte sequence if truncated mid-character.
+    let validEnd = offset;
+    if (truncated && validEnd > 0) {
+      let i = validEnd - 1;
+      while (i >= 0 && i >= validEnd - 4 && (buf[i] & 0xC0) === 0x80) i--;
+      if (i >= 0) {
+        const b = buf[i];
+        const expectedLen = (b & 0x80) === 0 ? 1 : (b & 0xE0) === 0xC0 ? 2 : (b & 0xF0) === 0xE0 ? 3 : (b & 0xF8) === 0xF0 ? 4 : 1;
+        if (i + expectedLen > validEnd) validEnd = i;
+      }
+    }
+
+    let text = buf.subarray(0, validEnd).toString('utf8').replace(/^\uFEFF/, '').trim();
     if (!text) return '';
-    let truncated = false;
+
     const lines = text.split(/\r?\n/);
     if (lines.length > MAX_HANDOFF_LINES) { text = lines.slice(0, MAX_HANDOFF_LINES).join('\n'); truncated = true; }
-    if (text.length > MAX_HANDOFF_CHARS) { text = text.slice(0, MAX_HANDOFF_CHARS); truncated = true; }
+    if (text.length > MAX_HANDOFF_CHARS) {
+      text = text.slice(0, MAX_HANDOFF_CHARS);
+      const lastCode = text.charCodeAt(text.length - 1);
+      if (lastCode >= 0xD800 && lastCode <= 0xDBFF) text = text.slice(0, -1);
+      truncated = true;
+    }
     return truncated ? `${text}\n...[truncated]` : text;
   } catch {
     return '';
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
+}
+
+function resolveTargetDir(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^file:\/\//i.test(trimmed)) {
+    try { return fileURLToPath(new URL(trimmed)); } catch { return ''; }
+  }
+  return trimmed;
 }
 
 function main() {
@@ -75,7 +128,10 @@ function main() {
     if (parsed && typeof parsed === 'object') input = parsed;
   } catch { input = {}; }
 
-  const targetDir = input.cwd || (Array.isArray(input.workspacePaths) ? input.workspacePaths[0] : '') || '';
+  const rawTarget = (typeof input.cwd === 'string' && input.cwd)
+    || (Array.isArray(input.workspacePaths) && typeof input.workspacePaths[0] === 'string' ? input.workspacePaths[0] : '')
+    || '';
+  const targetDir = resolveTargetDir(rawTarget);
   if (!targetDir || !fs.existsSync(targetDir)) { process.stdout.write('{}\n'); return; }
 
   const gitContext = getGitContext(targetDir);
