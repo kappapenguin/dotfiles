@@ -2110,6 +2110,21 @@ class DelegateOpenCodeScriptTests(
         self.assertIn("Model: auto (opencode default)", ps_local.stdout)
         self.assertIn("Verify: npm test", ps_local.stdout)
 
+        # Profile inheritance (`worker-max` extends `default`) resolves worker model in both ps1 and sh.
+        ps_wm = self._run_ps1(
+            "-Prompt", "hello", "-Profile", "worker-max", "-DryRun", env=env
+        )
+        self.assertEqual(0, ps_wm.returncode, msg=ps_wm.stdout + ps_wm.stderr)
+        self.assertIn("Profile: worker-max", ps_wm.stdout)
+        self.assertIn("Model: opencode-go/deepseek-v4.1-flash", ps_wm.stdout)
+
+        sh_wm = self._run_sh(
+            "-p", "hello", "--profile", "worker-max", "--dry-run", env=env
+        )
+        self.assertEqual(0, sh_wm.returncode, msg=sh_wm.stdout + sh_wm.stderr)
+        self.assertIn("Profile: worker-max", sh_wm.stdout)
+        self.assertIn("Model: opencode-go/deepseek-v4.1-flash", sh_wm.stdout)
+
         node_exe = shutil.which("node")
         if node_exe:
             hook = REPO_ROOT / "dotagents" / ".agents" / "hooks" / "session-start.mjs"
@@ -2325,6 +2340,49 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         )
         self.assertIsNone(models)
         self.assertIn("Unknown model profile", load_err)
+
+    def test_extends_inheritance_audit_runtime_and_cycle_detection(self):
+        # Real repo worker-max inherits default worker/review/forbidden while setting start-only audit.
+        wm, err = SETUP.load_dotagents_models(
+            REPO_ROOT / "dotagents", profile_override="worker-max"
+        )
+        self.assertEqual("", err)
+        self.assertEqual("start-only", wm["audit"])
+        self.assertEqual("opencode-go/deepseek-v4.1-flash", wm["worker"]["model"])
+        self.assertTrue(wm["forbidden"])
+
+        # Real repo local-max exposes generic runtime auto-start config.
+        lm, lm_err = SETUP.load_dotagents_models(
+            REPO_ROOT / "dotagents", profile_override="local-max"
+        )
+        self.assertEqual("", lm_err)
+        self.assertEqual("http://127.0.0.1:8080/health", lm["runtime"]["health_url"])
+        self.assertIn("strata runtime start", lm["runtime"]["start_cmd"])
+
+        # Cyclic extends fails cleanly.
+        cyclic = {
+            "active": "a",
+            "profiles": {
+                "a": {"extends": "b"},
+                "b": {"extends": "a"},
+            },
+        }
+        root, home = self._workspace(cyclic)
+        res, c_err = SETUP.load_dotagents_models(root / "dotagents", home)
+        self.assertIsNone(res)
+        self.assertIn("cyclic 'extends'", c_err)
+
+        # Invalid audit value fails cleanly.
+        bad_audit = {
+            "active": "default",
+            "profiles": {
+                "default": {**make_models(), "audit": "invalid-mode"},
+            },
+        }
+        root2, home2 = self._workspace(bad_audit)
+        res2, a_err = SETUP.load_dotagents_models(root2 / "dotagents", home2)
+        self.assertIsNone(res2)
+        self.assertIn("'audit' must be one of", a_err)
 
 
 class GitHooksScriptTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):

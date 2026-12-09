@@ -891,10 +891,24 @@ def _is_auto_model(value) -> bool:
     )
 
 
+VALID_AUDIT_MODES = {"full", "start-only", "none"}
+
+
 def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list:
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
     errs = []
+    if "extends" in obj:
+        if not isinstance(obj["extends"], str) or not obj["extends"].strip():
+            errs.append(f"{label} 'extends' must be a non-empty string")
+    if "audit" in obj and obj["audit"] is not None:
+        if (
+            not isinstance(obj["audit"], str)
+            or obj["audit"].strip() not in VALID_AUDIT_MODES
+        ):
+            errs.append(
+                f"{label} 'audit' must be one of {', '.join(sorted(VALID_AUDIT_MODES))}"
+            )
     for text_key in ("description", "mode_policy", "verify"):
         if (
             text_key in obj
@@ -902,6 +916,18 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
             and not isinstance(obj[text_key], str)
         ):
             errs.append(f"{label} '{text_key}' must be a string")
+    if "runtime" in obj and obj["runtime"] is not None:
+        rt = obj.get("runtime")
+        if not isinstance(rt, dict):
+            errs.append(f"{label} 'runtime' must be an object or null")
+        else:
+            for field in ("health_url", "start_cmd"):
+                if (
+                    field in rt
+                    and rt[field] is not None
+                    and not isinstance(rt[field], str)
+                ):
+                    errs.append(f"{label} 'runtime.{field}' must be a string or null")
     for slot in ("worker", "review", "title"):
         if require_slots and slot not in obj:
             errs.append(f"{label} missing '{slot}'")
@@ -943,6 +969,30 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
     return errs
 
 
+def _resolve_profile_chain(profiles: dict, pname: str, label: str):
+    chain, seen, cur = [], set(), pname
+    while True:
+        if cur in seen:
+            return None, f"{label} profiles.{pname} has cyclic 'extends' ({cur})"
+        seen.add(cur)
+        entry = profiles.get(cur)
+        if not isinstance(entry, dict):
+            return (
+                None,
+                f"{label} profile '{cur}' referenced by 'extends' not found in 'profiles'",
+            )
+        chain.append(entry)
+        parent = entry.get("extends")
+        if not isinstance(parent, str) or not parent.strip():
+            break
+        cur = parent.strip()
+    merged = {}
+    for layer in reversed(chain):
+        merged = _merge_models_config(merged, layer)
+    merged.pop("extends", None)
+    return merged, ""
+
+
 def _validate_models_document(obj, label: str, is_local: bool = False) -> list:
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
@@ -959,14 +1009,31 @@ def _validate_models_document(obj, label: str, is_local: bool = False) -> list:
                 if not isinstance(pname, str) or not pname.strip():
                     errs.append(f"{label} profile name must be a non-empty string")
                     continue
+                has_extends = (
+                    isinstance(pval, dict)
+                    and isinstance(pval.get("extends"), str)
+                    and bool(pval["extends"].strip())
+                )
                 errs.extend(
                     _validate_models_schema(
                         pval,
                         f"{label} profiles.{pname}",
-                        require_slots=(not is_local),
+                        require_slots=(not is_local and not has_extends),
                     )
                 )
             if not is_local:
+                for pname in profiles:
+                    resolved, r_err = _resolve_profile_chain(profiles, pname, label)
+                    if r_err:
+                        errs.append(r_err)
+                    elif resolved is not None:
+                        errs.extend(
+                            _validate_models_schema(
+                                resolved,
+                                f"{label} profiles.{pname}",
+                                require_slots=True,
+                            )
+                        )
                 active = str(obj.get("active") or "").strip()
                 if not active:
                     errs.append(f"{label} missing 'active' profile name")
@@ -982,9 +1049,20 @@ def _validate_models_document(obj, label: str, is_local: bool = False) -> list:
 
 def _merge_models_config(base: dict, override: dict) -> dict:
     merged = copy.deepcopy(base)
-    for text_key in ("description", "mode_policy", "verify"):
+    for text_key in ("description", "mode_policy", "verify", "audit", "extends"):
         if text_key in override and override[text_key] is not None:
             merged[text_key] = str(override[text_key])
+    if "runtime" in override:
+        if override["runtime"] is None:
+            merged.pop("runtime", None)
+        elif isinstance(override["runtime"], dict):
+            cur_rt = (
+                copy.deepcopy(merged.get("runtime"))
+                if isinstance(merged.get("runtime"), dict)
+                else {}
+            )
+            cur_rt.update(copy.deepcopy(override["runtime"]))
+            merged["runtime"] = cur_rt
     for slot in ("worker", "review", "title"):
         if slot in override and isinstance(override[slot], dict):
             cur = (
@@ -1024,12 +1102,19 @@ def _resolve_models_document(
         if req_profile not in profiles:
             avail = ", ".join(sorted(profiles.keys()))
             return None, f"Unknown model profile '{req_profile}' (available: {avail})"
-        resolved = _merge_models_config(profiles[req_profile], local_obj)
+        resolved_base, chain_err = _resolve_profile_chain(
+            profiles, req_profile, "dotagents/.agents/models.json"
+        )
+        if chain_err:
+            return None, chain_err
+        resolved = _merge_models_config(resolved_base, local_obj)
+        resolved.pop("extends", None)
         resolved["profile"] = req_profile
         return resolved, ""
     if profile_override is not None and str(profile_override).strip():
         return None, "dotagents/.agents/models.json does not define named 'profiles'"
     resolved = _merge_models_config(base_obj, local_obj)
+    resolved.pop("extends", None)
     resolved.setdefault("profile", "default")
     return resolved, ""
 
@@ -1148,12 +1233,32 @@ def _render_model_placeholders(text: str, models: dict) -> str:
         else str(title.get("model")).strip()
     )
     profile_name = str(models.get("profile") or "default").strip() or "default"
+    audit_mode = str(models.get("audit") or "full").strip() or "full"
+    audit_map = {
+        "full": "Full Orchestrator gate (start plan, core/security edits, and final verification).",
+        "start-only": "Start-only Orchestrator audit (verify goal, criteria, verify cmd, and branch/worktree ONCE at launch; return only on `LOOP_STATUS: ESCALATE` / 2 consecutive failures / visual `read_file` / user request).",
+        "none": "No routine Orchestrator audit (escalate only on fatal blockers or 2 consecutive failures).",
+    }
+    audit_summary = audit_map.get(audit_mode, audit_map["full"])
+    rt = models.get("runtime") if isinstance(models.get("runtime"), dict) else {}
+    rt_url = str(rt.get("health_url") or "").strip()
+    rt_cmd = str(rt.get("start_cmd") or "").strip()
+    runtime_summary = (
+        f"if `{rt_url}` is down, auto-start via `{rt_cmd}`"
+        if (rt_url and rt_cmd)
+        else (
+            f"auto-start via `{rt_cmd}`" if rt_cmd else "none (cloud/managed provider)"
+        )
+    )
     mode_policy = (
         str(models.get("mode_policy") or "").strip()
         or "Balanced delegation between Orchestrator and worker."
     )
     values = {
         "profile": profile_name,
+        "audit": audit_mode,
+        "audit.summary": audit_summary,
+        "runtime.summary": runtime_summary,
         "mode.policy": mode_policy,
         "worker.provider": str(worker.get("provider") or "opencode").strip()
         or "opencode",
@@ -3068,7 +3173,7 @@ def show_help():
         "  ./setup nvim                     Apply specific module(s) by name",
         "  ./setup dotagents nvim           Apply multiple modules",
         "  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)",
-        "  ./setup --profile <name>         Switch dotagents model profile (default, deepseek-max, local-max, auto)",
+        "  ./setup --profile <name>         Switch dotagents model profile (default, worker-max, local-max, auto)",
         "  ./setup --check                  Check status without making changes (non-zero on pending/error)",
         "  ./setup --sync-saved             Re-apply the saved module selection without prompts",
         "  ./setup --update                 git pull --ff-only and sync saved modules (-u)",

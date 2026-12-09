@@ -35,13 +35,13 @@ dotagents/
 
 ## モデルプロファイル & プロジェクト別自律ループ
 
-- **プロジェクト別切替 (最優先)**: 各プロジェクト直下に `.agents/models.json`（個人上書きは git 管理外の `.agents/models.local.json`）で `{"active": "local-max", "verify": "pytest"}` を置くと、`SessionStart` フック・T3 Code / Antigravity・`delegate-opencode` が自動で採用します（未配置時はグローバル既定 `default`）。
-- **グローバル切替**: `./setup --profile default` / `deepseek-max` / `local-max` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
-- **プロファイル (`dotagents/.agents/models.json`)**:
-  - `default` *(既定・従来フロー)*: Orchestrator が設計・コア変更・最終ゲートを担当し、定型実装・1次レビューを OpenCode Go へ委譲。
-  - `deepseek-max` *(追加1)*: OpenCode Go の DeepSeek へほぼ全委譲。Neon は開始時監査のみ（エスカレーション／2回連続失敗時のみ復帰）。
-  - `local-max` *(追加2)*: SSD スワップゼロのローカル自律ループ（Strata `strata/inkling-2-mini-sq-15` 既定・未起動時は自動起動 / Ollama フォールバック）。開始時のみ Neon 監査 + 独立ブランチ + 1並列 + 危険条件でハードストップ。
-  - `auto`: サブスク非依存の動的選択（従来フローと同等の分担で `orchestrator_capabilities` / OpenCode 既定を使用）。
+- **プロジェクト別切替 (最優先)**: 各プロジェクト直下に `.agents/models.json`（個人上書きは git 管理外の `.agents/models.local.json`）で `active` / `audit` / `verify` / `runtime` / 個別スロットを自由に組み合わせ可能（未配置時はグローバル既定 `default`）。
+- **グローバル切替**: `./setup --profile default` / `worker-max` / `local-max` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
+- **プロファイル (`dotagents/.agents/models.json`, `extends` 継承・`audit` 独立設定対応)**:
+  - `default` *(既定・従来フロー / `audit: full`)*: Orchestrator が設計・コア変更・最終ゲートを担当し、定型実装・1次レビューをワーカーへ委譲。
+  - `worker-max` *(追加1 / `extends: default`, `audit: start-only`)*: クラウドワーカーへほぼ全委譲。モデル差し替え時は `default` の1箇所変更だけで連動。
+  - `local-max` *(追加2 / `audit: start-only`)*: SSD スワップゼロのローカル自律ループ（汎用 `runtime.health_url` + `runtime.start_cmd` で自動起動）。
+  - `auto` *(`audit: full`)*: サブスク非依存の動的選択（`orchestrator_capabilities` / OpenCode 既定）。
 - **エディターからの再帰ループ**: T3 Code では 1 回の `delegate_task`（または `-Loop`）、Antigravity では `delegate-opencode.{ps1,sh} -Loop` / `--loop` で毎イテレーション新規コンテキスト実行。2回連続失敗・`LOOP_STATUS: ESCALATE:`・`main`/`master` 実行時は即停止。
 
 ## ルールとスキル

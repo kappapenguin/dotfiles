@@ -75,13 +75,13 @@ function Read-ModelsJson {
 if ($Help) {
     Write-Host "delegate-opencode.ps1 - run an OpenCode worker (single-shot or recursive autonomous loop)"
     Write-Host "  .\delegate-opencode.ps1 -SpecFile <path> | -Prompt <text> [-Profile <name>] [-Model <model|auto>] [-WorkingDirectory <dir>] [-DryRun]"
-    Write-Host "  -SpecFile UTF-8 file / -Prompt inline text / -Profile (default, deepseek-max, local-max, auto)"
+    Write-Host "  -SpecFile UTF-8 file / -Prompt inline text / -Profile (default, worker-max, local-max, auto)"
     Write-Host "  -Model (default from resolved profile; 'auto' uses OpenCode default)"
     Write-Host "  -Loop (recursive completion loop) / -VerifyCommand <cmd> / -MaxIterations <N=10> / -MaxConsecutiveFailures <N=2> / -AllowMainBranch"
     Write-Host "  -WorkingDirectory (default .) / -DryRun (print plan, model, dir, spec bytes) / -Help"
     Write-Host "Notes: prefer -SpecFile on Windows; precedence is -Model > DOTAGENTS_WORKER_MODEL >"
-    Write-Host "       resolved profile (models.local.json > models.json); forbidden regexes enforced."
-    Write-Host "       Loop exit codes: 0=DONE, 1=usage/guard error, 2=ESCALATE/max-failures stop for Neon, 3=max-iterations."
+    Write-Host "       project .agents/models[.local].json > models.local.json > models.json (supports 'extends' & 'runtime')."
+    Write-Host "       Loop exit codes: 0=DONE, 1=usage/guard error, 2=ESCALATE/max-failures stop for Orchestrator, 3=max-iterations."
     exit 0
 }
 
@@ -137,9 +137,60 @@ function Get-ObjProp {
 }
 
 $baseProfiles = Get-ObjProp $baseModels 'profiles'
-$activeProfile = $null
 $resolvedProfileName = ''
 $layers = @()
+
+function Get-MergedProfileLayers {
+    param([string]$ProfileName, $BaseProfilesObj, $OverrideDocList)
+    $chain = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $curName = $ProfileName
+    while ($true) {
+        if (-not $seen.Add($curName)) {
+            Fail "Cyclic 'extends' detected in profile '$ProfileName' ($curName)."
+        }
+        $perName = @()
+        $baseEntry = Get-ObjProp $BaseProfilesObj $curName
+        if ($null -ne $baseEntry) { $perName += $baseEntry }
+        foreach ($doc in $OverrideDocList) {
+            $docProfs = Get-ObjProp $doc 'profiles'
+            $pObj = Get-ObjProp $docProfs $curName
+            if ($null -ne $pObj) { $perName += $pObj }
+        }
+        if ($perName.Count -eq 0) {
+            if ($curName -eq $ProfileName) {
+                $availNames = New-Object 'System.Collections.Generic.HashSet[string]'
+                if ($null -ne $BaseProfilesObj) {
+                    foreach ($p in $BaseProfilesObj.PSObject.Properties.Name) { [void]$availNames.Add($p) }
+                }
+                foreach ($doc in $OverrideDocList) {
+                    $dp = Get-ObjProp $doc 'profiles'
+                    if ($null -ne $dp) {
+                        foreach ($p in $dp.PSObject.Properties.Name) { [void]$availNames.Add($p) }
+                    }
+                }
+                $avail = (@($availNames) | Sort-Object) -join ', '
+                Fail "Unknown model profile '$ProfileName' (available: $avail)."
+            }
+            Fail "Profile '$curName' referenced by 'extends' was not found."
+        }
+        $chain.Add($perName)
+        $parentName = ""
+        foreach ($entry in $perName) {
+            $ext = Get-ObjProp $entry 'extends'
+            if ($null -ne $ext -and -not [string]::IsNullOrWhiteSpace([string]$ext)) {
+                $parentName = ([string]$ext).Trim()
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($parentName)) { break }
+        $curName = $parentName
+    }
+    $flat = @()
+    for ($i = $chain.Count - 1; $i -ge 0; $i--) {
+        $flat += @($chain[$i])
+    }
+    return $flat
+}
 
 if ($null -ne $baseProfiles) {
     $requestedProfile = ([string](Get-ObjProp $baseModels 'active')).Trim()
@@ -154,18 +205,7 @@ if ($null -ne $baseProfiles) {
         $requestedProfile = $Profile.Trim()
     }
 
-    $activeProfile = Get-ObjProp $baseProfiles $requestedProfile
-    $profileLayers = @()
-    if ($null -ne $activeProfile) { $profileLayers += $activeProfile }
-    foreach ($doc in $overrideDocs) {
-        $docProfs = Get-ObjProp $doc 'profiles'
-        $pObj = Get-ObjProp $docProfs $requestedProfile
-        if ($null -ne $pObj) { $profileLayers += $pObj }
-    }
-    if ($profileLayers.Count -eq 0) {
-        $avail = @($baseProfiles.PSObject.Properties.Name) -join ', '
-        Fail "Unknown model profile '$requestedProfile' (available: $avail)."
-    }
+    $profileLayers = Get-MergedProfileLayers -ProfileName $requestedProfile -BaseProfilesObj $baseProfiles -OverrideDocList $overrideDocs
     $resolvedProfileName = $requestedProfile
     $layers = @($profileLayers) + @($overrideDocs)
 }
@@ -179,6 +219,8 @@ else {
 $configModel = "auto"
 $forbidden = @()
 $configVerify = ""
+$runtimeHealthUrl = ""
+$runtimeStartCmd = ""
 foreach ($layer in $layers) {
     $w = Get-ObjProp $layer 'worker'
     if ($null -ne $w -and $w.PSObject.Properties['model']) {
@@ -191,6 +233,19 @@ foreach ($layer in $layers) {
     $vVal = Get-ObjProp $layer 'verify'
     if ($null -ne $vVal -and -not [string]::IsNullOrWhiteSpace([string]$vVal)) {
         $configVerify = ([string]$vVal).Trim()
+    }
+    if ($null -ne $layer -and $layer.PSObject.Properties['runtime']) {
+        $rtVal = $layer.PSObject.Properties['runtime'].Value
+        if ($null -eq $rtVal) {
+            $runtimeHealthUrl = ""
+            $runtimeStartCmd = ""
+        }
+        else {
+            $hu = Get-ObjProp $rtVal 'health_url'
+            if ($null -ne $hu) { $runtimeHealthUrl = ([string]$hu).Trim() }
+            $sc = Get-ObjProp $rtVal 'start_cmd'
+            if ($null -ne $sc) { $runtimeStartCmd = ([string]$sc).Trim() }
+        }
     }
 }
 if ([string]::IsNullOrWhiteSpace($VerifyCommand) -and -not [string]::IsNullOrWhiteSpace($configVerify)) {
@@ -276,32 +331,37 @@ if ($DryRun) {
 }
 if ($null -eq (Get-Command opencode -ErrorAction SilentlyContinue)) { Fail "The 'opencode' command was not found on PATH." }
 
-function Ensure-StrataReady {
-    param([string]$ModelId)
-    if ([string]::IsNullOrWhiteSpace($ModelId) -or ($ModelId -notmatch '^strata/(.+)$')) {
+function Ensure-LocalRuntimeReady {
+    param([string]$HealthUrl, [string]$StartCmd)
+    if ([string]::IsNullOrWhiteSpace($StartCmd)) {
         return
     }
-    $strataProfile = $Matches[1].Trim()
-    $healthUrl = if (-not [string]::IsNullOrWhiteSpace($env:STRATA_HEALTH_URL)) { $env:STRATA_HEALTH_URL.Trim() } else { "http://127.0.0.1:8080/health" }
+    if (-not [string]::IsNullOrWhiteSpace($HealthUrl)) {
+        try {
+            $null = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            return
+        }
+        catch { }
+    }
+    $psExe = (Get-Process -Id $PID).Path
+    $prevPath = $env:PATH
+    $strataBin = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { Join-Path $env:LOCALAPPDATA "Strata\terminal\current\bin" } else { "" }
     try {
-        $resp = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -ErrorAction Stop
-        if ($null -ne $resp -and $resp.status -eq "ok") { return }
+        if ($strataBin -and (Test-Path -LiteralPath $strataBin -PathType Container) -and ($env:PATH -notlike "*$strataBin*")) {
+            $env:PATH = "$strataBin;$env:PATH"
+        }
+        Write-Host "Starting local runtime: $StartCmd"
+        & $psExe -NoProfile -Command $StartCmd
+        if ($LASTEXITCODE -ne 0) {
+            Fail "Failed to auto-start local runtime (exit $LASTEXITCODE): $StartCmd"
+        }
     }
-    catch { }
-
-    $strataExe = Get-Command strata -ErrorAction SilentlyContinue
-    $strataCmd = if ($null -ne $strataExe) { $strataExe.Source } else { Join-Path $env:LOCALAPPDATA "Strata\terminal\current\bin\strata.cmd" }
-    if (-not (Test-Path -LiteralPath $strataCmd -PathType Leaf)) {
-        Fail "Strata server is not reachable at $healthUrl and 'strata' was not found. Install Strata or switch profile."
-    }
-    Write-Host "Starting Strata background runtime for '$strataProfile'..."
-    & $strataCmd runtime start --profile $strataProfile --wait 180
-    if ($LASTEXITCODE -ne 0) {
-        Fail "Failed to auto-start Strata profile '$strataProfile' (exit $LASTEXITCODE)."
+    finally {
+        $env:PATH = $prevPath
     }
 }
 
-if (-not $isAuto) { Ensure-StrataReady -ModelId $effectiveModel }
+Ensure-LocalRuntimeReady -HealthUrl $runtimeHealthUrl -StartCmd $runtimeStartCmd
 
 function Invoke-OpenCodeOnce {
     param([string]$InputText, [bool]$Capture)
@@ -361,7 +421,7 @@ function Build-LoopPrompt {
     $parts.Add("End your final message with exactly one status line:")
     $parts.Add("  LOOP_STATUS: DONE              (only when all acceptance criteria are verified)")
     $parts.Add("  LOOP_STATUS: CONTINUE          (progress made, more subtasks remain)")
-    $parts.Add("  LOOP_STATUS: ESCALATE: <why>   (architecture/public-API/DB/security/ambiguity needing Orchestrator/Neon review)")
+    $parts.Add("  LOOP_STATUS: ESCALATE: <why>   (architecture/public-API/DB/security/ambiguity needing Orchestrator review)")
 
     $gitCmd = Get-Command git -ErrorAction SilentlyContinue
     if ($null -ne $gitCmd) {
@@ -408,7 +468,7 @@ try {
             $parsed = Get-LoopStatus -OutputText $res.Output
 
             if ($parsed.Status -eq "ESCALATE") {
-                [Console]::Error.WriteLine("LOOP HARD STOP (ESCALATE for Orchestrator/Neon review): $($parsed.Reason)")
+                [Console]::Error.WriteLine("LOOP HARD STOP (ESCALATE for Orchestrator review): $($parsed.Reason)")
                 $exitCode = 2
                 break
             }
@@ -436,7 +496,7 @@ try {
                 $lastFailure = $failureDetail
                 [Console]::Error.WriteLine("Iteration $iter failed ($consecutiveFailures / $MaxConsecutiveFailures consecutive failures).")
                 if ($consecutiveFailures -ge $MaxConsecutiveFailures) {
-                    [Console]::Error.WriteLine("LOOP HARD STOP: reached $MaxConsecutiveFailures consecutive failures. Review git diff and HANDOFF.md with Orchestrator (Neon).")
+                    [Console]::Error.WriteLine("LOOP HARD STOP: reached $MaxConsecutiveFailures consecutive failures. Review git diff and HANDOFF.md with Orchestrator.")
                     $exitCode = 2
                     break
                 }
@@ -452,7 +512,7 @@ try {
             }
         }
         if ($exitCode -eq 3) {
-            [Console]::Error.WriteLine("LOOP STOPPED: reached MaxIterations ($MaxIterations) without DONE. Review git diff and HANDOFF.md with Orchestrator (Neon).")
+            [Console]::Error.WriteLine("LOOP STOPPED: reached MaxIterations ($MaxIterations) without DONE. Review git diff and HANDOFF.md with Orchestrator.")
         }
     }
 }

@@ -9,19 +9,19 @@ delegate-opencode.sh - run an OpenCode worker (single-shot or recursive autonomo
   delegate-opencode.sh -f <path> | -p <text> [--profile <name>] [-m <model|auto>] [-d <dir>] [--loop] [--verify <cmd>] [--max-iterations <N>] [--max-failures <N>] [--allow-main] [--dry-run]
   -f, --spec-file <path>         UTF-8 file (preferred)
   -p, --prompt <text>            Inline prompt text
-      --profile <name>           Model profile (default, deepseek-max, local-max, auto)
+      --profile <name>           Model profile (default, worker-max, local-max, auto)
   -m, --model <model|auto>       Default from resolved profile; 'auto' uses OpenCode default
   -d, --working-directory <dir>  Default: .
       --loop                     Run recursive autonomous completion loop until DONE / hard stop
       --verify <cmd>             Shell verification command run after each loop iteration
       --max-iterations <N>       Max loop iterations (default: 10)
-      --max-failures <N>         Consecutive failures before hard stop for Neon (default: 2)
+      --max-failures <N>         Consecutive failures before hard stop for Orchestrator (default: 2)
       --allow-main               Allow --loop on main/master branch
       --dry-run                  Print dir, profile, model, command, and spec bytes
   -h, --help                     Show this help
-Notes: precedence is -m > DOTAGENTS_WORKER_MODEL > resolved profile (models.local.json > models.json);
-       forbidden regexes are enforced from the merged profile.
-       Loop exit codes: 0=DONE, 1=usage/guard error, 2=ESCALATE/max-failures stop for Neon, 3=max-iterations.
+Notes: precedence is -m > DOTAGENTS_WORKER_MODEL > project .agents/models[.local].json >
+       models.local.json > models.json (supports 'extends' and generic 'runtime' auto-start).
+       Loop exit codes: 0=DONE, 1=usage/guard error, 2=ESCALATE/max-failures stop for Orchestrator, 3=max-iterations.
 EOF
 }
 
@@ -141,6 +141,8 @@ def load_obj(p):
         sys.stderr.write(f"ERROR: Expected a JSON object in \x27{p}\x27.\n")
         sys.exit(1)
     return data
+def clean_f(s):
+    return str(s or "").replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
 base_d = load_obj(base_p) or {}
 override_docs = [load_obj(p) or {} for p in (local_p, proj_p, proj_local_p)]
 prof_name = ""
@@ -155,20 +157,39 @@ if isinstance(base_d.get("profiles"), dict):
         req = env_prof.strip()
     if prof_given == "1":
         req = prof.strip()
-    prof_layers = []
-    if isinstance(base_profs.get(req), dict):
-        prof_layers.append(base_profs[req])
     avail_set = set(base_profs.keys())
     for d in override_docs:
-        dp = d.get("profiles")
-        if isinstance(dp, dict):
-            avail_set.update(dp.keys())
-            if isinstance(dp.get(req), dict):
-                prof_layers.append(dp[req])
-    if not prof_layers:
-        avail = ", ".join(sorted(avail_set))
-        sys.stderr.write(f"ERROR: Unknown model profile \x27{req}\x27 (available: {avail}).\n")
-        sys.exit(1)
+        if isinstance(d.get("profiles"), dict):
+            avail_set.update(d["profiles"].keys())
+    chain, seen, cur = [], set(), req
+    while True:
+        if cur in seen:
+            sys.stderr.write(f"ERROR: Cyclic \x27extends\x27 in profile \x27{req}\x27 ({cur}).\n")
+            sys.exit(1)
+        seen.add(cur)
+        per_name = []
+        if isinstance(base_profs.get(cur), dict):
+            per_name.append(base_profs[cur])
+        for d in override_docs:
+            dp = d.get("profiles")
+            if isinstance(dp, dict) and isinstance(dp.get(cur), dict):
+                per_name.append(dp[cur])
+        if not per_name:
+            if cur == req:
+                avail = ", ".join(sorted(avail_set))
+                sys.stderr.write(f"ERROR: Unknown model profile \x27{req}\x27 (available: {avail}).\n")
+            else:
+                sys.stderr.write(f"ERROR: Profile \x27{cur}\x27 referenced by \x27extends\x27 not found.\n")
+            sys.exit(1)
+        chain.append(per_name)
+        parent = ""
+        for entry in per_name:
+            if isinstance(entry.get("extends"), str) and entry["extends"].strip():
+                parent = entry["extends"].strip()
+        if not parent:
+            break
+        cur = parent
+    prof_layers = [e for grp in reversed(chain) for e in grp]
     prof_name = req
     layers = prof_layers + override_docs
 else:
@@ -179,6 +200,8 @@ else:
 worker_m = "auto"
 forbidden = []
 verify_c = ""
+rt_url = ""
+rt_cmd = ""
 for d in layers:
     w = d.get("worker")
     if isinstance(w, dict) and "model" in w:
@@ -187,6 +210,16 @@ for d in layers:
         forbidden = list(d.get("forbidden") or [])
     if isinstance(d.get("verify"), str) and d["verify"].strip():
         verify_c = d["verify"].strip()
+    if "runtime" in d:
+        rt = d.get("runtime")
+        if rt is None:
+            rt_url = ""
+            rt_cmd = ""
+        elif isinstance(rt, dict):
+            if rt.get("health_url") is not None:
+                rt_url = str(rt.get("health_url")).strip()
+            if rt.get("start_cmd") is not None:
+                rt_cmd = str(rt.get("start_cmd")).strip()
 if given == "1":
     eff = explicit.strip()
 elif env_m.strip():
@@ -194,7 +227,7 @@ elif env_m.strip():
 else:
     eff = worker_m.strip()
 if not eff or eff.lower() == "auto":
-    print(f"{prof_name}\tauto\t{verify_c}")
+    print("\t".join([clean_f(prof_name), "auto", clean_f(verify_c), clean_f(rt_url), clean_f(rt_cmd)]))
     sys.exit(0)
 for pat in forbidden:
     if pat is None or not str(pat).strip():
@@ -206,7 +239,7 @@ for pat in forbidden:
     except re.error as exc:
         sys.stderr.write(f"ERROR: Invalid forbidden regex \x27{pat}\x27: {exc}\n")
         sys.exit(1)
-print(f"{prof_name}\t{eff}\t{verify_c}")
+print("\t".join([clean_f(prof_name), clean_f(eff), clean_f(verify_c), clean_f(rt_url), clean_f(rt_cmd)]))
 '
 
   if [ "$is_win_posix" -eq 1 ]; then
@@ -248,6 +281,7 @@ function loadObj(p) {
   }
   return data;
 }
+const cleanF = (s) => String(s || "").replace(/[\t\r\n]/g, " ").trim();
 const baseD = loadObj(baseP) || {};
 const overrideDocs = [localP, projP, projLocalP].map((p) => loadObj(p) || {});
 let profName = "";
@@ -260,20 +294,46 @@ if (baseD.profiles && typeof baseD.profiles === "object" && !Array.isArray(baseD
   }
   if (envProf.trim()) req = envProf.trim();
   if (profGiven === "1") req = prof.trim();
-  const profLayers = [];
   const availSet = new Set(Object.keys(baseProfs));
-  if (baseProfs[req] && typeof baseProfs[req] === "object") profLayers.push(baseProfs[req]);
   for (const d of overrideDocs) {
     if (d.profiles && typeof d.profiles === "object" && !Array.isArray(d.profiles)) {
       for (const k of Object.keys(d.profiles)) availSet.add(k);
-      if (d.profiles[req] && typeof d.profiles[req] === "object") profLayers.push(d.profiles[req]);
     }
   }
-  if (!profLayers.length) {
-    const avail = Array.from(availSet).sort().join(", ");
-    process.stderr.write(`ERROR: Unknown model profile \x27${req}\x27 (available: ${avail}).\n`);
-    process.exit(1);
+  const chain = [];
+  const seen = new Set();
+  let cur = req;
+  while (true) {
+    if (seen.has(cur)) {
+      process.stderr.write(`ERROR: Cyclic \x27extends\x27 in profile \x27${req}\x27 (${cur}).\n`);
+      process.exit(1);
+    }
+    seen.add(cur);
+    const perName = [];
+    if (baseProfs[cur] && typeof baseProfs[cur] === "object") perName.push(baseProfs[cur]);
+    for (const d of overrideDocs) {
+      if (d.profiles && typeof d.profiles === "object" && d.profiles[cur] && typeof d.profiles[cur] === "object") {
+        perName.push(d.profiles[cur]);
+      }
+    }
+    if (!perName.length) {
+      if (cur === req) {
+        const avail = Array.from(availSet).sort().join(", ");
+        process.stderr.write(`ERROR: Unknown model profile \x27${req}\x27 (available: ${avail}).\n`);
+      } else {
+        process.stderr.write(`ERROR: Profile \x27${cur}\x27 referenced by \x27extends\x27 not found.\n`);
+      }
+      process.exit(1);
+    }
+    chain.push(perName);
+    let parent = "";
+    for (const entry of perName) {
+      if (typeof entry.extends === "string" && entry.extends.trim()) parent = entry.extends.trim();
+    }
+    if (!parent) break;
+    cur = parent;
   }
+  const profLayers = chain.reverse().flat();
   profName = req;
   layers = [...profLayers, ...overrideDocs];
 } else {
@@ -286,6 +346,8 @@ if (baseD.profiles && typeof baseD.profiles === "object" && !Array.isArray(baseD
 let workerM = "auto";
 let forbidden = [];
 let verifyC = "";
+let rtUrl = "";
+let rtCmd = "";
 for (const d of layers) {
   if (d.worker && typeof d.worker === "object" && Object.prototype.hasOwnProperty.call(d.worker, "model")) {
     workerM = d.worker.model == null ? "" : String(d.worker.model);
@@ -296,10 +358,20 @@ for (const d of layers) {
   if (typeof d.verify === "string" && d.verify.trim()) {
     verifyC = d.verify.trim();
   }
+  if (Object.prototype.hasOwnProperty.call(d, "runtime")) {
+    const rt = d.runtime;
+    if (rt == null) {
+      rtUrl = "";
+      rtCmd = "";
+    } else if (typeof rt === "object" && !Array.isArray(rt)) {
+      if (rt.health_url != null) rtUrl = String(rt.health_url).trim();
+      if (rt.start_cmd != null) rtCmd = String(rt.start_cmd).trim();
+    }
+  }
 }
 const eff = given === "1" ? explicit.trim() : (envM.trim() ? envM.trim() : workerM.trim());
 if (!eff || eff.toLowerCase() === "auto") {
-  process.stdout.write(`${profName}\tauto\t${verifyC}\n`);
+  process.stdout.write([cleanF(profName), "auto", cleanF(verifyC), cleanF(rtUrl), cleanF(rtCmd)].join("\t") + "\n");
   process.exit(0);
 }
 for (const pat of forbidden) {
@@ -316,7 +388,7 @@ for (const pat of forbidden) {
     process.exit(1);
   }
 }
-process.stdout.write(`${profName}\t${eff}\t${verifyC}\n`);
+process.stdout.write([cleanF(profName), cleanF(eff), cleanF(verifyC), cleanF(rtUrl), cleanF(rtCmd)].join("\t") + "\n");
 ' "$base_arg" "$local_arg" "$proj_arg" "$proj_local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
     return $?
   fi
@@ -324,11 +396,15 @@ process.stdout.write(`${profName}\t${eff}\t${verifyC}\n`);
   die "Python 3.8+ or Node.js is required to read models.json."
 }
 
-resolved_triple=$(resolve_model "$base_models_file" "$local_models_file" "$proj_models_file" "$proj_local_models_file" "$MODEL" "$model_given" "${DOTAGENTS_WORKER_MODEL:-}" "$PROFILE" "$profile_given" "${DOTAGENTS_MODEL_PROFILE:-}") || exit 1
-resolved_profile=${resolved_triple%%	*}
-rest_triple=${resolved_triple#*	}
-resolved_model=${rest_triple%%	*}
-config_verify=${rest_triple#*	}
+resolved_row=$(resolve_model "$base_models_file" "$local_models_file" "$proj_models_file" "$proj_local_models_file" "$MODEL" "$model_given" "${DOTAGENTS_WORKER_MODEL:-}" "$PROFILE" "$profile_given" "${DOTAGENTS_MODEL_PROFILE:-}") || exit 1
+resolved_profile=${resolved_row%%	*}
+rest_row=${resolved_row#*	}
+resolved_model=${rest_row%%	*}
+rest_row=${rest_row#*	}
+config_verify=${rest_row%%	*}
+rest_row=${rest_row#*	}
+runtime_health_url=${rest_row%%	*}
+runtime_start_cmd=${rest_row#*	}
 if [ -z "$verify_cmd" ] && [ -n "$config_verify" ]; then
   verify_cmd=$config_verify
 fi
@@ -394,38 +470,22 @@ fi
 
 command -v opencode >/dev/null 2>&1 || die "The 'opencode' command was not found on PATH."
 
-ensure_strata_ready() {
-  case "$1" in
-    strata/*) ;;
-    *) return 0 ;;
-  esac
-  strata_profile=${1#strata/}
-  health_url=${STRATA_HEALTH_URL:-http://127.0.0.1:8080/health}
-  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
+ensure_local_runtime_ready() {
+  health_url=$1 start_cmd=$2
+  [ -n "$start_cmd" ] || return 0
+  if [ -n "$health_url" ] && command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
     return 0
   fi
-  strata_cmd=''
-  if command -v strata >/dev/null 2>&1; then
-    strata_cmd=$(command -v strata)
-  elif [ -n "${LOCALAPPDATA:-}" ] && [ -f "$LOCALAPPDATA/Strata/terminal/current/bin/strata.cmd" ]; then
-    strata_cmd="$LOCALAPPDATA/Strata/terminal/current/bin/strata.cmd"
+  if [ -n "${LOCALAPPDATA:-}" ] && [ -d "$LOCALAPPDATA/Strata/terminal/current/bin" ]; then
+    strata_bin=$(CDPATH='' cd -- "$LOCALAPPDATA/Strata/terminal/current/bin" && pwd -P)
+    PATH="$strata_bin:$PATH"
+    export PATH
   fi
-  [ -n "$strata_cmd" ] || die "Strata server is not reachable at $health_url and 'strata' was not found."
-  printf 'Starting Strata background runtime for %s...\n' "$strata_profile" >&2
-  case "$strata_cmd" in
-    *.cmd|*.bat)
-      native_cmd=$(to_native_path "$strata_cmd")
-      cmd.exe //c "$native_cmd" runtime start --profile "$strata_profile" --wait 180 || die "Failed to auto-start Strata profile '$strata_profile'."
-      ;;
-    *)
-      "$strata_cmd" runtime start --profile "$strata_profile" --wait 180 || die "Failed to auto-start Strata profile '$strata_profile'."
-      ;;
-  esac
+  printf 'Starting local runtime: %s\n' "$start_cmd" >&2
+  sh -c "$start_cmd" || die "Failed to auto-start local runtime: $start_cmd"
 }
 
-if [ "$is_auto" -eq 0 ]; then
-  ensure_strata_ready "$resolved_model"
-fi
+ensure_local_runtime_ready "$runtime_health_url" "$runtime_start_cmd"
 cd -- "$resolved_dir"
 
 if [ "$loop_mode" -eq 0 ]; then
@@ -452,7 +512,7 @@ build_iter_spec() {
     printf 'End your final message with exactly one status line:\n'
     printf '  LOOP_STATUS: DONE              (only when all acceptance criteria are verified)\n'
     printf '  LOOP_STATUS: CONTINUE          (progress made, more subtasks remain)\n'
-    printf '  LOOP_STATUS: ESCALATE: <why>   (architecture/public-API/DB/security/ambiguity needing Orchestrator/Neon review)\n'
+    printf '  LOOP_STATUS: ESCALATE: <why>   (architecture/public-API/DB/security/ambiguity needing Orchestrator review)\n'
     if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       printf '\n[Workspace Git State]\n'
       lg=$(git log -n 5 --oneline 2>/dev/null || true)
@@ -514,7 +574,7 @@ while [ "$iter" -le "$max_iterations" ]; do
   fi
 
   if [ "$loop_status" = "ESCALATE" ]; then
-    printf 'LOOP HARD STOP (ESCALATE for Orchestrator/Neon review): %s\n' "$escalate_reason" >&2
+    printf 'LOOP HARD STOP (ESCALATE for Orchestrator review): %s\n' "$escalate_reason" >&2
     exit 2
   fi
 
@@ -543,7 +603,7 @@ while [ "$iter" -le "$max_iterations" ]; do
     consecutive_failures=$((consecutive_failures + 1))
     printf 'Iteration %s failed (%s / %s consecutive failures).\n' "$iter" "$consecutive_failures" "$max_failures" >&2
     if [ "$consecutive_failures" -ge "$max_failures" ]; then
-      printf 'LOOP HARD STOP: reached %s consecutive failures. Review git diff and HANDOFF.md with Orchestrator (Neon).\n' "$max_failures" >&2
+      printf 'LOOP HARD STOP: reached %s consecutive failures. Review git diff and HANDOFF.md with Orchestrator.\n' "$max_failures" >&2
       exit 2
     fi
     iter=$((iter + 1))
@@ -560,5 +620,5 @@ while [ "$iter" -le "$max_iterations" ]; do
   iter=$((iter + 1))
 done
 
-printf 'LOOP STOPPED: reached --max-iterations (%s) without DONE. Review git diff and HANDOFF.md with Orchestrator (Neon).\n' "$max_iterations" >&2
+printf 'LOOP STOPPED: reached --max-iterations (%s) without DONE. Review git diff and HANDOFF.md with Orchestrator.\n' "$max_iterations" >&2
 exit 3

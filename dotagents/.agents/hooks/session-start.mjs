@@ -117,6 +117,7 @@ function getProjectModeContext(targetDir) {
     path.join(targetDir, '.agents', 'models.local.json'),
   ];
   let active = '';
+  let audit = '';
   let workerModel = '';
   let verifyCmd = '';
   const sources = [];
@@ -129,6 +130,7 @@ function getProjectModeContext(targetDir) {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
       sources.push(path.basename(filePath));
       if (typeof parsed.active === 'string' && parsed.active.trim()) active = parsed.active.trim();
+      if (typeof parsed.audit === 'string' && parsed.audit.trim()) audit = parsed.audit.trim();
       if (parsed.worker && typeof parsed.worker === 'object' && typeof parsed.worker.model === 'string' && parsed.worker.model.trim()) {
         workerModel = parsed.worker.model.trim();
       }
@@ -140,6 +142,7 @@ function getProjectModeContext(targetDir) {
   if (!sources.length) return '';
   const parts = [];
   if (active) parts.push(`active=${active}`);
+  if (audit) parts.push(`audit=${audit}`);
   if (workerModel) parts.push(`worker.model=${workerModel}`);
   if (verifyCmd) parts.push(`verify=${verifyCmd}`);
   if (!parts.length) return '';
