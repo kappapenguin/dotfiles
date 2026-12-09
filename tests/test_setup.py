@@ -409,6 +409,29 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual({"title": {"model": "title/model"}}, merged["agents"])
         self.assertEqual(["https://example.com/extra.md", rule], merged["instructions"])
 
+    def test_merges_managed_commands_while_preserving_user_commands(self):
+        _root, home, dot_slash = self._workspace()
+        base = {
+            "commands": {
+                "custom": {"description": "User cmd", "template": "Do $ARGUMENTS"},
+                "learn": {"description": "Old", "template": "Old template"},
+            }
+        }
+        defaults = {
+            "commands": {
+                "learn": {
+                    "description": "Learn",
+                    "template": "Load `learn` skill. $ARGUMENTS",
+                }
+            }
+        }
+        merged = SETUP._merge_opencode_config(base, defaults, dot_slash, [], home)
+        self.assertEqual(
+            {"description": "User cmd", "template": "Do $ARGUMENTS"},
+            merged["commands"]["custom"],
+        )
+        self.assertEqual(defaults["commands"]["learn"], merged["commands"]["learn"])
+
     def test_commander_rules_are_dropped_even_when_file_exists(self):
         root, home, dot_slash = self._workspace()
         cmd_rule = (

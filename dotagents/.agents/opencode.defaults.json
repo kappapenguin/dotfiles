@@ -4,6 +4,12 @@
     "max_lines": 500,
     "max_bytes": 20480
   },
+  "commands": {
+    "learn": {
+      "description": "Reflect on this session and propose durable rule/skill updates before applying",
+      "template": "Load the `learn` skill and follow it strictly. Focus (optional): $ARGUMENTS"
+    }
+  },
   "policies": [
     {
       "action": "skill.use",

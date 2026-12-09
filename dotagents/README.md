@@ -29,7 +29,7 @@ dotagents/
 | Antigravity | `~/.gemini/GEMINI.md` へ `always_on` ルールを管理ブロックとして同期（`models.json` + ローカル上書きの変数を自動展開）し、`~/.gemini/config/skills.json`・`hooks.json`（条件付きルールがある場合は `rules.json` も）を生成して `SessionStart` で Git 状態と `HANDOFF.md` を 0 ターン注入 |
 | 共通 | `~/.agents/skills` に `<REPO>/dotagents/.agents/skills` へのリンクを作成 (OpenCode / VS Code / Cursor / Codex) |
 | Claude | `~/.claude/skills` にリンクを作成 (`--skip-claude` で省略) |
-| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` に `rules.json` の非 `commander` ディレクトリにある `always_on` ルールの `instructions`、`models.json` 由来の `model` / `agents.title.model`（`"auto"` 指定時は省略して OpenCode 既定へ委任）、`opencode.defaults.json` の `formatter` / `tool_output` / `policies` をマージ。管理キーは同期のたびに上書きされ、JSONC コメントは再書き込み時に保持されません（Linux / macOS では `opencode.jsonc` と退避先 `.bak.*` の権限も `0600` に制限） |
+| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` に `rules.json` の非 `commander` ディレクトリにある `always_on` ルールの `instructions`、`models.json` 由来の `model` / `agents.title.model`（`"auto"` 指定時は省略して OpenCode 既定へ委任）、`opencode.defaults.json` の `formatter` / `tool_output` / `commands` (`/learn`) / `policies` をマージ。管理キーは同期のたびに上書きされ、JSONC コメントは再書き込み時に保持されません（Linux / macOS では `opencode.jsonc` と退避先 `.bak.*` の権限も `0600` に制限） |
 
 `./setup --check` で書き込みなしの差分レポート。`rules/commander/` は Orchestrator 専用で、Antigravity の `GEMINI.md` にのみ配布し、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
 
@@ -54,3 +54,4 @@ dotagents/
 | `delegate-opencode` | OpenCode CLI ラッパー、モデル解決・フォールバック設定、Visual QA ルール |
 | `review-batch` | 新規委譲レビュアーによるバッチレビュー（`models.json` の `review` スロット参照） |
 | `handoff` | スレッド/エディター間の引継ぎ (`HANDOFF.md`・T3 スレッド復元) |
+| `learn` | 会話の学びをルール／スキル更新案として提案・承認後に反映（全環境共通 `/learn`） |

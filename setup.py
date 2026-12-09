@@ -1486,6 +1486,17 @@ def _merge_opencode_config(
 
     oc_desired["agents"] = agents
 
+    defaults_commands = defaults.get("commands")
+    if isinstance(defaults_commands, dict):
+        commands = (
+            copy.deepcopy(oc_desired.get("commands"))
+            if isinstance(oc_desired.get("commands"), dict)
+            else {}
+        )
+        for k, v in defaults_commands.items():
+            commands[k] = copy.deepcopy(v)
+        oc_desired["commands"] = commands
+
     default_policies = [
         copy.deepcopy(p)
         for p in (
@@ -2132,6 +2143,18 @@ def _validate_global_opencode(
                 _json_equal(actual_title, str(title_model).strip()),
                 "Global opencode.jsonc 'agents.title.model' matches models.json",
             )
+    defaults_commands = defaults.get("commands")
+    if isinstance(defaults_commands, dict):
+        oc_commands = oc.get("commands")
+        assert_true(
+            isinstance(oc_commands, dict),
+            "Global opencode.jsonc 'commands' is an object",
+        )
+        for k, v in defaults_commands.items():
+            assert_true(
+                isinstance(oc_commands, dict) and _json_equal(oc_commands.get(k), v),
+                f"Global opencode.jsonc 'commands.{k}' matches defaults",
+            )
     oc_policies = oc.get("policies")
 
     def _policy_sig(p):
@@ -2524,6 +2547,24 @@ def _validate_manifests(dot_root: Path, assert_true, skill_names: list = None):
                 assert_true(
                     k in ddata, f"dotagents/.agents/opencode.defaults.json has '{k}'"
                 )
+            if "commands" in ddata:
+                cmds = ddata.get("commands")
+                assert_true(
+                    isinstance(cmds, dict),
+                    "dotagents/.agents/opencode.defaults.json 'commands' is an object",
+                )
+                if isinstance(cmds, dict):
+                    for cname, cval in cmds.items():
+                        assert_true(
+                            isinstance(cname, str) and bool(cname.strip()),
+                            f"dotagents/.agents/opencode.defaults.json command name is non-empty: {cname}",
+                        )
+                        assert_true(
+                            isinstance(cval, dict)
+                            and isinstance(cval.get("template"), str)
+                            and bool(cval.get("template").strip()),
+                            f"dotagents/.agents/opencode.defaults.json command '{cname}' has non-empty 'template'",
+                        )
             policies = ddata.get("policies")
             assert_true(
                 isinstance(policies, list),
