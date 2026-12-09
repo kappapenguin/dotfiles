@@ -9,7 +9,7 @@ delegate-opencode.sh - run an OpenCode worker (single-shot or recursive autonomo
   delegate-opencode.sh -f <path> | -p <text> [--profile <name>] [-m <model|auto>] [-d <dir>] [--loop] [--verify <cmd>] [--max-iterations <N>] [--max-failures <N>] [--allow-main] [--dry-run]
   -f, --spec-file <path>         UTF-8 file (preferred)
   -p, --prompt <text>            Inline prompt text
-      --profile <name>           Model profile (deepseek-max, local-max, auto)
+      --profile <name>           Model profile (default, deepseek-max, local-max, auto)
   -m, --model <model|auto>       Default from resolved profile; 'auto' uses OpenCode default
   -d, --working-directory <dir>  Default: .
       --loop                     Run recursive autonomous completion loop until DONE / hard stop

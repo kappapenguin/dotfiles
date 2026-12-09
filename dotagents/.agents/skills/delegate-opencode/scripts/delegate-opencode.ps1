@@ -75,7 +75,7 @@ function Read-ModelsJson {
 if ($Help) {
     Write-Host "delegate-opencode.ps1 - run an OpenCode worker (single-shot or recursive autonomous loop)"
     Write-Host "  .\delegate-opencode.ps1 -SpecFile <path> | -Prompt <text> [-Profile <name>] [-Model <model|auto>] [-WorkingDirectory <dir>] [-DryRun]"
-    Write-Host "  -SpecFile UTF-8 file / -Prompt inline text / -Profile (deepseek-max, local-max, auto)"
+    Write-Host "  -SpecFile UTF-8 file / -Prompt inline text / -Profile (default, deepseek-max, local-max, auto)"
     Write-Host "  -Model (default from resolved profile; 'auto' uses OpenCode default)"
     Write-Host "  -Loop (recursive completion loop) / -VerifyCommand <cmd> / -MaxIterations <N=10> / -MaxConsecutiveFailures <N=2> / -AllowMainBranch"
     Write-Host "  -WorkingDirectory (default .) / -DryRun (print plan, model, dir, spec bytes) / -Help"

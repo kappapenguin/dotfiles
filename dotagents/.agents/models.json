@@ -1,9 +1,34 @@
 {
-  "active": "deepseek-max",
+  "active": "default",
   "profiles": {
+    "default": {
+      "description": "Original balanced flow: Orchestrator owns architecture/core edits/final gate; OpenCode Go handles settled implementation and 1st-pass review.",
+      "mode_policy": "Orchestrator: architecture/design, security-critical or subtle core edits, ambiguous trade-offs, image/UI `read_file`, final gate (verify raw outputs/images/diffs, not just worker PASS), resolving worker blockers. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
+      "worker": {
+        "provider": "opencode",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "t3:default"
+      },
+      "review": {
+        "provider": "opencode",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high"
+      },
+      "title": {
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "fallbacks": [
+        "opencode/deepseek-v4.1-flash-free",
+        "ollama/hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS",
+        "ollama/gemma4:12b"
+      ],
+      "forbidden": [
+        "deepseek-v4(\\.[0-9]+)*-pro"
+      ]
+    },
     "deepseek-max": {
-      "description": "Maximize OpenCode Go DeepSeek to minimize Orchestrator (Neon) usage.",
-      "mode_policy": "Delegate exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to OpenCode Go DeepSeek.",
+      "description": "Added mode 1: maximize OpenCode Go DeepSeek with start-only Neon audit to minimize Neon usage.",
+      "mode_policy": "Start-only Neon audit (goal, criteria, verify cmd, isolated branch/worktree once at start; no mid-run or auto post-run Neon audit unless `LOOP_STATUS: ESCALATE` / 2 consecutive failures / explicit user request). Delegate exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to OpenCode Go DeepSeek.",
       "worker": {
         "provider": "opencode",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -27,8 +52,8 @@
       ]
     },
     "local-max": {
-      "description": "Zero-SSD-swap local autonomous mode (Strata Inkling-2-Mini SQ-15 / Ollama fallback).",
-      "mode_policy": "Run local worker serially (1 GPU task; reuse loaded model for titles; fresh per-iteration context for zero SSD swap) on an isolated branch/worktree; commit green checkpoints and update `HANDOFF.md`.",
+      "description": "Added mode 2: zero-SSD-swap local autonomous loop (Strata Inkling-2-Mini SQ-15 / Ollama fallback) with start-only Neon audit.",
+      "mode_policy": "Start-only Neon audit (same hard stops: `LOOP_STATUS: ESCALATE` / 2 consecutive failures / `main` branch guard). Run local worker serially (1 GPU task; reuse loaded model for titles; fresh per-iteration context for zero SSD swap) on an isolated branch/worktree; commit green checkpoints and update `HANDOFF.md`.",
       "worker": {
         "provider": "opencode",
         "model": "strata/inkling-2-mini-sq-15",
@@ -50,8 +75,8 @@
       "forbidden": []
     },
     "auto": {
-      "description": "Subscription-agnostic dynamic selection via orchestrator_capabilities and OpenCode default.",
-      "mode_policy": "Pick the optimal available worker/review model at runtime via `orchestrator_capabilities` or OpenCode default.",
+      "description": "Subscription-agnostic dynamic selection using the balanced flow.",
+      "mode_policy": "Balanced split (same as `default`), picking the optimal available worker/review model at runtime via `orchestrator_capabilities` or OpenCode default.",
       "worker": {
         "provider": "opencode",
         "model": "auto",

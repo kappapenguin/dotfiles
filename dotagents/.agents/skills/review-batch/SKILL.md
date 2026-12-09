@@ -5,4 +5,4 @@ description: Milestone batch review via a fresh delegated reviewer. Don't use fo
 
 - Run per milestone/feature batch (not per minor edit): launch a fresh `delegate_task` with `role: "review"` using the project/active profile's `review` slot (`<workspace>/.agents/models[.local].json` -> `dotagents/.agents/models.json`).
 - If `review.model` is `auto` or unset, call `orchestrator_capabilities` once and pick the best available review model (preferring `review.provider` and `review.variant` when supported).
-- With start-only Neon audit, keep 1st-pass review in the delegated reviewer; escalate to Orchestrator (Neon) only on high-severity security/data-loss, architectural, public-API/schema, visual/UI findings, or explicit user review request.
+- Escalate to Orchestrator for high-severity security/data-loss, architectural, public-API/schema, or visual/UI findings (`default` keeps final gate in Orchestrator; `deepseek-max`/`local-max` use start-only Neon audit unless escalated or requested).

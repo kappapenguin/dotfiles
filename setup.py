@@ -3068,7 +3068,7 @@ def show_help():
         "  ./setup nvim                     Apply specific module(s) by name",
         "  ./setup dotagents nvim           Apply multiple modules",
         "  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)",
-        "  ./setup --profile <name>         Switch dotagents model profile (deepseek-max, local-max, auto)",
+        "  ./setup --profile <name>         Switch dotagents model profile (default, deepseek-max, local-max, auto)",
         "  ./setup --check                  Check status without making changes (non-zero on pending/error)",
         "  ./setup --sync-saved             Re-apply the saved module selection without prompts",
         "  ./setup --update                 git pull --ff-only and sync saved modules (-u)",

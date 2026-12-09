@@ -35,12 +35,13 @@ dotagents/
 
 ## モデルプロファイル & プロジェクト別自律ループ
 
-- **プロジェクト別切替 (最優先)**: 各プロジェクト直下に `.agents/models.json`（または git 管理外の `.agents/models.local.json`）で `{"active": "local-max", "verify": "pytest"}` を置くと、`SessionStart` フック・T3 Code / Antigravity・`delegate-opencode` が自動でその方式を採用します。
-- **グローバル切替**: `./setup --profile deepseek-max` / `local-max` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
-- **プロファイル (`dotagents/.agents/models.json`) & 開始時のみ Neon 監査**:
-  - `deepseek-max`: OpenCode Go の DeepSeek へ全委譲。Neon は開始時の計画・検証コマンド・ブランチ確認のみ行い、途中／終了監査はエスカレーション時のみ。
-  - `local-max`: SSD スワップゼロのローカル自律モード（Strata `strata/inkling-2-mini-sq-15` 既定・未起動時は `strata runtime start` で自動起動 / Ollama フォールバック）。独立ブランチ + 1並列 + 危険条件でハードストップ。
-  - `auto`: サブスク非依存の動的選択（`orchestrator_capabilities` / OpenCode 既定）。
+- **プロジェクト別切替 (最優先)**: 各プロジェクト直下に `.agents/models.json`（個人上書きは git 管理外の `.agents/models.local.json`）で `{"active": "local-max", "verify": "pytest"}` を置くと、`SessionStart` フック・T3 Code / Antigravity・`delegate-opencode` が自動で採用します（未配置時はグローバル既定 `default`）。
+- **グローバル切替**: `./setup --profile default` / `deepseek-max` / `local-max` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
+- **プロファイル (`dotagents/.agents/models.json`)**:
+  - `default` *(既定・従来フロー)*: Orchestrator が設計・コア変更・最終ゲートを担当し、定型実装・1次レビューを OpenCode Go へ委譲。
+  - `deepseek-max` *(追加1)*: OpenCode Go の DeepSeek へほぼ全委譲。Neon は開始時監査のみ（エスカレーション／2回連続失敗時のみ復帰）。
+  - `local-max` *(追加2)*: SSD スワップゼロのローカル自律ループ（Strata `strata/inkling-2-mini-sq-15` 既定・未起動時は自動起動 / Ollama フォールバック）。開始時のみ Neon 監査 + 独立ブランチ + 1並列 + 危険条件でハードストップ。
+  - `auto`: サブスク非依存の動的選択（従来フローと同等の分担で `orchestrator_capabilities` / OpenCode 既定を使用）。
 - **エディターからの再帰ループ**: T3 Code では 1 回の `delegate_task`（または `-Loop`）、Antigravity では `delegate-opencode.{ps1,sh} -Loop` / `--loop` で毎イテレーション新規コンテキスト実行。2回連続失敗・`LOOP_STATUS: ESCALATE:`・`main`/`master` 実行時は即停止。
 
 ## ルールとスキル
