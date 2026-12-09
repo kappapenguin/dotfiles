@@ -2,8 +2,8 @@
   "active": "deepseek-max",
   "profiles": {
     "deepseek-max": {
-      "description": "Maximize OpenCode Go DeepSeek to minimize Orchestrator (Neon) usage; start-only Neon audit.",
-      "mode_policy": "Start-only Neon audit: Orchestrator checks goal, acceptance criteria, verify command, isolated branch/worktree, and project mode ONCE at kickoff, then delegates all exploration, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to DeepSeek. No mid-run or automatic post-run Neon audit unless escalated (`LOOP_STATUS: ESCALATE` / 2 consecutive failures) or user-requested.",
+      "description": "Maximize OpenCode Go DeepSeek to minimize Orchestrator (Neon) usage.",
+      "mode_policy": "Delegate exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to OpenCode Go DeepSeek.",
       "worker": {
         "provider": "opencode",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -27,8 +27,8 @@
       ]
     },
     "local-max": {
-      "description": "Zero-SSD-swap local autonomous mode (Strata Inkling-2-Mini SQ-15 / Ollama Gemma 4 26B A4B) with start-only Neon audit.",
-      "mode_policy": "Start-only Neon audit + local recursive loop: Orchestrator audits plan/criteria/verify/branch ONCE at start, then hands off completely to the local worker (serialize GPU concurrency to 1; reuse loaded model for titles; fresh context per loop iteration for zero SSD swap). Work ONLY on an isolated branch/worktree; never push, force-reset, or touch secrets. Update `HANDOFF.md` and commit green checkpoints. Only stop for Neon (`LOOP_STATUS: ESCALATE` / exit 2) on 2 consecutive failures, fatal/security/API/schema blockers, or ambiguity.",
+      "description": "Zero-SSD-swap local autonomous mode (Strata Inkling-2-Mini SQ-15 / Ollama fallback).",
+      "mode_policy": "Run local worker serially (1 GPU task; reuse loaded model for titles; fresh per-iteration context for zero SSD swap) on an isolated branch/worktree; commit green checkpoints and update `HANDOFF.md`.",
       "worker": {
         "provider": "opencode",
         "model": "strata/inkling-2-mini-sq-15",
@@ -51,7 +51,7 @@
     },
     "auto": {
       "description": "Subscription-agnostic dynamic selection via orchestrator_capabilities and OpenCode default.",
-      "mode_policy": "Start-only Neon audit + dynamic model selection: pick the optimal available worker/review model at runtime via `orchestrator_capabilities`; Neon audits at start and intervenes only on escalation or explicit user review request.",
+      "mode_policy": "Pick the optimal available worker/review model at runtime via `orchestrator_capabilities` or OpenCode default.",
       "worker": {
         "provider": "opencode",
         "model": "auto",

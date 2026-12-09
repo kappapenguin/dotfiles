@@ -895,7 +895,7 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
     errs = []
-    for text_key in ("description", "mode_policy"):
+    for text_key in ("description", "mode_policy", "verify"):
         if (
             text_key in obj
             and obj[text_key] is not None
@@ -982,7 +982,7 @@ def _validate_models_document(obj, label: str, is_local: bool = False) -> list:
 
 def _merge_models_config(base: dict, override: dict) -> dict:
     merged = copy.deepcopy(base)
-    for text_key in ("description", "mode_policy"):
+    for text_key in ("description", "mode_policy", "verify"):
         if text_key in override and override[text_key] is not None:
             merged[text_key] = str(override[text_key])
     for slot in ("worker", "review", "title"):
@@ -2369,12 +2369,27 @@ def _validate_manifests(dot_root: Path, assert_true, skill_names: list = None):
         if models_obj is not None:
             always_on_rules, _cond, r_err = load_dotagents_rules(dot_root)
             if not r_err:
-                rendered_block = _render_gemini_md_block(always_on_rules, models_obj)
-                unresolved = sorted(set(MODEL_PLACEHOLDER_RE.findall(rendered_block)))
+                raw_models = json.loads(read_utf8(models_path))
+                profile_names = (
+                    sorted(raw_models["profiles"].keys())
+                    if isinstance(raw_models.get("profiles"), dict)
+                    else [None]
+                )
+                unresolved = set()
+                for pname in profile_names:
+                    p_obj, p_err = (
+                        load_dotagents_models(dot_root, profile_override=pname)
+                        if pname is not None
+                        else (models_obj, "")
+                    )
+                    if not p_err and p_obj is not None:
+                        rendered_block = _render_gemini_md_block(always_on_rules, p_obj)
+                        unresolved.update(MODEL_PLACEHOLDER_RE.findall(rendered_block))
+                unresolved_sorted = sorted(unresolved)
                 assert_true(
-                    not unresolved,
-                    f"Rendered dotagents rules have no unresolved model placeholders ({', '.join(unresolved)})"
-                    if unresolved
+                    not unresolved_sorted,
+                    f"Rendered dotagents rules have no unresolved model placeholders ({', '.join(unresolved_sorted)})"
+                    if unresolved_sorted
                     else "Rendered dotagents rules have no unresolved model placeholders",
                 )
 

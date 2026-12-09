@@ -412,7 +412,15 @@ ensure_strata_ready() {
   fi
   [ -n "$strata_cmd" ] || die "Strata server is not reachable at $health_url and 'strata' was not found."
   printf 'Starting Strata background runtime for %s...\n' "$strata_profile" >&2
-  "$strata_cmd" runtime start --profile "$strata_profile" --wait 180 || die "Failed to auto-start Strata profile '$strata_profile'."
+  case "$strata_cmd" in
+    *.cmd|*.bat)
+      native_cmd=$(to_native_path "$strata_cmd")
+      cmd.exe //c "$native_cmd" runtime start --profile "$strata_profile" --wait 180 || die "Failed to auto-start Strata profile '$strata_profile'."
+      ;;
+    *)
+      "$strata_cmd" runtime start --profile "$strata_profile" --wait 180 || die "Failed to auto-start Strata profile '$strata_profile'."
+      ;;
+  esac
 }
 
 if [ "$is_auto" -eq 0 ]; then
