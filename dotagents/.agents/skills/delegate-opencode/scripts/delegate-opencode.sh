@@ -393,6 +393,31 @@ if [ "$dry_run" -eq 1 ]; then
 fi
 
 command -v opencode >/dev/null 2>&1 || die "The 'opencode' command was not found on PATH."
+
+ensure_strata_ready() {
+  case "$1" in
+    strata/*) ;;
+    *) return 0 ;;
+  esac
+  strata_profile=${1#strata/}
+  health_url=${STRATA_HEALTH_URL:-http://127.0.0.1:8080/health}
+  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
+    return 0
+  fi
+  strata_cmd=''
+  if command -v strata >/dev/null 2>&1; then
+    strata_cmd=$(command -v strata)
+  elif [ -n "${LOCALAPPDATA:-}" ] && [ -f "$LOCALAPPDATA/Strata/terminal/current/bin/strata.cmd" ]; then
+    strata_cmd="$LOCALAPPDATA/Strata/terminal/current/bin/strata.cmd"
+  fi
+  [ -n "$strata_cmd" ] || die "Strata server is not reachable at $health_url and 'strata' was not found."
+  printf 'Starting Strata background runtime for %s...\n' "$strata_profile" >&2
+  "$strata_cmd" runtime start --profile "$strata_profile" --wait 180 || die "Failed to auto-start Strata profile '$strata_profile'."
+}
+
+if [ "$is_auto" -eq 0 ]; then
+  ensure_strata_ready "$resolved_model"
+fi
 cd -- "$resolved_dir"
 
 if [ "$loop_mode" -eq 0 ]; then

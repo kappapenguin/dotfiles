@@ -276,6 +276,33 @@ if ($DryRun) {
 }
 if ($null -eq (Get-Command opencode -ErrorAction SilentlyContinue)) { Fail "The 'opencode' command was not found on PATH." }
 
+function Ensure-StrataReady {
+    param([string]$ModelId)
+    if ([string]::IsNullOrWhiteSpace($ModelId) -or ($ModelId -notmatch '^strata/(.+)$')) {
+        return
+    }
+    $strataProfile = $Matches[1].Trim()
+    $healthUrl = if (-not [string]::IsNullOrWhiteSpace($env:STRATA_HEALTH_URL)) { $env:STRATA_HEALTH_URL.Trim() } else { "http://127.0.0.1:8080/health" }
+    try {
+        $resp = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -ErrorAction Stop
+        if ($null -ne $resp -and $resp.status -eq "ok") { return }
+    }
+    catch { }
+
+    $strataExe = Get-Command strata -ErrorAction SilentlyContinue
+    $strataCmd = if ($null -ne $strataExe) { $strataExe.Source } else { Join-Path $env:LOCALAPPDATA "Strata\terminal\current\bin\strata.cmd" }
+    if (-not (Test-Path -LiteralPath $strataCmd -PathType Leaf)) {
+        Fail "Strata server is not reachable at $healthUrl and 'strata' was not found. Install Strata or switch profile."
+    }
+    Write-Host "Starting Strata background runtime for '$strataProfile'..."
+    & $strataCmd runtime start --profile $strataProfile --wait 180
+    if ($LASTEXITCODE -ne 0) {
+        Fail "Failed to auto-start Strata profile '$strataProfile' (exit $LASTEXITCODE)."
+    }
+}
+
+if (-not $isAuto) { Ensure-StrataReady -ModelId $effectiveModel }
+
 function Invoke-OpenCodeOnce {
     param([string]$InputText, [bool]$Capture)
     $prevOutputEncoding = $OutputEncoding

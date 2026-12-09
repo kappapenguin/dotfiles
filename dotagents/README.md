@@ -39,7 +39,7 @@ dotagents/
 - **グローバル切替**: `./setup --profile deepseek-max` / `local-max` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
 - **プロファイル (`dotagents/.agents/models.json`) & 開始時のみ Neon 監査**:
   - `deepseek-max`: OpenCode Go の DeepSeek へ全委譲。Neon は開始時の計画・検証コマンド・ブランチ確認のみ行い、途中／終了監査はエスカレーション時のみ。
-  - `local-max`: SSD スワップゼロのローカル自律モード（Strata `strata/inkling-2-mini-sq-15` 既定 / `Qwen4-35B-A3B Compact`・Ollama `Gemma 4 26B A4B` フォールバック）。独立ブランチ + 1並列 + 危険条件でハードストップ。
+  - `local-max`: SSD スワップゼロのローカル自律モード（Strata `strata/inkling-2-mini-sq-15` 既定・未起動時は `strata runtime start` で自動起動 / Ollama フォールバック）。独立ブランチ + 1並列 + 危険条件でハードストップ。
   - `auto`: サブスク非依存の動的選択（`orchestrator_capabilities` / OpenCode 既定）。
 - **エディターからの再帰ループ**: T3 Code では 1 回の `delegate_task`（または `-Loop`）、Antigravity では `delegate-opencode.{ps1,sh} -Loop` / `--loop` で毎イテレーション新規コンテキスト実行。2回連続失敗・`LOOP_STATUS: ESCALATE:`・`main`/`master` 実行時は即停止。
 

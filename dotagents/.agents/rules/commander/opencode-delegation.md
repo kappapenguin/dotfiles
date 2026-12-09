@@ -4,12 +4,13 @@ description: Per-project mode selection, start-only Neon audit, and editor-drive
 ---
 
 - Applies every turn, incl. post-`exit_plan_mode` execution.
-- **Project Mode**: check `<workspace>/.agents/models.local.json` -> `<workspace>/.agents/models.json` first (fallback: global `{{profile}}` — {{mode.policy}}). If a project has no mode file yet, decide/save `{"active":"deepseek-max"|"local-max"|"auto"}` (plus optional `"verify"`) at start.
-- **Start-Only Orchestrator Audit (Neon)**: audit ONCE before launch (direction, acceptance criteria, verify command, isolated branch/worktree, project mode). No mid-run or automatic post-run Neon audit; intervene again only on `LOOP_STATUS: ESCALATE` / 2 consecutive failures, visual `read_file`, or explicit user request.
-- **Autonomous Loop from Editor**:
-  - **T3 Code**: after start audit, either launch one self-contained `delegate_task` (`target.providerInstanceId: "{{worker.provider}}"`, `isolation: "worktree"`, implement->verify->fix->checkpoint until done) OR invoke `delegate-opencode` `-Loop`/`--loop` when fresh per-iteration context is needed (`local-max`).
-  - **Antigravity (AGY)**: after start audit, run `delegate-opencode` skill (`scripts/delegate-opencode.{ps1,sh}` with `-Loop`/`--loop`); auto-reads project `.agents/models[.local].json`.
-- **Global Fallback Models** (SSOT: `dotagents/.agents/models.json`; switch via `./setup --profile <name>`):
+- **Project Mode**: read `<workspace>/.agents/models.local.json` -> `<workspace>/.agents/models.json` (fallback: global `{{profile}}` — {{mode.policy}}). If absent, set `{"active":"deepseek-max"|"local-max"|"auto"}` (+ optional `"verify"`) at start.
+- **Start-Only Audit (Neon)**: audit ONCE before launch (goal, acceptance criteria, verify command, isolated branch/worktree, project mode). No mid-run or auto post-run Neon audit; return only on `LOOP_STATUS: ESCALATE` / 2 consecutive failures, visual `read_file`, or explicit user request.
+- **Editor Autonomous Loop**:
+  - **T3 Code**: launch one self-contained `delegate_task` (`target.providerInstanceId: "{{worker.provider}}"`, `isolation: "worktree"`) or `delegate-opencode` `-Loop`/`--loop` when fresh per-iteration context is needed (`local-max`).
+  - **Antigravity**: run `delegate-opencode` (`scripts/delegate-opencode.{ps1,sh} -Loop`/`--loop`); auto-reads project `.agents/models[.local].json`.
+- **Auto-Start & Models** (SSOT: `dotagents/.agents/models.json`; `./setup --profile <name>`):
   - Worker: {{worker.summary}} | Review: {{review.summary}}
   - Backups: {{fallbacks.summary}} | Forbidden: {{forbidden.summary}}
-- **Concurrency/Override**: serialize shared build dirs, serial ports, or GPU VRAM; stricter project-local `AGENTS.md`/`.agents/rules/` wins.
+  - Before `strata/<id>`, if `127.0.0.1:8080/health` is down, auto-start via `strata runtime start --profile <id> --wait 180`.
+- **Concurrency/Override**: serialize shared build dirs, serial ports, or GPU VRAM; stricter project-local rules win.
