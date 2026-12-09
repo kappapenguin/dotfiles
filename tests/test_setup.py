@@ -2056,6 +2056,75 @@ class DelegateOpenCodeScriptTests(
         self.assertEqual(1, blocked.returncode)
         self.assertIn("--allow-main", blocked.stderr)
 
+    def test_project_local_models_and_verify_override_in_ps1_and_sh(self):
+        project_dir = self.make_temp_dir()
+        (project_dir / ".agents").mkdir(parents=True)
+        (project_dir / ".agents" / "models.json").write_text(
+            json.dumps({"active": "local-max", "verify": "pytest -q"}),
+            encoding="utf-8",
+        )
+        cfg_dir = self.make_temp_dir()
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(cfg_dir)
+        env.pop("DOTAGENTS_MODEL_PROFILE", None)
+        env.pop("DOTAGENTS_WORKER_MODEL", None)
+
+        ps_dry = self._run_ps1(
+            "-Prompt",
+            "hello",
+            "-WorkingDirectory",
+            str(project_dir),
+            "-Loop",
+            "-DryRun",
+            env=env,
+        )
+        self.assertEqual(0, ps_dry.returncode, msg=ps_dry.stdout + ps_dry.stderr)
+        self.assertIn("Profile: local-max", ps_dry.stdout)
+        self.assertIn("Model: strata/inkling-2-mini-sq-15", ps_dry.stdout)
+        self.assertIn("Verify: pytest -q", ps_dry.stdout)
+
+        sh_dry = self._run_sh(
+            "-p", "hello", "-d", str(project_dir), "--loop", "--dry-run", env=env
+        )
+        self.assertEqual(0, sh_dry.returncode, msg=sh_dry.stdout + sh_dry.stderr)
+        self.assertIn("Profile: local-max", sh_dry.stdout)
+        self.assertIn("Model: strata/inkling-2-mini-sq-15", sh_dry.stdout)
+        self.assertIn("Verify: pytest -q", sh_dry.stdout)
+
+        # Project models.local.json overrides project models.json.
+        (project_dir / ".agents" / "models.local.json").write_text(
+            json.dumps({"active": "auto", "verify": "npm test"}),
+            encoding="utf-8",
+        )
+        ps_local = self._run_ps1(
+            "-Prompt",
+            "hello",
+            "-WorkingDirectory",
+            str(project_dir),
+            "-Loop",
+            "-DryRun",
+            env=env,
+        )
+        self.assertEqual(0, ps_local.returncode, msg=ps_local.stdout + ps_local.stderr)
+        self.assertIn("Profile: auto", ps_local.stdout)
+        self.assertIn("Model: auto (opencode default)", ps_local.stdout)
+        self.assertIn("Verify: npm test", ps_local.stdout)
+
+        node_exe = shutil.which("node")
+        if node_exe:
+            hook = REPO_ROOT / "dotagents" / ".agents" / "hooks" / "session-start.mjs"
+            hook_res = subprocess.run(
+                [node_exe, str(hook)],
+                input=json.dumps({"cwd": str(project_dir)}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(0, hook_res.returncode, msg=hook_res.stderr)
+            self.assertIn("active=auto", hook_res.stdout)
+            self.assertIn("verify=npm test", hook_res.stdout)
+
 
 class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
     def _workspace(self, models_obj=None):
@@ -2177,9 +2246,9 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
                 },
                 "local-max": {
                     **make_models(
-                        worker_model="strata/inkling-2-mini-sq15",
-                        review_model="strata/inkling-2-mini-sq15",
-                        title_model="strata/inkling-2-mini-sq15",
+                        worker_model="strata/inkling-2-mini-sq-15",
+                        review_model="strata/inkling-2-mini-sq-15",
+                        title_model="strata/inkling-2-mini-sq-15",
                         forbidden=[],
                     ),
                     "mode_policy": "Local autonomous zero-swap policy.",
@@ -2233,8 +2302,8 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
                 encoding="utf-8"
             )
         )
-        self.assertEqual("strata/inkling-2-mini-sq15", oc["model"])
-        self.assertEqual("strata/inkling-2-mini-sq15", oc["agents"]["title"]["model"])
+        self.assertEqual("strata/inkling-2-mini-sq-15", oc["model"])
+        self.assertEqual("strata/inkling-2-mini-sq-15", oc["agents"]["title"]["model"])
         gemini_md = (home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
         self.assertIn("`local-max` — Local autonomous zero-swap policy.", gemini_md)
 

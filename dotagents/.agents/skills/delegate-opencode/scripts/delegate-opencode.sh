@@ -73,6 +73,9 @@ if [ "$profile_given" -eq 1 ] && [ -z "$(printf '%s' "$PROFILE" | tr -d '[:space
   die "Profile cannot be empty. Pass a profile name or omit --profile."
 fi
 
+[ -d "$work_dir" ] || die "Working directory not found: $work_dir"
+resolved_dir=$(CDPATH='' cd -- "$work_dir" && pwd -P)
+
 script_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)
 if [ -n "${DOTAGENTS_MODELS_FILE:-}" ]; then
   base_models_file=$DOTAGENTS_MODELS_FILE
@@ -83,6 +86,14 @@ else
 fi
 xdg_config=${XDG_CONFIG_HOME:-$HOME/.config}
 local_models_file="$xdg_config/dotagents/models.local.json"
+proj_models_file="$resolved_dir/.agents/models.json"
+proj_local_models_file="$resolved_dir/.agents/models.local.json"
+if [ "$proj_models_file" = "$base_models_file" ]; then
+  proj_models_file=''
+fi
+if [ "$proj_local_models_file" = "$local_models_file" ]; then
+  proj_local_models_file=''
+fi
 
 to_native_path() {
   case "$(uname -s)" in
@@ -97,7 +108,9 @@ to_native_path() {
 }
 
 resolve_model() {
-  base_arg=$1 local_arg=$2 explicit_arg=$3 given_arg=$4 env_arg=$5 prof_arg=$6 prof_given_arg=$7 env_prof_arg=$8
+  base_arg=$1 local_arg=$2 proj_arg=$3 proj_local_arg=$4 explicit_arg=$5 given_arg=$6 env_arg=$7 prof_arg=$8 prof_given_arg=$9
+  shift 9
+  env_prof_arg=$1
   py_check='import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'
   is_win_posix=0
   case "$(uname -s)" in
@@ -109,10 +122,12 @@ resolve_model() {
   if [ "$is_win_posix" -eq 1 ]; then
     base_arg=$(to_native_path "$base_arg")
     local_arg=$(to_native_path "$local_arg")
+    proj_arg=$(to_native_path "$proj_arg")
+    proj_local_arg=$(to_native_path "$proj_local_arg")
   fi
 
   py_code='import json, os, re, sys
-base_p, local_p, explicit, given, env_m, prof, prof_given, env_prof = sys.argv[1:9]
+base_p, local_p, proj_p, proj_local_p, explicit, given, env_m, prof, prof_given, env_prof = sys.argv[1:11]
 def load_obj(p):
     if not p or not os.path.isfile(p):
         return None
@@ -127,36 +142,51 @@ def load_obj(p):
         sys.exit(1)
     return data
 base_d = load_obj(base_p) or {}
-local_d = load_obj(local_p) or {}
+override_docs = [load_obj(p) or {} for p in (local_p, proj_p, proj_local_p)]
 prof_name = ""
 layers = []
 if isinstance(base_d.get("profiles"), dict):
     base_profs = base_d["profiles"]
-    local_profs = local_d.get("profiles") if isinstance(local_d.get("profiles"), dict) else {}
-    req = prof.strip() if prof_given == "1" else (env_prof.strip() or str(local_d.get("active") or "").strip() or str(base_d.get("active") or "").strip())
-    if req not in base_profs and req not in local_profs:
-        avail = ", ".join(sorted(set(base_profs.keys()) | set(local_profs.keys())))
+    req = str(base_d.get("active") or "").strip()
+    for d in override_docs:
+        if isinstance(d.get("active"), str) and d["active"].strip():
+            req = d["active"].strip()
+    if env_prof.strip():
+        req = env_prof.strip()
+    if prof_given == "1":
+        req = prof.strip()
+    prof_layers = []
+    if isinstance(base_profs.get(req), dict):
+        prof_layers.append(base_profs[req])
+    avail_set = set(base_profs.keys())
+    for d in override_docs:
+        dp = d.get("profiles")
+        if isinstance(dp, dict):
+            avail_set.update(dp.keys())
+            if isinstance(dp.get(req), dict):
+                prof_layers.append(dp[req])
+    if not prof_layers:
+        avail = ", ".join(sorted(avail_set))
         sys.stderr.write(f"ERROR: Unknown model profile \x27{req}\x27 (available: {avail}).\n")
         sys.exit(1)
     prof_name = req
-    if isinstance(base_profs.get(req), dict):
-        layers.append(base_profs[req])
-    if isinstance(local_profs.get(req), dict):
-        layers.append(local_profs[req])
-    layers.append(local_d)
+    layers = prof_layers + override_docs
 else:
     if prof_given == "1":
         sys.stderr.write("ERROR: models.json does not define named \x27profiles\x27.\n")
         sys.exit(1)
-    layers = [base_d, local_d]
+    layers = [base_d] + override_docs
 worker_m = "auto"
 forbidden = []
+verify_c = ""
 for d in layers:
     w = d.get("worker")
     if isinstance(w, dict) and "model" in w:
         worker_m = "" if w["model"] is None else str(w["model"])
     if "forbidden" in d:
         forbidden = list(d.get("forbidden") or [])
+    if isinstance(d.get("verify"), str) and d["verify"].strip():
+        verify_c = d["verify"].strip()
 if given == "1":
     eff = explicit.strip()
 elif env_m.strip():
@@ -164,7 +194,7 @@ elif env_m.strip():
 else:
     eff = worker_m.strip()
 if not eff or eff.lower() == "auto":
-    print(f"{prof_name}\tauto")
+    print(f"{prof_name}\tauto\t{verify_c}")
     sys.exit(0)
 for pat in forbidden:
     if pat is None or not str(pat).strip():
@@ -176,24 +206,24 @@ for pat in forbidden:
     except re.error as exc:
         sys.stderr.write(f"ERROR: Invalid forbidden regex \x27{pat}\x27: {exc}\n")
         sys.exit(1)
-print(f"{prof_name}\t{eff}")
+print(f"{prof_name}\t{eff}\t{verify_c}")
 '
 
   if [ "$is_win_posix" -eq 1 ]; then
     if command -v py >/dev/null 2>&1 && py -3 -c "$py_check" >/dev/null 2>&1; then
-      py -3 -c "$py_code" "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+      py -3 -c "$py_code" "$base_arg" "$local_arg" "$proj_arg" "$proj_local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
       return $?
     fi
     for cand in python python3; do
       if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "$py_check" >/dev/null 2>&1; then
-        "$cand" -c "$py_code" "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+        "$cand" -c "$py_code" "$base_arg" "$local_arg" "$proj_arg" "$proj_local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
         return $?
       fi
     done
   else
     for cand in python3 python; do
       if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "$py_check" >/dev/null 2>&1; then
-        "$cand" -c "$py_code" "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+        "$cand" -c "$py_code" "$base_arg" "$local_arg" "$proj_arg" "$proj_local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
         return $?
       fi
     done
@@ -202,7 +232,7 @@ print(f"{prof_name}\t{eff}")
   if command -v node >/dev/null 2>&1; then
     node -e '
 const fs = require("fs");
-const [baseP, localP, explicit, given, envM, prof, profGiven, envProf] = process.argv.slice(1);
+const [baseP, localP, projP, projLocalP, explicit, given, envM, prof, profGiven, envProf] = process.argv.slice(1);
 function loadObj(p) {
   if (!p || !fs.existsSync(p) || !fs.statSync(p).isFile()) return null;
   let data;
@@ -219,31 +249,43 @@ function loadObj(p) {
   return data;
 }
 const baseD = loadObj(baseP) || {};
-const localD = loadObj(localP) || {};
+const overrideDocs = [localP, projP, projLocalP].map((p) => loadObj(p) || {});
 let profName = "";
-const layers = [];
+let layers = [];
 if (baseD.profiles && typeof baseD.profiles === "object" && !Array.isArray(baseD.profiles)) {
   const baseProfs = baseD.profiles;
-  const localProfs = (localD.profiles && typeof localD.profiles === "object" && !Array.isArray(localD.profiles)) ? localD.profiles : {};
-  const req = profGiven === "1" ? prof.trim() : (envProf.trim() || String(localD.active || "").trim() || String(baseD.active || "").trim());
-  if (!Object.prototype.hasOwnProperty.call(baseProfs, req) && !Object.prototype.hasOwnProperty.call(localProfs, req)) {
-    const avail = Array.from(new Set([...Object.keys(baseProfs), ...Object.keys(localProfs)])).sort().join(", ");
+  let req = String(baseD.active || "").trim();
+  for (const d of overrideDocs) {
+    if (typeof d.active === "string" && d.active.trim()) req = d.active.trim();
+  }
+  if (envProf.trim()) req = envProf.trim();
+  if (profGiven === "1") req = prof.trim();
+  const profLayers = [];
+  const availSet = new Set(Object.keys(baseProfs));
+  if (baseProfs[req] && typeof baseProfs[req] === "object") profLayers.push(baseProfs[req]);
+  for (const d of overrideDocs) {
+    if (d.profiles && typeof d.profiles === "object" && !Array.isArray(d.profiles)) {
+      for (const k of Object.keys(d.profiles)) availSet.add(k);
+      if (d.profiles[req] && typeof d.profiles[req] === "object") profLayers.push(d.profiles[req]);
+    }
+  }
+  if (!profLayers.length) {
+    const avail = Array.from(availSet).sort().join(", ");
     process.stderr.write(`ERROR: Unknown model profile \x27${req}\x27 (available: ${avail}).\n`);
     process.exit(1);
   }
   profName = req;
-  if (baseProfs[req] && typeof baseProfs[req] === "object") layers.push(baseProfs[req]);
-  if (localProfs[req] && typeof localProfs[req] === "object") layers.push(localProfs[req]);
-  layers.push(localD);
+  layers = [...profLayers, ...overrideDocs];
 } else {
   if (profGiven === "1") {
     process.stderr.write("ERROR: models.json does not define named \x27profiles\x27.\n");
     process.exit(1);
   }
-  layers.push(baseD, localD);
+  layers = [baseD, ...overrideDocs];
 }
 let workerM = "auto";
 let forbidden = [];
+let verifyC = "";
 for (const d of layers) {
   if (d.worker && typeof d.worker === "object" && Object.prototype.hasOwnProperty.call(d.worker, "model")) {
     workerM = d.worker.model == null ? "" : String(d.worker.model);
@@ -251,10 +293,13 @@ for (const d of layers) {
   if (Object.prototype.hasOwnProperty.call(d, "forbidden")) {
     forbidden = Array.isArray(d.forbidden) ? [...d.forbidden] : [];
   }
+  if (typeof d.verify === "string" && d.verify.trim()) {
+    verifyC = d.verify.trim();
+  }
 }
 const eff = given === "1" ? explicit.trim() : (envM.trim() ? envM.trim() : workerM.trim());
 if (!eff || eff.toLowerCase() === "auto") {
-  process.stdout.write(`${profName}\tauto\n`);
+  process.stdout.write(`${profName}\tauto\t${verifyC}\n`);
   process.exit(0);
 }
 for (const pat of forbidden) {
@@ -271,17 +316,22 @@ for (const pat of forbidden) {
     process.exit(1);
   }
 }
-process.stdout.write(`${profName}\t${eff}\n`);
-' "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+process.stdout.write(`${profName}\t${eff}\t${verifyC}\n`);
+' "$base_arg" "$local_arg" "$proj_arg" "$proj_local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
     return $?
   fi
 
   die "Python 3.8+ or Node.js is required to read models.json."
 }
 
-resolved_pair=$(resolve_model "$base_models_file" "$local_models_file" "$MODEL" "$model_given" "${DOTAGENTS_WORKER_MODEL:-}" "$PROFILE" "$profile_given" "${DOTAGENTS_MODEL_PROFILE:-}") || exit 1
-resolved_profile=${resolved_pair%%	*}
-resolved_model=${resolved_pair#*	}
+resolved_triple=$(resolve_model "$base_models_file" "$local_models_file" "$proj_models_file" "$proj_local_models_file" "$MODEL" "$model_given" "${DOTAGENTS_WORKER_MODEL:-}" "$PROFILE" "$profile_given" "${DOTAGENTS_MODEL_PROFILE:-}") || exit 1
+resolved_profile=${resolved_triple%%	*}
+rest_triple=${resolved_triple#*	}
+resolved_model=${rest_triple%%	*}
+config_verify=${rest_triple#*	}
+if [ -z "$verify_cmd" ] && [ -n "$config_verify" ]; then
+  verify_cmd=$config_verify
+fi
 is_auto=0
 if [ "$resolved_model" = "auto" ]; then
   is_auto=1
@@ -290,7 +340,6 @@ fi
 if [ "$spec_given" -eq 1 ] && [ "$prompt_given" -eq 1 ]; then die "Provide either --spec-file or --prompt, not both. Use -h for usage."; fi
 if [ "$spec_given" -eq 0 ] && [ "$prompt_given" -eq 0 ]; then die "Provide --spec-file or --prompt. Use -h for usage."; fi
 if [ "$spec_given" -eq 1 ] && [ ! -f "$spec_file" ]; then die "Spec file not found: $spec_file"; fi
-[ -d "$work_dir" ] || die "Working directory not found: $work_dir"
 
 spec_tmp='' iter_spec_tmp='' iter_log_tmp='' verify_log_tmp='' last_fail_tmp=''
 cleanup() {
@@ -311,7 +360,6 @@ spec_tmp="$(CDPATH='' cd -- "$(dirname -- "$spec_tmp")" && pwd -P)/$(basename --
 if [ "$spec_given" -eq 1 ]; then cat -- "$spec_file" > "$spec_tmp"; else printf '%s' "$prompt" > "$spec_tmp"; fi
 grep -q '[^[:space:]]' "$spec_tmp" || die "The spec / prompt is empty."
 spec_bytes=$(wc -c < "$spec_tmp" | tr -d ' ')
-resolved_dir=$(CDPATH='' cd -- "$work_dir" && pwd -P)
 
 if [ "$loop_mode" -eq 1 ]; then
   current_branch=''

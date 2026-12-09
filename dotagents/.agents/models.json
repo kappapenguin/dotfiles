@@ -2,8 +2,8 @@
   "active": "deepseek-max",
   "profiles": {
     "deepseek-max": {
-      "description": "Maximize OpenCode Go DeepSeek to minimize Orchestrator (Neon) usage.",
-      "mode_policy": "Maximize worker delegation: handle exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review in worker (`high` variant for hard/review; supports `--loop` unattended recursive runs). Reserve Orchestrator strictly for initial direction/architecture, security/data-loss or subtle core edits, visual/UI `read_file`, milestone final gate, and 2-fail/escalation stops.",
+      "description": "Maximize OpenCode Go DeepSeek to minimize Orchestrator (Neon) usage; start-only Neon audit.",
+      "mode_policy": "Start-only Neon audit: Orchestrator checks goal, acceptance criteria, verify command, isolated branch/worktree, and project mode ONCE at kickoff, then delegates all exploration, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to DeepSeek. No mid-run or automatic post-run Neon audit unless escalated (`LOOP_STATUS: ESCALATE` / 2 consecutive failures) or user-requested.",
       "worker": {
         "provider": "opencode",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -27,20 +27,20 @@
       ]
     },
     "local-max": {
-      "description": "Zero-SSD-swap local autonomous mode (Strata Inkling-2-Mini SQ-15 / Ollama Gemma 4 26B A4B) for unattended recursive completion loops with Neon safety gates.",
-      "mode_policy": "Local autonomous recursive loop: serialize GPU concurrency (1 worker at a time; reuse the loaded model for titles; fresh context per iteration so KV stays small with zero SSD swap). Work ONLY on an isolated branch/worktree; never push, force-reset, or touch secrets/prod configs. After each subtask, run verification, commit green checkpoints, and update `HANDOFF.md`. HARD STOP (`LOOP_STATUS: ESCALATE`) for Orchestrator (Neon) review before anything fatal if: (1) 2 consecutive test/edit failures, (2) architecture/public-API/schema/security changes are needed, or (3) requirements are ambiguous.",
+      "description": "Zero-SSD-swap local autonomous mode (Strata Inkling-2-Mini SQ-15 / Ollama Gemma 4 26B A4B) with start-only Neon audit.",
+      "mode_policy": "Start-only Neon audit + local recursive loop: Orchestrator audits plan/criteria/verify/branch ONCE at start, then hands off completely to the local worker (serialize GPU concurrency to 1; reuse loaded model for titles; fresh context per loop iteration for zero SSD swap). Work ONLY on an isolated branch/worktree; never push, force-reset, or touch secrets. Update `HANDOFF.md` and commit green checkpoints. Only stop for Neon (`LOOP_STATUS: ESCALATE` / exit 2) on 2 consecutive failures, fatal/security/API/schema blockers, or ambiguity.",
       "worker": {
         "provider": "opencode",
-        "model": "strata/inkling-2-mini-sq15",
+        "model": "strata/inkling-2-mini-sq-15",
         "variant": ""
       },
       "review": {
         "provider": "opencode",
-        "model": "strata/inkling-2-mini-sq15",
+        "model": "strata/inkling-2-mini-sq-15",
         "variant": ""
       },
       "title": {
-        "model": "strata/inkling-2-mini-sq15"
+        "model": "strata/inkling-2-mini-sq-15"
       },
       "fallbacks": [
         "strata/qwen4-35b-a3b-compact",
@@ -51,7 +51,7 @@
     },
     "auto": {
       "description": "Subscription-agnostic dynamic selection via orchestrator_capabilities and OpenCode default.",
-      "mode_policy": "Balanced delegation: pick the optimal available worker/review model at runtime via `orchestrator_capabilities`; reserve Orchestrator for architecture, security/core edits, visual QA, final gate, and 2-fail escalation.",
+      "mode_policy": "Start-only Neon audit + dynamic model selection: pick the optimal available worker/review model at runtime via `orchestrator_capabilities`; Neon audits at start and intervenes only on escalation or explicit user review request.",
       "worker": {
         "provider": "opencode",
         "model": "auto",

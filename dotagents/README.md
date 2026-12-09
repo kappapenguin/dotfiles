@@ -33,14 +33,15 @@ dotagents/
 
 `./setup --check` で書き込みなしの差分レポート。`rules/commander/` は Orchestrator 専用で、Antigravity の `GEMINI.md` にのみ配布し、OpenCode の `instructions` には決して入れません (worker の再帰防止)。
 
-## モデルプロファイル & 自律再帰ループ
+## モデルプロファイル & プロジェクト別自律ループ
 
-- **1コマンド切替**: `./setup --profile deepseek-max` / `./setup --profile local-max` / `./setup --profile auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` の `active` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
-- **プロファイル (`dotagents/.agents/models.json`)**:
-  - `deepseek-max`: OpenCode Go の DeepSeek へほぼ全委譲し、Orchestrator (Neon) は方針・高リスク変更・マイルストーンゲート・2回失敗/エスカレーション停止に限定。
-  - `local-max`: SSD スワップゼロのローカル自律モード（Strata `Inkling-2-Mini SQ-15` 既定 / `Qwen4-35B-A3B Compact`・Ollama `Gemma 4 26B A4B` フォールバック）。独立ブランチ + 1並列 + 危険条件でハードストップし Neon がレビュー。
-  - `auto`: サブスク非依存の動的選択（T3 Code は `orchestrator_capabilities`、OpenCode は既定フォールバック）。
-- **不在時の自律再帰ループ**: `delegate-opencode.{ps1,sh}` に `-Loop`/`--loop` と `-VerifyCommand`/`--verify` を渡すと、毎イテレーション新規コンテキストで完了 (`LOOP_STATUS: DONE` + 検証通過) まで反復し、2回連続失敗・`LOOP_STATUS: ESCALATE:`・`main`/`master` 実行時は即ハードストップ。
+- **プロジェクト別切替 (最優先)**: 各プロジェクト直下に `.agents/models.json`（または git 管理外の `.agents/models.local.json`）で `{"active": "local-max", "verify": "pytest"}` を置くと、`SessionStart` フック・T3 Code / Antigravity・`delegate-opencode` が自動でその方式を採用します。
+- **グローバル切替**: `./setup --profile deepseek-max` / `local-max` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
+- **プロファイル (`dotagents/.agents/models.json`) & 開始時のみ Neon 監査**:
+  - `deepseek-max`: OpenCode Go の DeepSeek へ全委譲。Neon は開始時の計画・検証コマンド・ブランチ確認のみ行い、途中／終了監査はエスカレーション時のみ。
+  - `local-max`: SSD スワップゼロのローカル自律モード（Strata `strata/inkling-2-mini-sq-15` 既定 / `Qwen4-35B-A3B Compact`・Ollama `Gemma 4 26B A4B` フォールバック）。独立ブランチ + 1並列 + 危険条件でハードストップ。
+  - `auto`: サブスク非依存の動的選択（`orchestrator_capabilities` / OpenCode 既定）。
+- **エディターからの再帰ループ**: T3 Code では 1 回の `delegate_task`（または `-Loop`）、Antigravity では `delegate-opencode.{ps1,sh} -Loop` / `--loop` で毎イテレーション新規コンテキスト実行。2回連続失敗・`LOOP_STATUS: ESCALATE:`・`main`/`master` 実行時は即停止。
 
 ## ルールとスキル
 

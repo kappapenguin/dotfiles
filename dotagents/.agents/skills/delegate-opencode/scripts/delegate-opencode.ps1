@@ -97,6 +97,9 @@ if ($profileGiven -and [string]::IsNullOrWhiteSpace($Profile)) {
     Fail "Profile cannot be empty. Pass a profile name or omit -Profile."
 }
 
+if (-not (Test-Path -LiteralPath $WorkingDirectory -PathType Container)) { Fail "Working directory not found: $WorkingDirectory" }
+$resolvedDir = (Resolve-Path -LiteralPath $WorkingDirectory).Path
+
 $baseModelsPath = if (-not [string]::IsNullOrWhiteSpace($env:DOTAGENTS_MODELS_FILE)) {
     $env:DOTAGENTS_MODELS_FILE.Trim()
 }
@@ -114,9 +117,16 @@ else {
     Join-Path $HOME ".config"
 }
 $localModelsPath = Join-Path $xdgConfig "dotagents\models.local.json"
+$projModelsPath = Join-Path $resolvedDir ".agents\models.json"
+$projLocalModelsPath = Join-Path $resolvedDir ".agents\models.local.json"
+if ($projModelsPath -ieq $baseModelsPath) { $projModelsPath = "" }
+if ($projLocalModelsPath -ieq $localModelsPath) { $projLocalModelsPath = "" }
 
 $baseModels = Read-ModelsJson $baseModelsPath
 $localModels = Read-ModelsJson $localModelsPath
+$projModels = Read-ModelsJson $projModelsPath
+$projLocalModels = Read-ModelsJson $projLocalModelsPath
+$overrideDocs = @($localModels, $projModels, $projLocalModels)
 
 function Get-ObjProp {
     param($Obj, [string]$Name)
@@ -127,53 +137,64 @@ function Get-ObjProp {
 }
 
 $baseProfiles = Get-ObjProp $baseModels 'profiles'
-$localProfiles = Get-ObjProp $localModels 'profiles'
 $activeProfile = $null
-$localProfileObj = $null
 $resolvedProfileName = ''
+$layers = @()
 
 if ($null -ne $baseProfiles) {
-    $requestedProfile = if ($profileGiven) {
-        $Profile.Trim()
+    $requestedProfile = ([string](Get-ObjProp $baseModels 'active')).Trim()
+    foreach ($doc in $overrideDocs) {
+        $docActive = [string](Get-ObjProp $doc 'active')
+        if (-not [string]::IsNullOrWhiteSpace($docActive)) { $requestedProfile = $docActive.Trim() }
     }
-    elseif (-not [string]::IsNullOrWhiteSpace($env:DOTAGENTS_MODEL_PROFILE)) {
-        $env:DOTAGENTS_MODEL_PROFILE.Trim()
+    if (-not [string]::IsNullOrWhiteSpace($env:DOTAGENTS_MODEL_PROFILE)) {
+        $requestedProfile = $env:DOTAGENTS_MODEL_PROFILE.Trim()
     }
-    elseif (-not [string]::IsNullOrWhiteSpace([string](Get-ObjProp $localModels 'active'))) {
-        ([string](Get-ObjProp $localModels 'active')).Trim()
+    if ($profileGiven) {
+        $requestedProfile = $Profile.Trim()
     }
-    else {
-        ([string](Get-ObjProp $baseModels 'active')).Trim()
-    }
+
     $activeProfile = Get-ObjProp $baseProfiles $requestedProfile
-    $localProfileObj = Get-ObjProp $localProfiles $requestedProfile
-    if ($null -eq $activeProfile -and $null -eq $localProfileObj) {
+    $profileLayers = @()
+    if ($null -ne $activeProfile) { $profileLayers += $activeProfile }
+    foreach ($doc in $overrideDocs) {
+        $docProfs = Get-ObjProp $doc 'profiles'
+        $pObj = Get-ObjProp $docProfs $requestedProfile
+        if ($null -ne $pObj) { $profileLayers += $pObj }
+    }
+    if ($profileLayers.Count -eq 0) {
         $avail = @($baseProfiles.PSObject.Properties.Name) -join ', '
         Fail "Unknown model profile '$requestedProfile' (available: $avail)."
     }
     $resolvedProfileName = $requestedProfile
+    $layers = @($profileLayers) + @($overrideDocs)
 }
 else {
     if ($profileGiven) {
         Fail "models.json does not define named 'profiles'."
     }
-    $activeProfile = $baseModels
+    $layers = @($baseModels) + @($overrideDocs)
 }
 
 $configModel = "auto"
-foreach ($layer in @($activeProfile, $localProfileObj, $localModels)) {
+$forbidden = @()
+$configVerify = ""
+foreach ($layer in $layers) {
     $w = Get-ObjProp $layer 'worker'
     if ($null -ne $w -and $w.PSObject.Properties['model']) {
         $configModel = if ($null -eq $w.model) { "" } else { [string]$w.model }
     }
-}
-
-$forbidden = @()
-foreach ($layer in @($activeProfile, $localProfileObj, $localModels)) {
     if ($null -ne $layer -and $layer.PSObject.Properties['forbidden']) {
         $fVal = $layer.PSObject.Properties['forbidden'].Value
         $forbidden = if ($null -eq $fVal) { @() } else { @($fVal) }
     }
+    $vVal = Get-ObjProp $layer 'verify'
+    if ($null -ne $vVal -and -not [string]::IsNullOrWhiteSpace([string]$vVal)) {
+        $configVerify = ([string]$vVal).Trim()
+    }
+}
+if ([string]::IsNullOrWhiteSpace($VerifyCommand) -and -not [string]::IsNullOrWhiteSpace($configVerify)) {
+    $VerifyCommand = $configVerify
 }
 
 if ($modelGiven) {
@@ -214,8 +235,6 @@ if ($hasSpec) {
     $specText = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $SpecFile).Path, [System.Text.Encoding]::UTF8)
 }
 if ([string]::IsNullOrWhiteSpace($specText)) { Fail "The spec / prompt is empty." }
-if (-not (Test-Path -LiteralPath $WorkingDirectory -PathType Container)) { Fail "Working directory not found: $WorkingDirectory" }
-$resolvedDir = (Resolve-Path -LiteralPath $WorkingDirectory).Path
 $standalonePrompt = 'Execute the instructions provided via stdin.'
 if ($isAuto) {
     $displayModel = 'auto (opencode default)'
