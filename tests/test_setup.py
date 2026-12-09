@@ -2125,6 +2125,33 @@ class DelegateOpenCodeScriptTests(
         self.assertIn("Profile: worker-max", sh_wm.stdout)
         self.assertIn("Model: opencode-go/deepseek-v4.1-flash", sh_wm.stdout)
 
+        # 2-tier worker-local profile exposes executor and enforces recursion depth guard.
+        ps_wl = self._run_ps1(
+            "-Prompt", "hello", "-Profile", "worker-local", "-DryRun", env=env
+        )
+        self.assertEqual(0, ps_wl.returncode, msg=ps_wl.stdout + ps_wl.stderr)
+        self.assertIn("Profile: worker-local", ps_wl.stdout)
+        self.assertIn("Model: opencode-go/deepseek-v4.1-flash", ps_wl.stdout)
+        self.assertIn("Executor: strata/inkling-2-mini-sq-15", ps_wl.stdout)
+
+        sh_wl = self._run_sh(
+            "-p", "hello", "--profile", "worker-local", "--dry-run", env=env
+        )
+        self.assertEqual(0, sh_wl.returncode, msg=sh_wl.stdout + sh_wl.stderr)
+        self.assertIn("Profile: worker-local", sh_wl.stdout)
+        self.assertIn("Executor: strata/inkling-2-mini-sq-15", sh_wl.stdout)
+
+        deep_env = env.copy()
+        deep_env["DOTAGENTS_DELEGATION_DEPTH"] = "1"
+        deep_env["DOTAGENTS_MAX_DELEGATION_DEPTH"] = "1"
+        ps_rec = self._run_ps1("-Prompt", "hello", "-DryRun", env=deep_env)
+        self.assertNotEqual(0, ps_rec.returncode)
+        self.assertIn("Recursion guard", ps_rec.stdout + ps_rec.stderr)
+
+        sh_rec = self._run_sh("-p", "hello", "--dry-run", env=deep_env)
+        self.assertNotEqual(0, sh_rec.returncode)
+        self.assertIn("Recursion guard", sh_rec.stderr)
+
         node_exe = shutil.which("node")
         if node_exe:
             hook = REPO_ROOT / "dotagents" / ".agents" / "hooks" / "session-start.mjs"
@@ -2358,6 +2385,16 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("", lm_err)
         self.assertEqual("http://127.0.0.1:8080/health", lm["runtime"]["health_url"])
         self.assertIn("strata runtime start", lm["runtime"]["start_cmd"])
+
+        # Real repo worker-local inherits local-max runtime while exposing Tier-2 executor.
+        wl, wl_err = SETUP.load_dotagents_models(
+            REPO_ROOT / "dotagents", profile_override="worker-local"
+        )
+        self.assertEqual("", wl_err)
+        self.assertEqual("start-only", wl["audit"])
+        self.assertEqual("opencode-go/deepseek-v4.1-flash", wl["worker"]["model"])
+        self.assertEqual("strata/inkling-2-mini-sq-15", wl["executor"]["model"])
+        self.assertEqual("http://127.0.0.1:8080/health", wl["runtime"]["health_url"])
 
         # Cyclic extends fails cleanly.
         cyclic = {

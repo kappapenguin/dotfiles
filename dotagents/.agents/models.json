@@ -61,6 +61,33 @@
       ],
       "forbidden": []
     },
+    "worker-local": {
+      "extends": "local-max",
+      "description": "2-tier orchestration: cloud worker plans, delegates heavy coding 1-hop to local executor, and verifies diffs/tests (start-only top Orchestrator audit).",
+      "audit": "start-only",
+      "mode_policy": "2-tier flow: top Orchestrator audits ONCE at start, then delegates to Tier-1 cloud `worker` (planner/reviewer). Tier-1 splits tasks, delegates heavy coding serially (1 GPU task, max 1 hop, leaf executor MUST NOT re-delegate) to Tier-2 local `executor`, runs real verify commands, reviews diffs, fixes subtle failures after 2 Tier-2 retries, and escalates to top Orchestrator only on fatal/architecture/security/ambiguity blockers.",
+      "worker": {
+        "provider": "opencode",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high"
+      },
+      "review": {
+        "provider": "opencode",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high"
+      },
+      "executor": {
+        "provider": "opencode",
+        "model": "strata/inkling-2-mini-sq-15",
+        "variant": ""
+      },
+      "title": {
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "forbidden": [
+        "deepseek-v4(\\.[0-9]+)*-pro"
+      ]
+    },
     "auto": {
       "description": "Subscription-agnostic dynamic selection using the balanced flow.",
       "audit": "full",

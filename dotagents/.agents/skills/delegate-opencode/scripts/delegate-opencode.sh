@@ -9,7 +9,7 @@ delegate-opencode.sh - run an OpenCode worker (single-shot or recursive autonomo
   delegate-opencode.sh -f <path> | -p <text> [--profile <name>] [-m <model|auto>] [-d <dir>] [--loop] [--verify <cmd>] [--max-iterations <N>] [--max-failures <N>] [--allow-main] [--dry-run]
   -f, --spec-file <path>         UTF-8 file (preferred)
   -p, --prompt <text>            Inline prompt text
-      --profile <name>           Model profile (default, worker-max, local-max, auto)
+      --profile <name>           Model profile (default, worker-max, local-max, worker-local, auto)
   -m, --model <model|auto>       Default from resolved profile; 'auto' uses OpenCode default
   -d, --working-directory <dir>  Default: .
       --loop                     Run recursive autonomous completion loop until DONE / hard stop
@@ -198,6 +198,7 @@ else:
         sys.exit(1)
     layers = [base_d] + override_docs
 worker_m = "auto"
+exec_m = ""
 forbidden = []
 verify_c = ""
 rt_url = ""
@@ -206,6 +207,12 @@ for d in layers:
     w = d.get("worker")
     if isinstance(w, dict) and "model" in w:
         worker_m = "" if w["model"] is None else str(w["model"])
+    if "executor" in d:
+        ex = d.get("executor")
+        if ex is None:
+            exec_m = ""
+        elif isinstance(ex, dict) and "model" in ex:
+            exec_m = "" if ex["model"] is None else str(ex["model"]).strip()
     if "forbidden" in d:
         forbidden = list(d.get("forbidden") or [])
     if isinstance(d.get("verify"), str) and d["verify"].strip():
@@ -227,7 +234,7 @@ elif env_m.strip():
 else:
     eff = worker_m.strip()
 if not eff or eff.lower() == "auto":
-    print("\t".join([clean_f(prof_name), "auto", clean_f(verify_c), clean_f(rt_url), clean_f(rt_cmd)]))
+    print("\t".join([clean_f(prof_name), "auto", clean_f(exec_m), clean_f(verify_c), clean_f(rt_url), clean_f(rt_cmd)]))
     sys.exit(0)
 for pat in forbidden:
     if pat is None or not str(pat).strip():
@@ -239,7 +246,7 @@ for pat in forbidden:
     except re.error as exc:
         sys.stderr.write(f"ERROR: Invalid forbidden regex \x27{pat}\x27: {exc}\n")
         sys.exit(1)
-print("\t".join([clean_f(prof_name), clean_f(eff), clean_f(verify_c), clean_f(rt_url), clean_f(rt_cmd)]))
+print("\t".join([clean_f(prof_name), clean_f(eff), clean_f(exec_m), clean_f(verify_c), clean_f(rt_url), clean_f(rt_cmd)]))
 '
 
   if [ "$is_win_posix" -eq 1 ]; then
@@ -344,6 +351,7 @@ if (baseD.profiles && typeof baseD.profiles === "object" && !Array.isArray(baseD
   layers = [baseD, ...overrideDocs];
 }
 let workerM = "auto";
+let execM = "";
 let forbidden = [];
 let verifyC = "";
 let rtUrl = "";
@@ -351,6 +359,14 @@ let rtCmd = "";
 for (const d of layers) {
   if (d.worker && typeof d.worker === "object" && Object.prototype.hasOwnProperty.call(d.worker, "model")) {
     workerM = d.worker.model == null ? "" : String(d.worker.model);
+  }
+  if (Object.prototype.hasOwnProperty.call(d, "executor")) {
+    const ex = d.executor;
+    if (ex == null) {
+      execM = "";
+    } else if (typeof ex === "object" && !Array.isArray(ex) && Object.prototype.hasOwnProperty.call(ex, "model")) {
+      execM = ex.model == null ? "" : String(ex.model).trim();
+    }
   }
   if (Object.prototype.hasOwnProperty.call(d, "forbidden")) {
     forbidden = Array.isArray(d.forbidden) ? [...d.forbidden] : [];
@@ -371,7 +387,7 @@ for (const d of layers) {
 }
 const eff = given === "1" ? explicit.trim() : (envM.trim() ? envM.trim() : workerM.trim());
 if (!eff || eff.toLowerCase() === "auto") {
-  process.stdout.write([cleanF(profName), "auto", cleanF(verifyC), cleanF(rtUrl), cleanF(rtCmd)].join("\t") + "\n");
+  process.stdout.write([cleanF(profName), "auto", cleanF(execM), cleanF(verifyC), cleanF(rtUrl), cleanF(rtCmd)].join("\t") + "\n");
   process.exit(0);
 }
 for (const pat of forbidden) {
@@ -388,7 +404,7 @@ for (const pat of forbidden) {
     process.exit(1);
   }
 }
-process.stdout.write([cleanF(profName), cleanF(eff), cleanF(verifyC), cleanF(rtUrl), cleanF(rtCmd)].join("\t") + "\n");
+process.stdout.write([cleanF(profName), cleanF(eff), cleanF(execM), cleanF(verifyC), cleanF(rtUrl), cleanF(rtCmd)].join("\t") + "\n");
 ' "$base_arg" "$local_arg" "$proj_arg" "$proj_local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
     return $?
   fi
@@ -401,12 +417,36 @@ resolved_profile=${resolved_row%%	*}
 rest_row=${resolved_row#*	}
 resolved_model=${rest_row%%	*}
 rest_row=${rest_row#*	}
+resolved_executor=${rest_row%%	*}
+rest_row=${rest_row#*	}
 config_verify=${rest_row%%	*}
 rest_row=${rest_row#*	}
 runtime_health_url=${rest_row%%	*}
 runtime_start_cmd=${rest_row#*	}
 if [ -z "$verify_cmd" ] && [ -n "$config_verify" ]; then
   verify_cmd=$config_verify
+fi
+
+current_depth=0
+case "${DOTAGENTS_DELEGATION_DEPTH:-}" in
+  ''|*[!0-9]*) current_depth=0 ;;
+  *) current_depth=$DOTAGENTS_DELEGATION_DEPTH ;;
+esac
+max_depth=1
+case "${DOTAGENTS_MAX_DELEGATION_DEPTH:-}" in
+  ''|*[!0-9]*|0) max_depth=1 ;;
+  *) max_depth=$DOTAGENTS_MAX_DELEGATION_DEPTH ;;
+esac
+if [ "$current_depth" -ge "$max_depth" ]; then
+  die "Recursion guard: delegation depth ($current_depth) reached max ($max_depth). Leaf workers must execute directly."
+fi
+next_depth=$((current_depth + 1))
+if [ -n "$resolved_executor" ] && [ "$current_depth" -eq 0 ]; then
+  next_max_depth=2
+elif [ "$max_depth" -lt "$next_depth" ]; then
+  next_max_depth=$max_depth
+else
+  next_max_depth=$next_depth
 fi
 is_auto=0
 if [ "$resolved_model" = "auto" ]; then
@@ -453,10 +493,18 @@ if [ "$dry_run" -eq 1 ]; then
     printf 'Profile: %s\n' "$resolved_profile"
   fi
   if [ "$is_auto" -eq 1 ]; then
-    printf 'Model: auto (opencode default)\nCommand: opencode run --auto --standalone "%s"\n' "$STANDALONE_PROMPT"
+    printf 'Model: auto (opencode default)\n'
   else
-    printf 'Model: %s\nCommand: opencode run -m "%s" --auto --standalone "%s"\n' \
-      "$resolved_model" "$resolved_model" "$STANDALONE_PROMPT"
+    printf 'Model: %s\n' "$resolved_model"
+  fi
+  if [ -n "$resolved_executor" ]; then
+    printf 'Executor: %s (1-hop Tier-2)\n' "$resolved_executor"
+  fi
+  if [ "$is_auto" -eq 1 ]; then
+    printf 'Command: opencode run --auto --standalone "%s"\n' "$STANDALONE_PROMPT"
+  else
+    printf 'Command: opencode run -m "%s" --auto --standalone "%s"\n' \
+      "$resolved_model" "$STANDALONE_PROMPT"
   fi
   if [ "$loop_mode" -eq 1 ]; then
     printf 'Loop: enabled (max_iterations=%s, max_failures=%s)\n' "$max_iterations" "$max_failures"
@@ -490,9 +538,11 @@ cd -- "$resolved_dir"
 
 if [ "$loop_mode" -eq 0 ]; then
   if [ "$is_auto" -eq 1 ]; then
-    opencode run --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"
+    DOTAGENTS_DELEGATION_DEPTH="$next_depth" DOTAGENTS_MAX_DELEGATION_DEPTH="$next_max_depth" \
+      opencode run --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"
   else
-    opencode run -m "$resolved_model" --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"
+    DOTAGENTS_DELEGATION_DEPTH="$next_depth" DOTAGENTS_MAX_DELEGATION_DEPTH="$next_max_depth" \
+      opencode run -m "$resolved_model" --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"
   fi
   exit $?
 fi
@@ -549,9 +599,11 @@ while [ "$iter" -le "$max_iterations" ]; do
   build_iter_spec "$iter"
   iter_rc=0
   if [ "$is_auto" -eq 1 ]; then
-    opencode run --auto --standalone "$STANDALONE_PROMPT" < "$iter_spec_tmp" > "$iter_log_tmp" 2>&1 || iter_rc=$?
+    DOTAGENTS_DELEGATION_DEPTH="$next_depth" DOTAGENTS_MAX_DELEGATION_DEPTH="$next_max_depth" \
+      opencode run --auto --standalone "$STANDALONE_PROMPT" < "$iter_spec_tmp" > "$iter_log_tmp" 2>&1 || iter_rc=$?
   else
-    opencode run -m "$resolved_model" --auto --standalone "$STANDALONE_PROMPT" < "$iter_spec_tmp" > "$iter_log_tmp" 2>&1 || iter_rc=$?
+    DOTAGENTS_DELEGATION_DEPTH="$next_depth" DOTAGENTS_MAX_DELEGATION_DEPTH="$next_max_depth" \
+      opencode run -m "$resolved_model" --auto --standalone "$STANDALONE_PROMPT" < "$iter_spec_tmp" > "$iter_log_tmp" 2>&1 || iter_rc=$?
   fi
   cat -- "$iter_log_tmp"
 

@@ -36,11 +36,12 @@ dotagents/
 ## モデルプロファイル & プロジェクト別自律ループ
 
 - **プロジェクト別切替 (最優先)**: 各プロジェクト直下に `.agents/models.json`（個人上書きは git 管理外の `.agents/models.local.json`）で `active` / `audit` / `verify` / `runtime` / 個別スロットを自由に組み合わせ可能（未配置時はグローバル既定 `default`）。
-- **グローバル切替**: `./setup --profile default` / `worker-max` / `local-max` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
+- **グローバル切替**: `./setup --profile default` / `worker-max` / `local-max` / `worker-local` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、`GEMINI.md` と `opencode.jsonc` に即反映（git を汚しません）。
 - **プロファイル (`dotagents/.agents/models.json`, `extends` 継承・`audit` 独立設定対応)**:
   - `default` *(既定・従来フロー / `audit: full`)*: Orchestrator が設計・コア変更・最終ゲートを担当し、定型実装・1次レビューをワーカーへ委譲。
   - `worker-max` *(追加1 / `extends: default`, `audit: start-only`)*: クラウドワーカーへほぼ全委譲。モデル差し替え時は `default` の1箇所変更だけで連動。
   - `local-max` *(追加2 / `audit: start-only`)*: SSD スワップゼロのローカル自律ループ（汎用 `runtime.health_url` + `runtime.start_cmd` で自動起動）。
+  - `worker-local` *(追加3 / `extends: local-max`, `audit: start-only`)*: 2段構成。クラウド `worker` が設計・分割・レビューを担当し、重い実装をローカル `executor` へ 1-hop 委譲（深度ガード `DOTAGENTS_DELEGATION_DEPTH` で無限再帰防止）。
   - `auto` *(`audit: full`)*: サブスク非依存の動的選択（`orchestrator_capabilities` / OpenCode 既定）。
 - **エディターからの再帰ループ**: T3 Code では 1 回の `delegate_task`（または `-Loop`）、Antigravity では `delegate-opencode.{ps1,sh} -Loop` / `--loop` で毎イテレーション新規コンテキスト実行。2回連続失敗・`LOOP_STATUS: ESCALATE:`・`main`/`master` 実行時は即停止。
 

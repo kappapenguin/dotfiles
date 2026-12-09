@@ -75,7 +75,7 @@ function Read-ModelsJson {
 if ($Help) {
     Write-Host "delegate-opencode.ps1 - run an OpenCode worker (single-shot or recursive autonomous loop)"
     Write-Host "  .\delegate-opencode.ps1 -SpecFile <path> | -Prompt <text> [-Profile <name>] [-Model <model|auto>] [-WorkingDirectory <dir>] [-DryRun]"
-    Write-Host "  -SpecFile UTF-8 file / -Prompt inline text / -Profile (default, worker-max, local-max, auto)"
+    Write-Host "  -SpecFile UTF-8 file / -Prompt inline text / -Profile (default, worker-max, local-max, worker-local, auto)"
     Write-Host "  -Model (default from resolved profile; 'auto' uses OpenCode default)"
     Write-Host "  -Loop (recursive completion loop) / -VerifyCommand <cmd> / -MaxIterations <N=10> / -MaxConsecutiveFailures <N=2> / -AllowMainBranch"
     Write-Host "  -WorkingDirectory (default .) / -DryRun (print plan, model, dir, spec bytes) / -Help"
@@ -217,6 +217,7 @@ else {
 }
 
 $configModel = "auto"
+$configExecutorModel = ""
 $forbidden = @()
 $configVerify = ""
 $runtimeHealthUrl = ""
@@ -225,6 +226,15 @@ foreach ($layer in $layers) {
     $w = Get-ObjProp $layer 'worker'
     if ($null -ne $w -and $w.PSObject.Properties['model']) {
         $configModel = if ($null -eq $w.model) { "" } else { [string]$w.model }
+    }
+    if ($null -ne $layer -and $layer.PSObject.Properties['executor']) {
+        $ex = $layer.PSObject.Properties['executor'].Value
+        if ($null -eq $ex) {
+            $configExecutorModel = ""
+        }
+        elseif ($ex.PSObject.Properties['model']) {
+            $configExecutorModel = if ($null -eq $ex.model) { "" } else { ([string]$ex.model).Trim() }
+        }
     }
     if ($null -ne $layer -and $layer.PSObject.Properties['forbidden']) {
         $fVal = $layer.PSObject.Properties['forbidden'].Value
@@ -317,10 +327,32 @@ if ($Loop) {
     }
 }
 
+$currentDepth = 0
+if (-not [string]::IsNullOrWhiteSpace($env:DOTAGENTS_DELEGATION_DEPTH)) {
+    $parsedDepth = 0
+    if ([int]::TryParse($env:DOTAGENTS_DELEGATION_DEPTH.Trim(), [ref]$parsedDepth) -and $parsedDepth -ge 0) {
+        $currentDepth = $parsedDepth
+    }
+}
+$maxDepth = 1
+if (-not [string]::IsNullOrWhiteSpace($env:DOTAGENTS_MAX_DELEGATION_DEPTH)) {
+    $parsedMax = 1
+    if ([int]::TryParse($env:DOTAGENTS_MAX_DELEGATION_DEPTH.Trim(), [ref]$parsedMax) -and $parsedMax -ge 1) {
+        $maxDepth = $parsedMax
+    }
+}
+if ($currentDepth -ge $maxDepth) {
+    Fail "Recursion guard: delegation depth ($currentDepth) reached max ($maxDepth). Leaf workers must execute directly."
+}
+$hasExecutor = -not [string]::IsNullOrWhiteSpace($configExecutorModel)
+$nextDepth = $currentDepth + 1
+$nextMaxDepth = if ($hasExecutor -and $currentDepth -eq 0) { 2 } else { [Math]::Min($maxDepth, $nextDepth) }
+
 if ($DryRun) {
     Write-Host "Working directory: $resolvedDir"
     if (-not [string]::IsNullOrWhiteSpace($resolvedProfileName)) { Write-Host "Profile: $resolvedProfileName" }
     Write-Host "Model: $displayModel"
+    if ($hasExecutor) { Write-Host "Executor: $configExecutorModel (1-hop Tier-2)" }
     Write-Host "Command: $commandText"
     if ($Loop) {
         Write-Host "Loop: enabled (max_iterations=$MaxIterations, max_failures=$MaxConsecutiveFailures)"
@@ -366,10 +398,14 @@ Ensure-LocalRuntimeReady -HealthUrl $runtimeHealthUrl -StartCmd $runtimeStartCmd
 function Invoke-OpenCodeOnce {
     param([string]$InputText, [bool]$Capture)
     $prevOutputEncoding = $OutputEncoding
+    $prevDepth = $env:DOTAGENTS_DELEGATION_DEPTH
+    $prevMaxDepth = $env:DOTAGENTS_MAX_DELEGATION_DEPTH
     $captured = ""
     $rc = 1
     try {
         $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $env:DOTAGENTS_DELEGATION_DEPTH = [string]$nextDepth
+        $env:DOTAGENTS_MAX_DELEGATION_DEPTH = [string]$nextMaxDepth
         if ($Capture) {
             $lines = @()
             if ($isAuto) {
@@ -395,6 +431,8 @@ function Invoke-OpenCodeOnce {
     }
     finally {
         $OutputEncoding = $prevOutputEncoding
+        if ($null -eq $prevDepth) { Remove-Item Env:DOTAGENTS_DELEGATION_DEPTH -ErrorAction SilentlyContinue } else { $env:DOTAGENTS_DELEGATION_DEPTH = $prevDepth }
+        if ($null -eq $prevMaxDepth) { Remove-Item Env:DOTAGENTS_MAX_DELEGATION_DEPTH -ErrorAction SilentlyContinue } else { $env:DOTAGENTS_MAX_DELEGATION_DEPTH = $prevMaxDepth }
     }
     return @{ ExitCode = $rc; Output = $captured }
 }

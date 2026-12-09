@@ -928,13 +928,15 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
                     and not isinstance(rt[field], str)
                 ):
                     errs.append(f"{label} 'runtime.{field}' must be a string or null")
-    for slot in ("worker", "review", "title"):
-        if require_slots and slot not in obj:
+    for slot in ("worker", "review", "title", "executor"):
+        if require_slots and slot != "executor" and slot not in obj:
             errs.append(f"{label} missing '{slot}'")
             continue
         if slot not in obj:
             continue
         val = obj.get(slot)
+        if slot == "executor" and val is None:
+            continue
         if not isinstance(val, dict):
             errs.append(f"{label} '{slot}' must be an object")
             continue
@@ -1063,15 +1065,18 @@ def _merge_models_config(base: dict, override: dict) -> dict:
             )
             cur_rt.update(copy.deepcopy(override["runtime"]))
             merged["runtime"] = cur_rt
-    for slot in ("worker", "review", "title"):
-        if slot in override and isinstance(override[slot], dict):
-            cur = (
-                copy.deepcopy(merged.get(slot))
-                if isinstance(merged.get(slot), dict)
-                else {}
-            )
-            cur.update(copy.deepcopy(override[slot]))
-            merged[slot] = cur
+    for slot in ("worker", "review", "title", "executor"):
+        if slot in override:
+            if slot == "executor" and override[slot] is None:
+                merged.pop("executor", None)
+            elif isinstance(override[slot], dict):
+                cur = (
+                    copy.deepcopy(merged.get(slot))
+                    if isinstance(merged.get(slot), dict)
+                    else {}
+                )
+                cur.update(copy.deepcopy(override[slot]))
+                merged[slot] = cur
     for list_key in ("fallbacks", "forbidden"):
         if list_key in override:
             merged[list_key] = copy.deepcopy(override[list_key])
@@ -1203,6 +1208,9 @@ def _render_model_placeholders(text: str, models: dict) -> str:
     worker = models.get("worker") if isinstance(models.get("worker"), dict) else {}
     review = models.get("review") if isinstance(models.get("review"), dict) else {}
     title = models.get("title") if isinstance(models.get("title"), dict) else {}
+    executor = (
+        models.get("executor") if isinstance(models.get("executor"), dict) else None
+    )
     fallbacks = [
         str(m).strip()
         for m in (
@@ -1254,11 +1262,17 @@ def _render_model_placeholders(text: str, models: dict) -> str:
         str(models.get("mode_policy") or "").strip()
         or "Balanced delegation between Orchestrator and worker."
     )
+    executor_summary = (
+        f"{_format_model_slot_summary(executor, 'worker')} (Tier-2 leaf; 1-hop max, serialized GPU)"
+        if executor is not None
+        else "none (single-tier direct execution)"
+    )
     values = {
         "profile": profile_name,
         "audit": audit_mode,
         "audit.summary": audit_summary,
         "runtime.summary": runtime_summary,
+        "executor.summary": executor_summary,
         "mode.policy": mode_policy,
         "worker.provider": str(worker.get("provider") or "opencode").strip()
         or "opencode",
@@ -3173,7 +3187,7 @@ def show_help():
         "  ./setup nvim                     Apply specific module(s) by name",
         "  ./setup dotagents nvim           Apply multiple modules",
         "  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)",
-        "  ./setup --profile <name>         Switch dotagents model profile (default, worker-max, local-max, auto)",
+        "  ./setup --profile <name>         Switch dotagents model profile (default, worker-max, local-max, worker-local, auto)",
         "  ./setup --check                  Check status without making changes (non-zero on pending/error)",
         "  ./setup --sync-saved             Re-apply the saved module selection without prompts",
         "  ./setup --update                 git pull --ff-only and sync saved modules (-u)",
