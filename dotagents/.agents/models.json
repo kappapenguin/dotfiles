@@ -2,9 +2,9 @@
   "active": "default",
   "profiles": {
     "default": {
-      "description": "Original balanced flow: Orchestrator owns architecture, core edits, and final gate; worker handles settled implementation and 1st-pass review.",
+      "description": "Balanced flow: Orchestrator core/final gate + cloud worker.",
       "audit": "full",
-      "mode_policy": "Orchestrator: architecture/design, security-critical or subtle core edits, ambiguous trade-offs, image/UI `read_file`, final gate (verify raw outputs/images/diffs, not just worker PASS), resolving worker blockers. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
+      "mode_policy": "Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, image/UI `read_file`, final gate (raw outputs/diffs/images), blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
       "worker": {
         "provider": "opencode",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -29,14 +29,14 @@
     },
     "worker-max": {
       "extends": "default",
-      "description": "Maximize cloud worker delegation with start-only Orchestrator audit to minimize Orchestrator token usage.",
+      "description": "Cloud worker autonomous mode (start-only audit).",
       "audit": "start-only",
-      "mode_policy": "Delegate exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to the configured cloud worker; support unattended recursive loops on isolated branches."
+      "mode_policy": "Delegate exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to cloud worker; isolate loop runs on dedicated branches."
     },
     "local-max": {
-      "description": "Zero-SSD-swap local autonomous mode with on-demand runtime auto-start and start-only Orchestrator audit.",
+      "description": "Zero-SSD-swap local autonomous mode (start-only audit).",
       "audit": "start-only",
-      "mode_policy": "Run local worker serially (1 GPU task; reuse loaded model for titles; fresh per-iteration context for zero SSD swap) on an isolated branch/worktree; commit green checkpoints and update `HANDOFF.md`.",
+      "mode_policy": "1 GPU task at a time; reuse loaded model for titles; fresh per-iteration context (zero SSD swap); isolated branch/worktree, green checkpoints, `HANDOFF.md`.",
       "worker": {
         "provider": "opencode",
         "model": "strata/inkling-2-mini-sq-15",
@@ -63,9 +63,9 @@
     },
     "worker-local": {
       "extends": "local-max",
-      "description": "2-tier orchestration: cloud worker plans, delegates heavy coding 1-hop to local executor, and verifies diffs/tests (start-only top Orchestrator audit).",
+      "description": "2-tier flow: cloud worker orchestrates local executor (1-hop max).",
       "audit": "start-only",
-      "mode_policy": "2-tier flow: top Orchestrator audits ONCE at start, then delegates to Tier-1 cloud `worker` (planner/reviewer). Tier-1 splits tasks, delegates heavy coding serially (1 GPU task, max 1 hop, leaf executor MUST NOT re-delegate) to Tier-2 local `executor`, runs real verify commands, reviews diffs, fixes subtle failures after 2 Tier-2 retries, and escalates to top Orchestrator only on fatal/architecture/security/ambiguity blockers.",
+      "mode_policy": "Tier-1 cloud `worker` plans, splits tasks, delegates heavy coding 1-hop serially to Tier-2 local `executor`, verifies raw tests/diffs, fixes subtle issues after 2 Tier-2 retries, and escalates only fatal/arch/security/ambiguity blockers.",
       "worker": {
         "provider": "opencode",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -89,9 +89,9 @@
       ]
     },
     "auto": {
-      "description": "Subscription-agnostic dynamic selection using the balanced flow.",
+      "description": "Balanced flow with dynamic runtime model selection.",
       "audit": "full",
-      "mode_policy": "Balanced split (same as `default`), picking the optimal available worker/review model at runtime via `orchestrator_capabilities` or OpenCode default.",
+      "mode_policy": "Same balanced split as `default`, picking models dynamically via `orchestrator_capabilities` or OpenCode default.",
       "worker": {
         "provider": "opencode",
         "model": "auto",
