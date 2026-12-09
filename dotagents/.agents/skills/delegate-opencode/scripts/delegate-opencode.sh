@@ -1,59 +1,304 @@
 #!/usr/bin/env sh
 set -eu
 
-MODEL='opencode-go/deepseek-v4.1-flash'
 STANDALONE_PROMPT='Execute the instructions provided via stdin.'
 
 usage() {
   cat <<'EOF'
-delegate-opencode.sh - run an OpenCode Go worker from a self-contained spec
-  delegate-opencode.sh -f <path> | -p <text> [-m <model>] [-d <dir>] [--dry-run]
+delegate-opencode.sh - run an OpenCode worker (single-shot or recursive autonomous loop)
+  delegate-opencode.sh -f <path> | -p <text> [--profile <name>] [-m <model|auto>] [-d <dir>] [--loop] [--verify <cmd>] [--max-iterations <N>] [--max-failures <N>] [--allow-main] [--dry-run]
   -f, --spec-file <path>         UTF-8 file (preferred)
   -p, --prompt <text>            Inline prompt text
-  -m, --model <model>            Default: opencode-go/deepseek-v4.1-flash (backups in SKILL.md)
+      --profile <name>           Model profile (deepseek-max, local-max, auto)
+  -m, --model <model|auto>       Default from resolved profile; 'auto' uses OpenCode default
   -d, --working-directory <dir>  Default: .
-      --dry-run                  Print dir, model, command, and spec bytes
+      --loop                     Run recursive autonomous completion loop until DONE / hard stop
+      --verify <cmd>             Shell verification command run after each loop iteration
+      --max-iterations <N>       Max loop iterations (default: 10)
+      --max-failures <N>         Consecutive failures before hard stop for Neon (default: 2)
+      --allow-main               Allow --loop on main/master branch
+      --dry-run                  Print dir, profile, model, command, and spec bytes
   -h, --help                     Show this help
-Notes: deepseek-v4-pro is rejected.
+Notes: precedence is -m > DOTAGENTS_WORKER_MODEL > resolved profile (models.local.json > models.json);
+       forbidden regexes are enforced from the merged profile.
+       Loop exit codes: 0=DONE, 1=usage/guard error, 2=ESCALATE/max-failures stop for Neon, 3=max-iterations.
 EOF
 }
 
 die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
 
-spec_file='' prompt='' work_dir='.' dry_run=0 spec_given=0 prompt_given=0
+is_pos_int() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) [ "$1" -ge 1 ] ;;
+  esac
+}
+
+MODEL='' model_given=0 PROFILE='' profile_given=0 spec_file='' prompt='' work_dir='.' dry_run=0 spec_given=0 prompt_given=0
+loop_mode=0 verify_cmd='' max_iterations=10 max_failures=2 allow_main=0
 while [ "$#" -gt 0 ]; do
   opt=$1; shift
   case "$opt" in
     -h|--help) usage; exit 0 ;;
     --dry-run) dry_run=1 ;;
+    --loop) loop_mode=1 ;;
+    --allow-main) allow_main=1 ;;
+    --verify) [ "$#" -ge 1 ] || die "Missing value for $opt."; verify_cmd=$1; shift ;;
+    --verify=*) verify_cmd=${opt#*=} ;;
+    --max-iterations) [ "$#" -ge 1 ] || die "Missing value for $opt."; max_iterations=$1; shift ;;
+    --max-iterations=*) max_iterations=${opt#*=} ;;
+    --max-failures) [ "$#" -ge 1 ] || die "Missing value for $opt."; max_failures=$1; shift ;;
+    --max-failures=*) max_failures=${opt#*=} ;;
     -f|--spec-file) [ "$#" -ge 1 ] || die "Missing value for $opt."; spec_file=$1; spec_given=1; shift ;;
     --spec-file=*) spec_file=${opt#*=}; spec_given=1 ;;
     -p|--prompt) [ "$#" -ge 1 ] || die "Missing value for $opt."; prompt=$1; prompt_given=1; shift ;;
     --prompt=*) prompt=${opt#*=}; prompt_given=1 ;;
-    -m|--model) [ "$#" -ge 1 ] || die "Missing value for $opt."; MODEL=$1; shift ;;
-    --model=*) MODEL=${opt#*=} ;;
+    --profile) [ "$#" -ge 1 ] || die "Missing value for $opt."; PROFILE=$1; profile_given=1; shift ;;
+    --profile=*) PROFILE=${opt#*=}; profile_given=1 ;;
+    -m|--model) [ "$#" -ge 1 ] || die "Missing value for $opt."; MODEL=$1; model_given=1; shift ;;
+    --model=*) MODEL=${opt#*=}; model_given=1 ;;
     -d|--working-directory) [ "$#" -ge 1 ] || die "Missing value for $opt."; work_dir=$1; shift ;;
     --working-directory=*) work_dir=${opt#*=} ;;
     *) die "Unknown argument: $opt. Use -h for usage." ;;
   esac
 done
 
-if [ -z "$(printf '%s' "$MODEL" | tr -d '[:space:]')" ]; then
-  die "Model cannot be empty. Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md."
+is_pos_int "$max_iterations" || die "--max-iterations must be an integer >= 1."
+is_pos_int "$max_failures" || die "--max-failures must be an integer >= 1."
+
+if [ "$model_given" -eq 1 ] && [ -z "$(printf '%s' "$MODEL" | tr -d '[:space:]')" ]; then
+  die "Model cannot be empty. Pass a model ID, 'auto', or omit -m to use models.json."
 fi
-if printf '%s' "$MODEL" | grep -Eiq 'deepseek-v4(\.[0-9]+)*-pro'; then
-  die "Model '$MODEL' is forbidden (deepseek-v4-pro is rejected). Default: 'opencode-go/deepseek-v4.1-flash'; backups in SKILL.md."
+if [ "$profile_given" -eq 1 ] && [ -z "$(printf '%s' "$PROFILE" | tr -d '[:space:]')" ]; then
+  die "Profile cannot be empty. Pass a profile name or omit --profile."
 fi
+
+script_dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)
+if [ -n "${DOTAGENTS_MODELS_FILE:-}" ]; then
+  base_models_file=$DOTAGENTS_MODELS_FILE
+elif [ -d "$script_dir/../../.." ]; then
+  base_models_file="$(CDPATH='' cd -P -- "$script_dir/../../.." && pwd -P)/models.json"
+else
+  base_models_file=''
+fi
+xdg_config=${XDG_CONFIG_HOME:-$HOME/.config}
+local_models_file="$xdg_config/dotagents/models.local.json"
+
+to_native_path() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      if [ -n "$1" ] && command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$1"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s' "$1"
+}
+
+resolve_model() {
+  base_arg=$1 local_arg=$2 explicit_arg=$3 given_arg=$4 env_arg=$5 prof_arg=$6 prof_given_arg=$7 env_prof_arg=$8
+  py_check='import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'
+  is_win_posix=0
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      is_win_posix=1
+      py_check='import sys; sys.exit(0 if sys.platform == "win32" and sys.version_info >= (3, 8) else 1)'
+      ;;
+  esac
+  if [ "$is_win_posix" -eq 1 ]; then
+    base_arg=$(to_native_path "$base_arg")
+    local_arg=$(to_native_path "$local_arg")
+  fi
+
+  py_code='import json, os, re, sys
+base_p, local_p, explicit, given, env_m, prof, prof_given, env_prof = sys.argv[1:9]
+def load_obj(p):
+    if not p or not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception as exc:
+        sys.stderr.write(f"ERROR: Invalid JSON in \x27{p}\x27: {exc}\n")
+        sys.exit(1)
+    if not isinstance(data, dict):
+        sys.stderr.write(f"ERROR: Expected a JSON object in \x27{p}\x27.\n")
+        sys.exit(1)
+    return data
+base_d = load_obj(base_p) or {}
+local_d = load_obj(local_p) or {}
+prof_name = ""
+layers = []
+if isinstance(base_d.get("profiles"), dict):
+    base_profs = base_d["profiles"]
+    local_profs = local_d.get("profiles") if isinstance(local_d.get("profiles"), dict) else {}
+    req = prof.strip() if prof_given == "1" else (env_prof.strip() or str(local_d.get("active") or "").strip() or str(base_d.get("active") or "").strip())
+    if req not in base_profs and req not in local_profs:
+        avail = ", ".join(sorted(set(base_profs.keys()) | set(local_profs.keys())))
+        sys.stderr.write(f"ERROR: Unknown model profile \x27{req}\x27 (available: {avail}).\n")
+        sys.exit(1)
+    prof_name = req
+    if isinstance(base_profs.get(req), dict):
+        layers.append(base_profs[req])
+    if isinstance(local_profs.get(req), dict):
+        layers.append(local_profs[req])
+    layers.append(local_d)
+else:
+    if prof_given == "1":
+        sys.stderr.write("ERROR: models.json does not define named \x27profiles\x27.\n")
+        sys.exit(1)
+    layers = [base_d, local_d]
+worker_m = "auto"
+forbidden = []
+for d in layers:
+    w = d.get("worker")
+    if isinstance(w, dict) and "model" in w:
+        worker_m = "" if w["model"] is None else str(w["model"])
+    if "forbidden" in d:
+        forbidden = list(d.get("forbidden") or [])
+if given == "1":
+    eff = explicit.strip()
+elif env_m.strip():
+    eff = env_m.strip()
+else:
+    eff = worker_m.strip()
+if not eff or eff.lower() == "auto":
+    print(f"{prof_name}\tauto")
+    sys.exit(0)
+for pat in forbidden:
+    if pat is None or not str(pat).strip():
+        continue
+    try:
+        if re.search(str(pat), eff, re.IGNORECASE):
+            sys.stderr.write(f"ERROR: Model \x27{eff}\x27 is forbidden (matches \x27{pat}\x27). Update models.json / models.local.json or pass another -m.\n")
+            sys.exit(1)
+    except re.error as exc:
+        sys.stderr.write(f"ERROR: Invalid forbidden regex \x27{pat}\x27: {exc}\n")
+        sys.exit(1)
+print(f"{prof_name}\t{eff}")
+'
+
+  if [ "$is_win_posix" -eq 1 ]; then
+    if command -v py >/dev/null 2>&1 && py -3 -c "$py_check" >/dev/null 2>&1; then
+      py -3 -c "$py_code" "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+      return $?
+    fi
+    for cand in python python3; do
+      if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "$py_check" >/dev/null 2>&1; then
+        "$cand" -c "$py_code" "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+        return $?
+      fi
+    done
+  else
+    for cand in python3 python; do
+      if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "$py_check" >/dev/null 2>&1; then
+        "$cand" -c "$py_code" "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+        return $?
+      fi
+    done
+  fi
+
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+const fs = require("fs");
+const [baseP, localP, explicit, given, envM, prof, profGiven, envProf] = process.argv.slice(1);
+function loadObj(p) {
+  if (!p || !fs.existsSync(p) || !fs.statSync(p).isFile()) return null;
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, ""));
+  } catch (e) {
+    process.stderr.write(`ERROR: Invalid JSON in \x27${p}\x27: ${e.message}\n`);
+    process.exit(1);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    process.stderr.write(`ERROR: Expected a JSON object in \x27${p}\x27.\n`);
+    process.exit(1);
+  }
+  return data;
+}
+const baseD = loadObj(baseP) || {};
+const localD = loadObj(localP) || {};
+let profName = "";
+const layers = [];
+if (baseD.profiles && typeof baseD.profiles === "object" && !Array.isArray(baseD.profiles)) {
+  const baseProfs = baseD.profiles;
+  const localProfs = (localD.profiles && typeof localD.profiles === "object" && !Array.isArray(localD.profiles)) ? localD.profiles : {};
+  const req = profGiven === "1" ? prof.trim() : (envProf.trim() || String(localD.active || "").trim() || String(baseD.active || "").trim());
+  if (!Object.prototype.hasOwnProperty.call(baseProfs, req) && !Object.prototype.hasOwnProperty.call(localProfs, req)) {
+    const avail = Array.from(new Set([...Object.keys(baseProfs), ...Object.keys(localProfs)])).sort().join(", ");
+    process.stderr.write(`ERROR: Unknown model profile \x27${req}\x27 (available: ${avail}).\n`);
+    process.exit(1);
+  }
+  profName = req;
+  if (baseProfs[req] && typeof baseProfs[req] === "object") layers.push(baseProfs[req]);
+  if (localProfs[req] && typeof localProfs[req] === "object") layers.push(localProfs[req]);
+  layers.push(localD);
+} else {
+  if (profGiven === "1") {
+    process.stderr.write("ERROR: models.json does not define named \x27profiles\x27.\n");
+    process.exit(1);
+  }
+  layers.push(baseD, localD);
+}
+let workerM = "auto";
+let forbidden = [];
+for (const d of layers) {
+  if (d.worker && typeof d.worker === "object" && Object.prototype.hasOwnProperty.call(d.worker, "model")) {
+    workerM = d.worker.model == null ? "" : String(d.worker.model);
+  }
+  if (Object.prototype.hasOwnProperty.call(d, "forbidden")) {
+    forbidden = Array.isArray(d.forbidden) ? [...d.forbidden] : [];
+  }
+}
+const eff = given === "1" ? explicit.trim() : (envM.trim() ? envM.trim() : workerM.trim());
+if (!eff || eff.toLowerCase() === "auto") {
+  process.stdout.write(`${profName}\tauto\n`);
+  process.exit(0);
+}
+for (const pat of forbidden) {
+  if (pat == null || !String(pat).trim()) continue;
+  let rx;
+  try {
+    rx = new RegExp(String(pat), "i");
+  } catch (e) {
+    process.stderr.write(`ERROR: Invalid forbidden regex \x27${pat}\x27: ${e.message}\n`);
+    process.exit(1);
+  }
+  if (rx.test(eff)) {
+    process.stderr.write(`ERROR: Model \x27${eff}\x27 is forbidden (matches \x27${pat}\x27). Update models.json / models.local.json or pass another -m.\n`);
+    process.exit(1);
+  }
+}
+process.stdout.write(`${profName}\t${eff}\n`);
+' "$base_arg" "$local_arg" "$explicit_arg" "$given_arg" "$env_arg" "$prof_arg" "$prof_given_arg" "$env_prof_arg"
+    return $?
+  fi
+
+  die "Python 3.8+ or Node.js is required to read models.json."
+}
+
+resolved_pair=$(resolve_model "$base_models_file" "$local_models_file" "$MODEL" "$model_given" "${DOTAGENTS_WORKER_MODEL:-}" "$PROFILE" "$profile_given" "${DOTAGENTS_MODEL_PROFILE:-}") || exit 1
+resolved_profile=${resolved_pair%%	*}
+resolved_model=${resolved_pair#*	}
+is_auto=0
+if [ "$resolved_model" = "auto" ]; then
+  is_auto=1
+fi
+
 if [ "$spec_given" -eq 1 ] && [ "$prompt_given" -eq 1 ]; then die "Provide either --spec-file or --prompt, not both. Use -h for usage."; fi
 if [ "$spec_given" -eq 0 ] && [ "$prompt_given" -eq 0 ]; then die "Provide --spec-file or --prompt. Use -h for usage."; fi
 if [ "$spec_given" -eq 1 ] && [ ! -f "$spec_file" ]; then die "Spec file not found: $spec_file"; fi
 [ -d "$work_dir" ] || die "Working directory not found: $work_dir"
 
-spec_tmp=''
+spec_tmp='' iter_spec_tmp='' iter_log_tmp='' verify_log_tmp='' last_fail_tmp=''
 cleanup() {
-  if [ -n "${spec_tmp:-}" ]; then
-    rm -f -- "$spec_tmp"
-  fi
+  for f in "${spec_tmp:-}" "${iter_spec_tmp:-}" "${iter_log_tmp:-}" "${verify_log_tmp:-}" "${last_fail_tmp:-}"; do
+    if [ -n "$f" ]; then
+      rm -f -- "$f"
+    fi
+  done
 }
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
@@ -68,12 +313,171 @@ grep -q '[^[:space:]]' "$spec_tmp" || die "The spec / prompt is empty."
 spec_bytes=$(wc -c < "$spec_tmp" | tr -d ' ')
 resolved_dir=$(CDPATH='' cd -- "$work_dir" && pwd -P)
 
+if [ "$loop_mode" -eq 1 ]; then
+  current_branch=''
+  if command -v git >/dev/null 2>&1; then
+    current_branch=$(git -C "$resolved_dir" symbolic-ref --short HEAD 2>/dev/null || git -C "$resolved_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  fi
+  if [ "$allow_main" -eq 0 ] && { [ "$current_branch" = "main" ] || [ "$current_branch" = "master" ]; }; then
+    die "Refusing to run --loop on branch '$current_branch'. Switch to a dedicated branch/worktree or pass --allow-main."
+  fi
+fi
+
 if [ "$dry_run" -eq 1 ]; then
-  printf 'Working directory: %s\nModel: %s\nCommand: opencode run -m "%s" --auto --standalone "%s"\nSpec bytes: %s\n' \
-    "$resolved_dir" "$MODEL" "$MODEL" "$STANDALONE_PROMPT" "$spec_bytes"
+  printf 'Working directory: %s\n' "$resolved_dir"
+  if [ -n "$resolved_profile" ]; then
+    printf 'Profile: %s\n' "$resolved_profile"
+  fi
+  if [ "$is_auto" -eq 1 ]; then
+    printf 'Model: auto (opencode default)\nCommand: opencode run --auto --standalone "%s"\n' "$STANDALONE_PROMPT"
+  else
+    printf 'Model: %s\nCommand: opencode run -m "%s" --auto --standalone "%s"\n' \
+      "$resolved_model" "$resolved_model" "$STANDALONE_PROMPT"
+  fi
+  if [ "$loop_mode" -eq 1 ]; then
+    printf 'Loop: enabled (max_iterations=%s, max_failures=%s)\n' "$max_iterations" "$max_failures"
+    if [ -n "$verify_cmd" ]; then
+      printf 'Verify: %s\n' "$verify_cmd"
+    fi
+  fi
+  printf 'Spec bytes: %s\n' "$spec_bytes"
   exit 0
 fi
 
 command -v opencode >/dev/null 2>&1 || die "The 'opencode' command was not found on PATH."
 cd -- "$resolved_dir"
-opencode run -m "$MODEL" --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"
+
+if [ "$loop_mode" -eq 0 ]; then
+  if [ "$is_auto" -eq 1 ]; then
+    opencode run --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"
+  else
+    opencode run -m "$resolved_model" --auto --standalone "$STANDALONE_PROMPT" < "$spec_tmp"
+  fi
+  exit $?
+fi
+
+iter_spec_tmp=$(mktemp "${TMPDIR:-/tmp}/delegate-loop-spec.XXXXXX") || die "Failed to create a temporary file."
+iter_log_tmp=$(mktemp "${TMPDIR:-/tmp}/delegate-loop-out.XXXXXX") || die "Failed to create a temporary file."
+verify_log_tmp=$(mktemp "${TMPDIR:-/tmp}/delegate-loop-ver.XXXXXX") || die "Failed to create a temporary file."
+last_fail_tmp=$(mktemp "${TMPDIR:-/tmp}/delegate-loop-fail.XXXXXX") || die "Failed to create a temporary file."
+: > "$last_fail_tmp"
+
+build_iter_spec() {
+  iter_num=$1
+  {
+    printf '[Autonomous Recursive Loop - Iteration %s / %s]\n' "$iter_num" "$max_iterations"
+    printf 'Complete the goal incrementally with clean, verifiable edits. Never git push, force-reset, or touch secrets/outside workspace.\n'
+    printf 'Update HANDOFF.md with current status and remaining work.\n'
+    printf 'End your final message with exactly one status line:\n'
+    printf '  LOOP_STATUS: DONE              (only when all acceptance criteria are verified)\n'
+    printf '  LOOP_STATUS: CONTINUE          (progress made, more subtasks remain)\n'
+    printf '  LOOP_STATUS: ESCALATE: <why>   (architecture/public-API/DB/security/ambiguity needing Orchestrator/Neon review)\n'
+    if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      printf '\n[Workspace Git State]\n'
+      lg=$(git log -n 5 --oneline 2>/dev/null || true)
+      if [ -n "$lg" ]; then
+        printf 'Recent commits:\n%s\n' "$lg"
+      fi
+      st=$(git status --short 2>/dev/null | head -n 20 || true)
+      printf 'Dirty files:\n%s\n' "${st:-(clean)}"
+    fi
+    if [ -f "HANDOFF.md" ]; then
+      printf '\n[Current HANDOFF.md]\n'
+      head -c 4000 HANDOFF.md
+      printf '\n'
+    fi
+    if [ -s "$last_fail_tmp" ]; then
+      printf '\n[Previous Iteration Failure Output - Fix This First]\n'
+      tail -c 3000 "$last_fail_tmp"
+      printf '\n'
+    fi
+    printf '\n[Goal / Specification]\n'
+    cat -- "$spec_tmp"
+  } > "$iter_spec_tmp"
+}
+
+display_model=$resolved_model
+if [ "$is_auto" -eq 1 ]; then
+  display_model='auto (opencode default)'
+fi
+
+consecutive_failures=0
+iter=1
+while [ "$iter" -le "$max_iterations" ]; do
+  printf '=== Recursive Loop Iteration %s / %s (%s) ===\n' "$iter" "$max_iterations" "$display_model"
+  build_iter_spec "$iter"
+  iter_rc=0
+  if [ "$is_auto" -eq 1 ]; then
+    opencode run --auto --standalone "$STANDALONE_PROMPT" < "$iter_spec_tmp" > "$iter_log_tmp" 2>&1 || iter_rc=$?
+  else
+    opencode run -m "$resolved_model" --auto --standalone "$STANDALONE_PROMPT" < "$iter_spec_tmp" > "$iter_log_tmp" 2>&1 || iter_rc=$?
+  fi
+  cat -- "$iter_log_tmp"
+
+  status_line=$(grep -Ei '^[[:space:]]*LOOP_STATUS:[[:space:]]*(DONE|CONTINUE|ESCALATE)' "$iter_log_tmp" | tail -n 1 | tr -d '\r' || true)
+  loop_status=''
+  escalate_reason=''
+  if [ -n "$status_line" ]; then
+    after_colon=${status_line#*:}
+    trimmed=$(printf '%s' "$after_colon" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    case "$(printf '%s' "$trimmed" | tr '[:lower:]' '[:upper:]')" in
+      DONE*) loop_status='DONE' ;;
+      CONTINUE*) loop_status='CONTINUE' ;;
+      ESCALATE*)
+        loop_status='ESCALATE'
+        case "$trimmed" in
+          *:*) escalate_reason=$(printf '%s' "${trimmed#*:}" | sed 's/^[[:space:]]*//') ;;
+        esac
+        ;;
+    esac
+  fi
+
+  if [ "$loop_status" = "ESCALATE" ]; then
+    printf 'LOOP HARD STOP (ESCALATE for Orchestrator/Neon review): %s\n' "$escalate_reason" >&2
+    exit 2
+  fi
+
+  iter_failed=0
+  if [ "$iter_rc" -ne 0 ]; then
+    iter_failed=1
+    {
+      printf 'Worker exited with code %s.\n' "$iter_rc"
+      cat -- "$iter_log_tmp"
+    } > "$last_fail_tmp"
+  elif [ -n "$verify_cmd" ]; then
+    printf -- '--- Running verify command: %s ---\n' "$verify_cmd"
+    v_rc=0
+    sh -c "$verify_cmd" > "$verify_log_tmp" 2>&1 || v_rc=$?
+    cat -- "$verify_log_tmp"
+    if [ "$v_rc" -ne 0 ]; then
+      iter_failed=1
+      {
+        printf 'Verify command failed (exit %s): %s\n' "$v_rc" "$verify_cmd"
+        cat -- "$verify_log_tmp"
+      } > "$last_fail_tmp"
+    fi
+  fi
+
+  if [ "$iter_failed" -eq 1 ]; then
+    consecutive_failures=$((consecutive_failures + 1))
+    printf 'Iteration %s failed (%s / %s consecutive failures).\n' "$iter" "$consecutive_failures" "$max_failures" >&2
+    if [ "$consecutive_failures" -ge "$max_failures" ]; then
+      printf 'LOOP HARD STOP: reached %s consecutive failures. Review git diff and HANDOFF.md with Orchestrator (Neon).\n' "$max_failures" >&2
+      exit 2
+    fi
+    iter=$((iter + 1))
+    continue
+  fi
+
+  consecutive_failures=0
+  : > "$last_fail_tmp"
+  if [ "$loop_status" = "DONE" ]; then
+    printf '=== Recursive Loop DONE at iteration %s / %s ===\n' "$iter" "$max_iterations"
+    exit 0
+  fi
+
+  iter=$((iter + 1))
+done
+
+printf 'LOOP STOPPED: reached --max-iterations (%s) without DONE. Review git diff and HANDOFF.md with Orchestrator (Neon).\n' "$max_iterations" >&2
+exit 3

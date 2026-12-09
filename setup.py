@@ -138,6 +138,10 @@ def get_opencode_config_path(home: Path) -> Path:
     return get_xdg_config_dir(home) / "opencode" / "opencode.jsonc"
 
 
+def get_dotagents_local_models_path(home: Path) -> Path:
+    return get_xdg_config_dir(home) / "dotagents" / "models.local.json"
+
+
 def to_slash(path) -> str:
     return str(path).replace("\\", "/").rstrip("/")
 
@@ -302,7 +306,9 @@ def read_utf8(path: Path) -> str:
 
 def _target_file_mode(path: Path, existing_mode):
     if path.name.startswith("opencode."):
-        return ((existing_mode & 0o600) or 0o600) if existing_mode is not None else 0o600
+        return (
+            ((existing_mode & 0o600) or 0o600) if existing_mode is not None else 0o600
+        )
     return existing_mode
 
 
@@ -874,9 +880,313 @@ def load_opencode_common_rules(dot_root: Path, rule_dirs: list = None):
     return rules, skipped_non_always_on, ""
 
 
-def _render_gemini_md_block(always_on_rules: list) -> str:
+MODEL_PLACEHOLDER_RE = re.compile(r"\{\{([a-z0-9_.-]+)\}\}")
+
+
+def _is_auto_model(value) -> bool:
+    return (
+        value is None
+        or str(value).strip() == ""
+        or str(value).strip().lower() == "auto"
+    )
+
+
+def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list:
+    if not isinstance(obj, dict):
+        return [f"{label} must be a JSON object"]
+    errs = []
+    for text_key in ("description", "mode_policy"):
+        if (
+            text_key in obj
+            and obj[text_key] is not None
+            and not isinstance(obj[text_key], str)
+        ):
+            errs.append(f"{label} '{text_key}' must be a string")
+    for slot in ("worker", "review", "title"):
+        if require_slots and slot not in obj:
+            errs.append(f"{label} missing '{slot}'")
+            continue
+        if slot not in obj:
+            continue
+        val = obj.get(slot)
+        if not isinstance(val, dict):
+            errs.append(f"{label} '{slot}' must be an object")
+            continue
+        for field in ("provider", "model", "variant"):
+            if (
+                field in val
+                and val[field] is not None
+                and not isinstance(val[field], str)
+            ):
+                errs.append(f"{label} '{slot}.{field}' must be a string or null")
+    for list_key in ("fallbacks", "forbidden"):
+        if require_slots and list_key not in obj:
+            errs.append(f"{label} missing '{list_key}'")
+            continue
+        if list_key not in obj:
+            continue
+        items = obj.get(list_key)
+        if not isinstance(items, list):
+            errs.append(f"{label} '{list_key}' must be a list")
+            continue
+        for idx, item in enumerate(items):
+            if not isinstance(item, str) or not item.strip():
+                errs.append(f"{label} '{list_key}[{idx}]' must be a non-empty string")
+                continue
+            if list_key == "forbidden":
+                try:
+                    re.compile(item)
+                except re.error as exc:
+                    errs.append(
+                        f"{label} 'forbidden[{idx}]' is not a valid regex ({item}): {exc}"
+                    )
+    return errs
+
+
+def _validate_models_document(obj, label: str, is_local: bool = False) -> list:
+    if not isinstance(obj, dict):
+        return [f"{label} must be a JSON object"]
+    errs = []
+    if "active" in obj:
+        if not isinstance(obj["active"], str) or not obj["active"].strip():
+            errs.append(f"{label} 'active' must be a non-empty string")
+    if "profiles" in obj:
+        profiles = obj.get("profiles")
+        if not isinstance(profiles, dict) or (not is_local and not profiles):
+            errs.append(f"{label} 'profiles' must be a non-empty object")
+        else:
+            for pname, pval in profiles.items():
+                if not isinstance(pname, str) or not pname.strip():
+                    errs.append(f"{label} profile name must be a non-empty string")
+                    continue
+                errs.extend(
+                    _validate_models_schema(
+                        pval,
+                        f"{label} profiles.{pname}",
+                        require_slots=(not is_local),
+                    )
+                )
+            if not is_local:
+                active = str(obj.get("active") or "").strip()
+                if not active:
+                    errs.append(f"{label} missing 'active' profile name")
+                elif active not in profiles:
+                    errs.append(
+                        f"{label} active profile '{active}' not found in 'profiles'"
+                    )
+        if is_local:
+            errs.extend(_validate_models_schema(obj, label, require_slots=False))
+        return errs
+    return errs + _validate_models_schema(obj, label, require_slots=(not is_local))
+
+
+def _merge_models_config(base: dict, override: dict) -> dict:
+    merged = copy.deepcopy(base)
+    for text_key in ("description", "mode_policy"):
+        if text_key in override and override[text_key] is not None:
+            merged[text_key] = str(override[text_key])
+    for slot in ("worker", "review", "title"):
+        if slot in override and isinstance(override[slot], dict):
+            cur = (
+                copy.deepcopy(merged.get(slot))
+                if isinstance(merged.get(slot), dict)
+                else {}
+            )
+            cur.update(copy.deepcopy(override[slot]))
+            merged[slot] = cur
+    for list_key in ("fallbacks", "forbidden"):
+        if list_key in override:
+            merged[list_key] = copy.deepcopy(override[list_key])
+    return merged
+
+
+def _resolve_models_document(
+    base_obj: dict, local_obj: dict = None, profile_override: str = None
+):
+    local_obj = local_obj if isinstance(local_obj, dict) else {}
+    if isinstance(base_obj.get("profiles"), dict):
+        profiles = copy.deepcopy(base_obj["profiles"])
+        local_profiles = local_obj.get("profiles")
+        if isinstance(local_profiles, dict):
+            for pname, pval in local_profiles.items():
+                if pname in profiles and isinstance(pval, dict):
+                    profiles[pname] = _merge_models_config(profiles[pname], pval)
+                elif isinstance(pval, dict):
+                    profiles[pname] = copy.deepcopy(pval)
+        req_profile = (
+            str(profile_override).strip()
+            if profile_override is not None and str(profile_override).strip()
+            else (
+                str(local_obj.get("active") or "").strip()
+                or str(base_obj.get("active") or "").strip()
+            )
+        )
+        if req_profile not in profiles:
+            avail = ", ".join(sorted(profiles.keys()))
+            return None, f"Unknown model profile '{req_profile}' (available: {avail})"
+        resolved = _merge_models_config(profiles[req_profile], local_obj)
+        resolved["profile"] = req_profile
+        return resolved, ""
+    if profile_override is not None and str(profile_override).strip():
+        return None, "dotagents/.agents/models.json does not define named 'profiles'"
+    resolved = _merge_models_config(base_obj, local_obj)
+    resolved.setdefault("profile", "default")
+    return resolved, ""
+
+
+def load_dotagents_models(
+    dot_root: Path, home: Path = None, profile_override: str = None
+):
+    base_path = dot_root / ".agents" / "models.json"
+    if not base_path.is_file():
+        return None, f"Missing models manifest: {to_slash(base_path)}"
+    try:
+        base_obj = json.loads(read_utf8(base_path))
+    except Exception as exc:
+        return None, f"Invalid JSON in {to_slash(base_path)}: {exc}"
+    errs = _validate_models_document(
+        base_obj, "dotagents/.agents/models.json", is_local=False
+    )
+    if errs:
+        return None, "; ".join(errs)
+
+    local_obj = None
+    if home is not None:
+        local_path = get_dotagents_local_models_path(home)
+        if local_path.is_file():
+            try:
+                local_obj = json.loads(read_utf8(local_path))
+            except Exception as exc:
+                return None, f"Invalid JSON in {to_slash(local_path)}: {exc}"
+            local_errs = _validate_models_document(
+                local_obj, to_slash(local_path), is_local=True
+            )
+            if local_errs:
+                return None, "; ".join(local_errs)
+    return _resolve_models_document(
+        base_obj, local_obj, profile_override=profile_override
+    )
+
+
+def _save_local_model_profile(home: Path, profile_name: str, check_only: bool):
+    local_path = get_dotagents_local_models_path(home)
+    st = get_json_state(local_path)
+    if st["error"]:
+        return (
+            "Model profile override",
+            str(local_path),
+            "[ERROR]",
+            f"Cannot parse existing JSON: {st['error']}",
+        )
+    desired = copy.deepcopy(st["obj"]) if isinstance(st["obj"], dict) else {}
+    desired["active"] = profile_name
+    return sync_json_object(
+        "Model profile override",
+        local_path,
+        desired,
+        st,
+        check_only,
+        ok_detail=f"active profile already '{profile_name}'",
+        create_detail=f"Set active profile to '{profile_name}'",
+        update_detail=f"Switched active profile to '{profile_name}'",
+    )
+
+
+def _format_model_slot_summary(slot: dict, role: str) -> str:
+    slot = slot if isinstance(slot, dict) else {}
+    model = "" if slot.get("model") is None else str(slot.get("model")).strip()
+    variant = "" if slot.get("variant") is None else str(slot.get("variant")).strip()
+    provider = str(slot.get("provider") or "opencode").strip() or "opencode"
+    if _is_auto_model(model):
+        role_desc = (
+            "optimal fast/cost-effective available coding model"
+            if role == "worker"
+            else "optimal available review model"
+        )
+        var_part = f"; prefer variant `{variant}` when supported" if variant else ""
+        return (
+            f"auto (call `orchestrator_capabilities` and pick the {role_desc} "
+            f"under `{provider}`{var_part})"
+        )
+    var_part = f" (`variant`: `{variant}`)" if variant else ""
+    return f"`{model}`{var_part}"
+
+
+def _render_model_placeholders(text: str, models: dict) -> str:
+    if not isinstance(models, dict):
+        return text
+    worker = models.get("worker") if isinstance(models.get("worker"), dict) else {}
+    review = models.get("review") if isinstance(models.get("review"), dict) else {}
+    title = models.get("title") if isinstance(models.get("title"), dict) else {}
+    fallbacks = [
+        str(m).strip()
+        for m in (
+            models.get("fallbacks") if isinstance(models.get("fallbacks"), list) else []
+        )
+        if m is not None and str(m).strip()
+    ]
+    forbidden = [
+        str(p).strip()
+        for p in (
+            models.get("forbidden") if isinstance(models.get("forbidden"), list) else []
+        )
+        if p is not None and str(p).strip()
+    ]
+    worker_model = (
+        "auto"
+        if _is_auto_model(worker.get("model"))
+        else str(worker.get("model")).strip()
+    )
+    review_model = (
+        "auto"
+        if _is_auto_model(review.get("model"))
+        else str(review.get("model")).strip()
+    )
+    title_model = (
+        "auto"
+        if _is_auto_model(title.get("model"))
+        else str(title.get("model")).strip()
+    )
+    profile_name = str(models.get("profile") or "default").strip() or "default"
+    mode_policy = (
+        str(models.get("mode_policy") or "").strip()
+        or "Balanced delegation between Orchestrator and worker."
+    )
+    values = {
+        "profile": profile_name,
+        "mode.policy": mode_policy,
+        "worker.provider": str(worker.get("provider") or "opencode").strip()
+        or "opencode",
+        "worker.model": worker_model,
+        "worker.variant": str(worker.get("variant") or "").strip(),
+        "worker.summary": _format_model_slot_summary(worker, "worker"),
+        "review.provider": str(review.get("provider") or "opencode").strip()
+        or "opencode",
+        "review.model": review_model,
+        "review.variant": str(review.get("variant") or "").strip(),
+        "review.summary": _format_model_slot_summary(review, "review"),
+        "title.model": title_model,
+        "fallbacks.summary": (
+            ", ".join(f"`{m}`" for m in fallbacks)
+            if fallbacks
+            else "auto (pick next available free/local model via `orchestrator_capabilities`)"
+        ),
+        "forbidden.summary": (
+            ", ".join(f"`{p}`" for p in forbidden) if forbidden else "none"
+        ),
+    }
+
+    def _replace(match):
+        key = match.group(1)
+        return values[key] if key in values else match.group(0)
+
+    return MODEL_PLACEHOLDER_RE.sub(_replace, text)
+
+
+def _render_gemini_md_block(always_on_rules: list, models: dict = None) -> str:
     sections = "\n\n".join(
-        f"<!-- source: {rel} -->\n{body}" for rel, body in always_on_rules
+        f"<!-- source: {rel} -->\n{_render_model_placeholders(body, models)}"
+        for rel, body in always_on_rules
     )
     return (
         f"{GEMINI_MD_START}\n{sections}\n{GEMINI_MD_END}"
@@ -976,6 +1286,7 @@ def _merge_opencode_config(
     common_rules: list,
     home: Path,
     managed_rule_dirs: list = None,
+    models: dict = None,
 ) -> dict:
     managed_prefixes = [f"{dot_slash}/.agents/rules/"] + [
         f"{to_slash(d)}/" for d in (managed_rule_dirs or [])
@@ -1032,6 +1343,28 @@ def _merge_opencode_config(
         defaults.get("agents") if isinstance(defaults.get("agents"), dict) else {}
     ).items():
         agents[k] = copy.deepcopy(v)
+
+    if isinstance(models, dict):
+        worker_model = (models.get("worker") or {}).get("model")
+        if _is_auto_model(worker_model):
+            oc_desired.pop("model", None)
+        else:
+            oc_desired["model"] = str(worker_model).strip()
+        title_model = (models.get("title") or {}).get("model")
+        if _is_auto_model(title_model):
+            if isinstance(agents.get("title"), dict):
+                agents["title"].pop("model", None)
+                if not agents["title"]:
+                    agents.pop("title", None)
+        else:
+            title_cfg = (
+                copy.deepcopy(agents.get("title"))
+                if isinstance(agents.get("title"), dict)
+                else {}
+            )
+            title_cfg["model"] = str(title_model).strip()
+            agents["title"] = title_cfg
+
     oc_desired["agents"] = agents
 
     default_policies = [
@@ -1077,6 +1410,8 @@ def _sync_gemini_targets(
     dot_slash: str,
     rule_dirs: list,
     check_only: bool,
+    models: dict = None,
+    models_err: str = "",
 ):
     gemini_dir = home / ".gemini" / "config"
     gemini_md = home / ".gemini" / "GEMINI.md"
@@ -1111,11 +1446,13 @@ def _sync_gemini_targets(
             existing_md = gemini_md.read_bytes().decode("utf-8-sig")
         except Exception as exc:
             read_md_err = f"Cannot read {gemini_md}: {exc}"
-    if read_md_err:
+    if models_err:
+        rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", models_err))
+    elif read_md_err:
         rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", read_md_err))
     else:
         merged_md, merge_err = _merge_gemini_md(
-            existing_md, _render_gemini_md_block(always_on_rules)
+            existing_md, _render_gemini_md_block(always_on_rules, models)
         )
         if merge_err:
             rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", merge_err))
@@ -1188,6 +1525,8 @@ def _sync_opencode_target(
     dot_slash: str,
     rule_dirs: list,
     check_only: bool,
+    models: dict = None,
+    models_err: str = "",
 ):
     common_rules, skipped_oc_rules, oc_rule_err = load_opencode_common_rules(
         dot_root, rule_dirs
@@ -1197,6 +1536,9 @@ def _sync_opencode_target(
     oc_path = get_opencode_config_path(home)
     if oc_rule_err:
         rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", oc_rule_err))
+        return
+    if models_err:
+        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", models_err))
         return
     if skipped_oc_rules:
         print(
@@ -1252,6 +1594,7 @@ def _sync_opencode_target(
             common_rules,
             home,
             managed_rule_dirs=managed_rule_dirs,
+            models=models,
         )
         rows.append(
             sync_json_object(
@@ -1276,7 +1619,9 @@ def _sync_opencode_target(
         )
 
 
-def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
+def sync_dotagents(
+    home: Path, check_only: bool, skip_claude: bool, profile_override: str = None
+):
     dot_root = REPO_ROOT / "dotagents"
     dot_slash = to_slash(dot_root)
     rows = []
@@ -1290,8 +1635,22 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
     skills_target = dot_root / ".agents" / "skills"
     rule_dirs, rule_dirs_err = load_dotagents_rule_dirs(dot_root)
     rules_arg = rule_dirs if not rule_dirs_err else None
+    models, models_err = load_dotagents_models(
+        dot_root, home, profile_override=profile_override
+    )
+    if profile_override and not models_err:
+        rows.append(_save_local_model_profile(home, models["profile"], check_only))
 
-    _sync_gemini_targets(rows, home, dot_root, dot_slash, rules_arg, check_only)
+    _sync_gemini_targets(
+        rows,
+        home,
+        dot_root,
+        dot_slash,
+        rules_arg,
+        check_only,
+        models=models,
+        models_err=models_err,
+    )
     _sync_hook_config(rows, home, dot_slash, check_only)
 
     rows.append(
@@ -1312,7 +1671,16 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
             )
         )
 
-    _sync_opencode_target(rows, home, dot_root, dot_slash, rules_arg, check_only)
+    _sync_opencode_target(
+        rows,
+        home,
+        dot_root,
+        dot_slash,
+        rules_arg,
+        check_only,
+        models=models,
+        models_err=models_err,
+    )
 
     return all(r[2] != "[ERROR]" for r in rows), rows
 
@@ -1340,6 +1708,8 @@ def _validate_global_gemini(
     always_on_rules: list,
     conditional_entries: list,
     rule_err: str,
+    models: dict = None,
+    models_err: str = "",
 ):
     exp_skills = f"{dot_slash}/.agents/skills"
     gemini_md = home / ".gemini" / "GEMINI.md"
@@ -1354,8 +1724,8 @@ def _validate_global_gemini(
                 not raw_md.startswith(b"\xef\xbb\xbf"), "Global GEMINI.md has no BOM"
             )
             assert_true(b"\r" not in raw_md, "Global GEMINI.md uses LF line endings")
-            if not rule_err:
-                expected_block = _render_gemini_md_block(always_on_rules)
+            if (not rule_err) and (not models_err):
+                expected_block = _render_gemini_md_block(always_on_rules, models)
                 assert_true(
                     expected_block in raw_md.decode("utf-8-sig", errors="replace"),
                     "Global GEMINI.md contains current dotagents always_on block",
@@ -1483,7 +1853,13 @@ def _validate_global_links(home: Path, assert_true, saved_opts: dict):
 
 
 def _validate_global_opencode(
-    home: Path, assert_true, dot_root: Path, dot_slash: str, rule_dirs: list
+    home: Path,
+    assert_true,
+    dot_root: Path,
+    dot_slash: str,
+    rule_dirs: list,
+    models: dict = None,
+    models_err: str = "",
 ):
     cmp_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
     oc_path = get_opencode_config_path(home)
@@ -1582,10 +1958,23 @@ def _validate_global_opencode(
         assert_true(False, "opencode.defaults.json top-level value must be an object")
         return
 
-    assert_true(
-        _json_equal(oc.get("model"), defaults.get("model")),
-        "Global opencode.jsonc 'model' matches defaults",
-    )
+    if isinstance(models, dict) and not models_err:
+        worker_model = (models.get("worker") or {}).get("model")
+        if _is_auto_model(worker_model):
+            assert_true(
+                "model" not in oc,
+                "Global opencode.jsonc omits 'model' when worker.model is auto",
+            )
+        else:
+            assert_true(
+                _json_equal(oc.get("model"), str(worker_model).strip()),
+                "Global opencode.jsonc 'model' matches models.json",
+            )
+    elif "model" in defaults:
+        assert_true(
+            _json_equal(oc.get("model"), defaults.get("model")),
+            "Global opencode.jsonc 'model' matches defaults",
+        )
     assert_true(
         _json_equal(oc.get("formatter"), defaults.get("formatter")),
         "Global opencode.jsonc 'formatter' matches defaults",
@@ -1601,9 +1990,28 @@ def _validate_global_opencode(
     defaults_agents = defaults.get("agents")
     if isinstance(defaults_agents, dict):
         for k, v in defaults_agents.items():
+            if k == "title" and isinstance(models, dict) and not models_err:
+                continue
             assert_true(
                 isinstance(oc_agents, dict) and _json_equal(oc_agents.get(k), v),
                 f"Global opencode.jsonc 'agents.{k}' matches defaults",
+            )
+    if isinstance(models, dict) and not models_err:
+        title_model = (models.get("title") or {}).get("model")
+        actual_title = (
+            ((oc_agents or {}).get("title") or {}).get("model")
+            if isinstance(oc_agents, dict) and isinstance(oc_agents.get("title"), dict)
+            else None
+        )
+        if _is_auto_model(title_model):
+            assert_true(
+                actual_title is None,
+                "Global opencode.jsonc omits 'agents.title.model' when title.model is auto",
+            )
+        else:
+            assert_true(
+                _json_equal(actual_title, str(title_model).strip()),
+                "Global opencode.jsonc 'agents.title.model' matches models.json",
             )
     oc_policies = oc.get("policies")
 
@@ -1655,13 +2063,35 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
         if rule_err
         else "Local rules resolve cleanly",
     )
+    models, models_err = load_dotagents_models(dot_root, home)
+    assert_true(
+        not models_err,
+        f"Model configuration resolves cleanly ({models_err})"
+        if models_err
+        else "Model configuration resolves cleanly",
+    )
 
     _validate_global_gemini(
-        home, assert_true, dot_slash, always_on_rules, conditional_entries, rule_err
+        home,
+        assert_true,
+        dot_slash,
+        always_on_rules,
+        conditional_entries,
+        rule_err,
+        models=models,
+        models_err=models_err,
     )
     _validate_global_hooks(home, assert_true, dot_slash)
     _validate_global_links(home, assert_true, saved_opts)
-    _validate_global_opencode(home, assert_true, dot_root, dot_slash, rules_arg)
+    _validate_global_opencode(
+        home,
+        assert_true,
+        dot_root,
+        dot_slash,
+        rules_arg,
+        models=models,
+        models_err=models_err,
+    )
 
 
 def make_dir_link_module(
@@ -1923,6 +2353,31 @@ def _validate_manifests(dot_root: Path, assert_true, skill_names: list = None):
         except Exception as exc:
             assert_true(False, f"dotagents/.agents/rules.json is valid JSON: {exc}")
 
+    models_path = dot_root / ".agents" / "models.json"
+    assert_true(
+        models_path.is_file(),
+        "Local models manifest exists: dotagents/.agents/models.json",
+    )
+    if models_path.is_file():
+        models_obj, models_err = load_dotagents_models(dot_root)
+        assert_true(
+            not models_err,
+            f"dotagents/.agents/models.json is valid ({models_err})"
+            if models_err
+            else "dotagents/.agents/models.json is valid",
+        )
+        if models_obj is not None:
+            always_on_rules, _cond, r_err = load_dotagents_rules(dot_root)
+            if not r_err:
+                rendered_block = _render_gemini_md_block(always_on_rules, models_obj)
+                unresolved = sorted(set(MODEL_PLACEHOLDER_RE.findall(rendered_block)))
+                assert_true(
+                    not unresolved,
+                    f"Rendered dotagents rules have no unresolved model placeholders ({', '.join(unresolved)})"
+                    if unresolved
+                    else "Rendered dotagents rules have no unresolved model placeholders",
+                )
+
     defaults_path = dot_root / ".agents" / "opencode.defaults.json"
     assert_true(
         defaults_path.is_file(),
@@ -1931,14 +2386,10 @@ def _validate_manifests(dot_root: Path, assert_true, skill_names: list = None):
     if defaults_path.is_file():
         try:
             ddata = json.loads(read_utf8(defaults_path))
-            for k in ("model", "formatter", "tool_output", "agents", "policies"):
+            for k in ("formatter", "tool_output", "policies"):
                 assert_true(
                     k in ddata, f"dotagents/.agents/opencode.defaults.json has '{k}'"
                 )
-            assert_true(
-                bool(((ddata.get("agents") or {}).get("title") or {}).get("model")),
-                "dotagents/.agents/opencode.defaults.json has 'agents.title.model'",
-            )
             policies = ddata.get("policies")
             assert_true(
                 isinstance(policies, list),
@@ -2151,7 +2602,7 @@ def _validate_repo_docs_and_structure(assert_true):
         REPO_ROOT / "README.md", "README.md", 80, assert_true
     )
     if readme_text is not None:
-        known_flags = set(BOOL_FLAGS) | {"--modules"}
+        known_flags = set(BOOL_FLAGS) | {"--modules", "--profile"}
         for flag in dict.fromkeys(
             fm.group(1) for fm in re.finditer(r"\./setup\s+(--[a-z0-9-]+)", readme_text)
         ):
@@ -2602,6 +3053,7 @@ def show_help():
         "  ./setup nvim                     Apply specific module(s) by name",
         "  ./setup dotagents nvim           Apply multiple modules",
         "  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)",
+        "  ./setup --profile <name>         Switch dotagents model profile (deepseek-max, local-max, auto)",
         "  ./setup --check                  Check status without making changes (non-zero on pending/error)",
         "  ./setup --sync-saved             Re-apply the saved module selection without prompts",
         "  ./setup --update                 git pull --ff-only and sync saved modules (-u)",
@@ -2633,6 +3085,7 @@ def print_table(title: str, rows: list):
 
 def _parse_cli_args(argv: list):
     opts = {v: False for v in set(BOOL_FLAGS.values())}
+    opts["profile"] = ""
     raw_tokens, pos_only, i = [], False, 0
     while i < len(argv):
         arg = argv[i]
@@ -2650,6 +3103,18 @@ def _parse_cli_args(argv: list):
             raw_tokens.append(argv[i])
         elif re.match(r"^(--modules|-m|-Modules)=", arg):
             raw_tokens.append(arg.split("=", 1)[1])
+        elif arg in ("--profile", "-Profile"):
+            if i + 1 >= len(argv) or not argv[i + 1].strip():
+                print(f"Missing value for {arg}", file=sys.stderr)
+                return None, None, 1
+            i += 1
+            opts["profile"] = argv[i].strip()
+        elif re.match(r"^(--profile|-Profile)=", arg):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                print(f"Missing value for {arg.split('=', 1)[0]}", file=sys.stderr)
+                return None, None, 1
+            opts["profile"] = val
         elif arg.startswith("-"):
             print(f"Unknown option: {arg}", file=sys.stderr)
             show_help()
@@ -2685,6 +3150,7 @@ def _validate_cli_flags(opts: dict, raw_tokens: list):
             or opts["skip_hook"]
             or opts["no_skip_hook"]
             or opts["allow_worktree"]
+            or bool(opts.get("profile"))
         ):
             print(
                 "Cannot combine --validate with setup/update/check/skip flags or module arguments.",
@@ -2732,6 +3198,8 @@ def _run_update_mode(opts: dict, explicit, raw_tokens: list) -> int:
         )
         if opts[key]
     ]
+    if opts.get("profile"):
+        child_args.extend(["--profile", opts["profile"]])
     if opts["all"]:
         child_args.append("--all")
     elif explicit:
@@ -2851,6 +3319,8 @@ def main(argv: list) -> int:
             for key, flag in CANONICAL_FLAGS.items()
             if key not in {"help", "test"} and opts[key]
         ]
+        if opts.get("profile"):
+            test_conflicts.append("--profile")
         if test_conflicts or raw_tokens:
             print(
                 f"Cannot combine --test with setup flags or module arguments ({', '.join(test_conflicts) or 'module names'}).",
@@ -2919,6 +3389,9 @@ def main(argv: list) -> int:
         else (False if opts["no_skip_hook"] else saved_opts["skip_hook"])
     )
 
+    if opts.get("profile") and explicit is None and not opts["sync_saved"]:
+        explicit = ["dotagents"]
+
     is_full_selection = opts["all"] or (
         explicit is None and not opts["sync_saved"] and not opts["check"]
     )
@@ -2933,7 +3406,17 @@ def main(argv: list) -> int:
     home, all_rows, all_ok, succeeded_modules = get_home_dir(), [], True, []
 
     for mod in selected_modules:
-        ok, rows = MODULE_MAP[mod]["sync"](home, opts["check"], effective_skip_claude)
+        if mod == "dotagents" and opts.get("profile"):
+            ok, rows = sync_dotagents(
+                home,
+                opts["check"],
+                effective_skip_claude,
+                profile_override=opts["profile"],
+            )
+        else:
+            ok, rows = MODULE_MAP[mod]["sync"](
+                home, opts["check"], effective_skip_claude
+            )
         all_rows.extend(rows)
         all_ok = all_ok and ok
         if ok:

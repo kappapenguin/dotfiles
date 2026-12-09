@@ -1,14 +1,8 @@
 {
-  "model": "opencode-go/deepseek-v4.1-flash",
   "formatter": true,
   "tool_output": {
     "max_lines": 500,
     "max_bytes": 20480
-  },
-  "agents": {
-    "title": {
-      "model": "opencode/deepseek-v4.1-flash-free"
-    }
   },
   "policies": [
     {

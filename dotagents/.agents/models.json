@@ -1,0 +1,72 @@
+{
+  "active": "deepseek-max",
+  "profiles": {
+    "deepseek-max": {
+      "description": "Maximize OpenCode Go DeepSeek to minimize Orchestrator (Neon) usage.",
+      "mode_policy": "Maximize worker delegation: handle exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review in worker (`high` variant for hard/review; supports `--loop` unattended recursive runs). Reserve Orchestrator strictly for initial direction/architecture, security/data-loss or subtle core edits, visual/UI `read_file`, milestone final gate, and 2-fail/escalation stops.",
+      "worker": {
+        "provider": "opencode",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "t3:default"
+      },
+      "review": {
+        "provider": "opencode",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "variant": "high"
+      },
+      "title": {
+        "model": "opencode/deepseek-v4.1-flash-free"
+      },
+      "fallbacks": [
+        "opencode/deepseek-v4.1-flash-free",
+        "ollama/hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS",
+        "ollama/gemma4:12b"
+      ],
+      "forbidden": [
+        "deepseek-v4(\\.[0-9]+)*-pro"
+      ]
+    },
+    "local-max": {
+      "description": "Zero-SSD-swap local autonomous mode (Strata Inkling-2-Mini SQ-15 / Ollama Gemma 4 26B A4B) for unattended recursive completion loops with Neon safety gates.",
+      "mode_policy": "Local autonomous recursive loop: serialize GPU concurrency (1 worker at a time; reuse the loaded model for titles; fresh context per iteration so KV stays small with zero SSD swap). Work ONLY on an isolated branch/worktree; never push, force-reset, or touch secrets/prod configs. After each subtask, run verification, commit green checkpoints, and update `HANDOFF.md`. HARD STOP (`LOOP_STATUS: ESCALATE`) for Orchestrator (Neon) review before anything fatal if: (1) 2 consecutive test/edit failures, (2) architecture/public-API/schema/security changes are needed, or (3) requirements are ambiguous.",
+      "worker": {
+        "provider": "opencode",
+        "model": "strata/inkling-2-mini-sq15",
+        "variant": ""
+      },
+      "review": {
+        "provider": "opencode",
+        "model": "strata/inkling-2-mini-sq15",
+        "variant": ""
+      },
+      "title": {
+        "model": "strata/inkling-2-mini-sq15"
+      },
+      "fallbacks": [
+        "strata/qwen4-35b-a3b-compact",
+        "ollama/hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS",
+        "ollama/gemma4:12b"
+      ],
+      "forbidden": []
+    },
+    "auto": {
+      "description": "Subscription-agnostic dynamic selection via orchestrator_capabilities and OpenCode default.",
+      "mode_policy": "Balanced delegation: pick the optimal available worker/review model at runtime via `orchestrator_capabilities`; reserve Orchestrator for architecture, security/core edits, visual QA, final gate, and 2-fail escalation.",
+      "worker": {
+        "provider": "opencode",
+        "model": "auto",
+        "variant": "t3:default"
+      },
+      "review": {
+        "provider": "opencode",
+        "model": "auto",
+        "variant": "high"
+      },
+      "title": {
+        "model": "auto"
+      },
+      "fallbacks": [],
+      "forbidden": []
+    }
+  }
+}

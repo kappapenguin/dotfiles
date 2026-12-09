@@ -47,6 +47,30 @@ def make_defaults(policies=None, model="demo/model"):
     }
 
 
+def make_models(
+    worker_model="demo/worker",
+    review_model="demo/review",
+    title_model="demo/title",
+    fallbacks=None,
+    forbidden=None,
+):
+    return {
+        "worker": {
+            "provider": "opencode",
+            "model": worker_model,
+            "variant": "t3:default",
+        },
+        "review": {
+            "provider": "opencode",
+            "model": review_model,
+            "variant": "high",
+        },
+        "title": {"model": title_model},
+        "fallbacks": list(fallbacks if fallbacks is not None else ["demo/free"]),
+        "forbidden": list(forbidden if forbidden is not None else [r"forbidden-pro"]),
+    }
+
+
 def make_stub_module(name, status="[OK]", detail="detail"):
     return {
         "name": name,
@@ -1269,6 +1293,7 @@ class ManifestPolicyTests(_TempWorkspaceMixin, unittest.TestCase):
             json.dumps({"entries": [{"path": ".agents/rules/common"}]}),
             encoding="utf-8",
         )
+        (agents / "models.json").write_text(json.dumps(make_models()), encoding="utf-8")
         (root / "nvim").mkdir()
         (root / "nvim" / ".markdownlint.json").write_text("{}\n", encoding="utf-8")
         return root, dot
@@ -1404,6 +1429,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
             encoding="utf-8",
         )
         (agents / "skills" / "existing-skill").mkdir(parents=True)
+        (agents / "models.json").write_text(json.dumps(make_models()), encoding="utf-8")
         (agents / "opencode.defaults.json").write_text(
             json.dumps(make_defaults([make_policy(resource="existing-skill")])),
             encoding="utf-8",
@@ -1726,6 +1752,511 @@ class DelegateOpenCodeScriptTests(
         )
         self.assertEqual(3, result.returncode, msg=result.stderr)
 
+    def test_ps1_respects_local_override_env_and_auto_mode(self):
+        cfg_dir = self.make_temp_dir()
+        local_models = cfg_dir / "dotagents" / "models.local.json"
+        local_models.parent.mkdir(parents=True)
+        local_models.write_text(
+            json.dumps(
+                {
+                    "worker": {"model": "custom/local-model"},
+                    "forbidden": ["^blocked/"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(cfg_dir)
+        env.pop("DOTAGENTS_WORKER_MODEL", None)
+
+        local_dry = self._run_ps1("-Prompt", "hello", "-DryRun", env=env)
+        self.assertEqual(0, local_dry.returncode, msg=local_dry.stderr)
+        self.assertIn("Model: custom/local-model", local_dry.stdout)
+
+        # Previous repo-forbidden model is allowed when local override replaces forbidden.
+        allowed = self._run_ps1(
+            "-Prompt",
+            "hello",
+            "-Model",
+            "opencode-go/deepseek-v4.1-pro",
+            "-DryRun",
+            env=env,
+        )
+        self.assertEqual(0, allowed.returncode, msg=allowed.stderr)
+
+        blocked = self._run_ps1(
+            "-Prompt", "hello", "-Model", "blocked/expensive", "-DryRun", env=env
+        )
+        self.assertNotEqual(0, blocked.returncode)
+        self.assertIn("forbidden", blocked.stdout + blocked.stderr)
+
+        auto_dry = self._run_ps1(
+            "-Prompt", "hello", "-Model", "auto", "-DryRun", env=env
+        )
+        self.assertEqual(0, auto_dry.returncode, msg=auto_dry.stderr)
+        self.assertIn("Model: auto (opencode default)", auto_dry.stdout)
+        self.assertNotIn(" -m ", auto_dry.stdout)
+
+        env["DOTAGENTS_WORKER_MODEL"] = "env/override-model"
+        env_dry = self._run_ps1("-Prompt", "hello", "-DryRun", env=env)
+        self.assertEqual(0, env_dry.returncode, msg=env_dry.stderr)
+        self.assertIn("Model: env/override-model", env_dry.stdout)
+
+        env.pop("DOTAGENTS_WORKER_MODEL", None)
+        prof_dry = self._run_ps1(
+            "-Prompt", "hello", "-Profile", "local-max", "-DryRun", env=env
+        )
+        self.assertEqual(0, prof_dry.returncode, msg=prof_dry.stderr)
+        self.assertIn("Profile: local-max", prof_dry.stdout)
+
+        bad_prof = self._run_ps1(
+            "-Prompt", "hello", "-Profile", "nonexistent", "-DryRun", env=env
+        )
+        self.assertNotEqual(0, bad_prof.returncode)
+        self.assertIn("Unknown model profile", bad_prof.stdout + bad_prof.stderr)
+
+    def test_sh_respects_local_override_env_and_auto_mode(self):
+        cfg_dir = self.make_temp_dir()
+        local_models = cfg_dir / "dotagents" / "models.local.json"
+        local_models.parent.mkdir(parents=True)
+        local_models.write_text(
+            json.dumps(
+                {
+                    "worker": {"model": "custom/local-model"},
+                    "forbidden": ["^blocked/"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(cfg_dir)
+        env.pop("DOTAGENTS_WORKER_MODEL", None)
+
+        local_dry = self._run_sh("-p", "hello", "--dry-run", env=env)
+        self.assertEqual(0, local_dry.returncode, msg=local_dry.stderr)
+        self.assertIn("Model: custom/local-model", local_dry.stdout)
+
+        allowed = self._run_sh(
+            "-p", "hello", "-m", "opencode-go/deepseek-v4.1-pro", "--dry-run", env=env
+        )
+        self.assertEqual(0, allowed.returncode, msg=allowed.stderr)
+
+        blocked = self._run_sh(
+            "-p", "hello", "-m", "blocked/expensive", "--dry-run", env=env
+        )
+        self.assertNotEqual(0, blocked.returncode)
+        self.assertIn("forbidden", blocked.stderr)
+
+        auto_dry = self._run_sh("-p", "hello", "-m", "auto", "--dry-run", env=env)
+        self.assertEqual(0, auto_dry.returncode, msg=auto_dry.stderr)
+        self.assertIn("Model: auto (opencode default)", auto_dry.stdout)
+        self.assertNotIn(" -m ", auto_dry.stdout)
+
+        env["DOTAGENTS_WORKER_MODEL"] = "env/override-model"
+        env_dry = self._run_sh("-p", "hello", "--dry-run", env=env)
+        self.assertEqual(0, env_dry.returncode, msg=env_dry.stderr)
+        self.assertIn("Model: env/override-model", env_dry.stdout)
+
+        env.pop("DOTAGENTS_WORKER_MODEL", None)
+        prof_dry = self._run_sh(
+            "-p", "hello", "--profile", "local-max", "--dry-run", env=env
+        )
+        self.assertEqual(0, prof_dry.returncode, msg=prof_dry.stderr)
+        self.assertIn("Profile: local-max", prof_dry.stdout)
+
+        bad_prof = self._run_sh(
+            "-p", "hello", "--profile", "nonexistent", "--dry-run", env=env
+        )
+        self.assertNotEqual(0, bad_prof.returncode)
+        self.assertIn("Unknown model profile", bad_prof.stderr)
+
+    def test_ps1_recursive_loop_continue_done_escalate_and_verify_gate(self):
+        work_dir = self.make_temp_dir()
+        bin_dir = self.make_temp_dir()
+        counter = work_dir / "count.txt"
+        (bin_dir / "opencode.cmd").write_bytes(
+            (
+                "@echo off\r\n"
+                f'if exist "{counter}" (\r\n'
+                "  echo LOOP_STATUS: DONE\r\n"
+                ") else (\r\n"
+                f'  echo 1>"{counter}"\r\n'
+                "  echo LOOP_STATUS: CONTINUE\r\n"
+                ")\r\n"
+                "exit /b 0\r\n"
+            ).encode("utf-8")
+        )
+        env = os.environ.copy()
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+
+        ok_res = self._run_ps1(
+            "-Prompt",
+            "finish task",
+            "-WorkingDirectory",
+            str(work_dir),
+            "-Loop",
+            "-VerifyCommand",
+            "exit 0",
+            "-MaxIterations",
+            "4",
+            env=env,
+        )
+        self.assertEqual(0, ok_res.returncode, msg=ok_res.stdout + ok_res.stderr)
+        self.assertIn("DONE at iteration 2", ok_res.stdout)
+
+        # Verify gate rejects fake DONE and hard-stops after MaxConsecutiveFailures.
+        fail_res = self._run_ps1(
+            "-Prompt",
+            "finish task",
+            "-WorkingDirectory",
+            str(work_dir),
+            "-Loop",
+            "-VerifyCommand",
+            "exit 1",
+            "-MaxIterations",
+            "5",
+            "-MaxConsecutiveFailures",
+            "2",
+            env=env,
+        )
+        self.assertEqual(2, fail_res.returncode, msg=fail_res.stdout + fail_res.stderr)
+        self.assertIn("LOOP HARD STOP", fail_res.stdout + fail_res.stderr)
+
+        # ESCALATE stops immediately with exit 2.
+        (bin_dir / "opencode.cmd").write_bytes(
+            b"@echo off\r\necho LOOP_STATUS: ESCALATE: needs Neon architecture decision\r\nexit /b 0\r\n"
+        )
+        esc_res = self._run_ps1(
+            "-Prompt",
+            "finish task",
+            "-WorkingDirectory",
+            str(work_dir),
+            "-Loop",
+            "-MaxIterations",
+            "5",
+            env=env,
+        )
+        self.assertEqual(2, esc_res.returncode, msg=esc_res.stdout + esc_res.stderr)
+        self.assertIn("ESCALATE", esc_res.stdout + esc_res.stderr)
+
+        # Branch guard rejects main without -AllowMainBranch.
+        main_repo = self.make_temp_dir()
+        subprocess.run(
+            ["git", "init", "-b", "main"],
+            cwd=str(main_repo),
+            check=True,
+            capture_output=True,
+        )
+        blocked = self._run_ps1(
+            "-Prompt",
+            "hello",
+            "-WorkingDirectory",
+            str(main_repo),
+            "-Loop",
+            "-DryRun",
+            env=env,
+        )
+        self.assertEqual(1, blocked.returncode)
+        self.assertIn("AllowMainBranch", blocked.stdout + blocked.stderr)
+
+    def test_sh_recursive_loop_continue_done_escalate_and_verify_gate(self):
+        sh_exe = self.require_sh()
+        work_dir = self.make_temp_dir()
+        bin_dir = self.make_temp_dir()
+        stub = bin_dir / "opencode"
+        stub.write_bytes(
+            b"#!/usr/bin/env sh\n"
+            b"if [ -f count.flag ]; then\n"
+            b"  echo 'LOOP_STATUS: DONE'\n"
+            b"else\n"
+            b"  : > count.flag\n"
+            b"  echo 'LOOP_STATUS: CONTINUE'\n"
+            b"fi\n"
+            b"exit 0\n"
+        )
+        os.chmod(stub, 0o755)
+        posix_bin = self._posix_bin_dir(sh_exe, bin_dir)
+
+        def run_sh_with_bin(*args):
+            return subprocess.run(
+                [
+                    sh_exe,
+                    "-c",
+                    'bin=$1; shift; PATH="$bin:$PATH"; export PATH; exec "$@"',
+                    "sh",
+                    posix_bin,
+                    sh_exe,
+                    str(self.SH),
+                    *args,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+
+        ok_res = run_sh_with_bin(
+            "-p",
+            "finish task",
+            "-d",
+            str(work_dir),
+            "--loop",
+            "--verify",
+            "true",
+            "--max-iterations",
+            "4",
+        )
+        self.assertEqual(0, ok_res.returncode, msg=ok_res.stdout + ok_res.stderr)
+        self.assertIn("DONE at iteration 2", ok_res.stdout)
+
+        fail_res = run_sh_with_bin(
+            "-p",
+            "finish task",
+            "-d",
+            str(work_dir),
+            "--loop",
+            "--verify",
+            "false",
+            "--max-iterations",
+            "5",
+            "--max-failures",
+            "2",
+        )
+        self.assertEqual(2, fail_res.returncode, msg=fail_res.stdout + fail_res.stderr)
+        self.assertIn("LOOP HARD STOP", fail_res.stderr)
+
+        stub.write_bytes(
+            b"#!/usr/bin/env sh\n"
+            b"echo 'LOOP_STATUS: ESCALATE: needs Neon review'\n"
+            b"exit 0\n"
+        )
+        os.chmod(stub, 0o755)
+        esc_res = run_sh_with_bin(
+            "-p",
+            "finish task",
+            "-d",
+            str(work_dir),
+            "--loop",
+            "--max-iterations",
+            "5",
+        )
+        self.assertEqual(2, esc_res.returncode, msg=esc_res.stdout + esc_res.stderr)
+        self.assertIn("ESCALATE", esc_res.stderr)
+
+        main_repo = self.make_temp_dir()
+        subprocess.run(
+            ["git", "init", "-b", "main"],
+            cwd=str(main_repo),
+            check=True,
+            capture_output=True,
+        )
+        blocked = run_sh_with_bin(
+            "-p", "hello", "-d", str(main_repo), "--loop", "--dry-run"
+        )
+        self.assertEqual(1, blocked.returncode)
+        self.assertIn("--allow-main", blocked.stderr)
+
+
+class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _workspace(self, models_obj=None):
+        root = self.make_temp_dir()
+        agents = root / "dotagents" / ".agents"
+        (agents / "rules" / "common").mkdir(parents=True)
+        (agents / "rules" / "commander").mkdir(parents=True)
+        (agents / "skills" / "existing-skill").mkdir(parents=True)
+        (agents / "rules.json").write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {"path": ".agents/rules/common"},
+                        {"path": ".agents/rules/commander"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (agents / "rules" / "common" / "env.md").write_text(
+            "---\ntrigger: always_on\n---\n\n- Reply in Japanese.\n",
+            encoding="utf-8",
+        )
+        (agents / "rules" / "commander" / "opencode-delegation.md").write_text(
+            "---\ntrigger: always_on\n---\n\n"
+            "- Worker: {{worker.summary}}\n"
+            "- Review: {{review.summary}}\n"
+            "- Backups: {{fallbacks.summary}}\n"
+            "- Forbidden: {{forbidden.summary}}\n"
+            "- Provider: {{worker.provider}}\n",
+            encoding="utf-8",
+        )
+        (agents / "models.json").write_text(
+            json.dumps(models_obj if models_obj is not None else make_models()),
+            encoding="utf-8",
+        )
+        (agents / "opencode.defaults.json").write_text(
+            json.dumps(
+                {
+                    "formatter": True,
+                    "tool_output": {"max_lines": 10},
+                    "policies": [make_policy(resource="existing-skill")],
+                }
+            ),
+            encoding="utf-8",
+        )
+        home = root / "home"
+        home.mkdir()
+        self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
+        return root, home
+
+    def test_local_models_override_and_auto_mode_sync_and_validate(self):
+        root, home = self._workspace()
+        local_models = home / ".config" / "dotagents" / "models.local.json"
+        local_models.parent.mkdir(parents=True)
+        local_models.write_text(
+            json.dumps(
+                {
+                    "worker": {"model": "auto"},
+                    "review": {"model": "anthropic/claude-sonnet-5-5"},
+                    "title": {"model": "auto"},
+                    "fallbacks": [],
+                    "forbidden": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
+            stack.enter_context(
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                ok, rows = SETUP.sync_dotagents(
+                    home, check_only=False, skip_claude=True
+                )
+            self.assertTrue(ok, msg=rows)
+            failures = []
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            SETUP.validate_global_dotagents(
+                home,
+                lambda cond, msg: failures.append(msg) if not cond else None,
+                {"skip_claude": True},
+            )
+            self.assertEqual([], failures)
+
+        oc = json.loads(
+            (home / ".config" / "opencode" / "opencode.jsonc").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertNotIn("model", oc)
+        self.assertEqual({}, oc["agents"])
+
+        gemini_md = (home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+        self.assertNotIn("{{", gemini_md)
+        self.assertIn("orchestrator_capabilities", gemini_md)
+        self.assertIn("`anthropic/claude-sonnet-5-5` (`variant`: `high`)", gemini_md)
+        self.assertIn("- Forbidden: none", gemini_md)
+
+    def test_invalid_forbidden_regex_fails_models_load(self):
+        root, home = self._workspace(make_models(forbidden=["[unclosed"]))
+        models, err = SETUP.load_dotagents_models(root / "dotagents", home)
+        self.assertIsNone(models)
+        self.assertIn("not a valid regex", err)
+
+    def test_profiled_models_switch_persists_local_override_and_validates(self):
+        profiled = {
+            "active": "deepseek-max",
+            "profiles": {
+                "deepseek-max": {
+                    **make_models(
+                        worker_model="opencode-go/deepseek-v4.1-flash",
+                        review_model="opencode-go/deepseek-v4.1-flash",
+                        title_model="opencode/deepseek-v4.1-flash-free",
+                    ),
+                    "mode_policy": "DeepSeek max policy.",
+                },
+                "local-max": {
+                    **make_models(
+                        worker_model="strata/inkling-2-mini-sq15",
+                        review_model="strata/inkling-2-mini-sq15",
+                        title_model="strata/inkling-2-mini-sq15",
+                        forbidden=[],
+                    ),
+                    "mode_policy": "Local autonomous zero-swap policy.",
+                },
+            },
+        }
+        root, home = self._workspace(profiled)
+        (
+            root
+            / "dotagents"
+            / ".agents"
+            / "rules"
+            / "commander"
+            / "opencode-delegation.md"
+        ).write_text(
+            "---\ntrigger: always_on\n---\n\n"
+            "- Active: `{{profile}}` — {{mode.policy}}\n"
+            "- Worker: {{worker.summary}}\n",
+            encoding="utf-8",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
+            stack.enter_context(
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
+            )
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            ok, rows = SETUP.sync_dotagents(
+                home,
+                check_only=False,
+                skip_claude=True,
+                profile_override="local-max",
+            )
+            self.assertTrue(ok, msg=rows)
+            failures = []
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            SETUP.validate_global_dotagents(
+                home,
+                lambda cond, msg: failures.append(msg) if not cond else None,
+                {"skip_claude": True},
+            )
+            self.assertEqual([], failures)
+
+        local_cfg = json.loads(
+            (home / ".config" / "dotagents" / "models.local.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual("local-max", local_cfg["active"])
+        oc = json.loads(
+            (home / ".config" / "opencode" / "opencode.jsonc").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual("strata/inkling-2-mini-sq15", oc["model"])
+        self.assertEqual("strata/inkling-2-mini-sq15", oc["agents"]["title"]["model"])
+        gemini_md = (home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+        self.assertIn("`local-max` — Local autonomous zero-swap policy.", gemini_md)
+
+    def test_cli_profile_flag_validation_and_unknown_profile(self):
+        opts, tokens, err = SETUP._parse_cli_args(["--profile", "local-max"])
+        self.assertIsNone(err)
+        self.assertEqual("local-max", opts["profile"])
+        self.assertEqual([], tokens)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                1,
+                SETUP._validate_cli_flags(
+                    {**opts, "validate": True},
+                    [],
+                ),
+            )
+        models, load_err = SETUP.load_dotagents_models(
+            REPO_ROOT / "dotagents", profile_override="no-such-profile"
+        )
+        self.assertIsNone(models)
+        self.assertIn("Unknown model profile", load_err)
+
 
 class GitHooksScriptTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):
     def test_skip_hook_env_exits_cleanly(self):
@@ -1980,7 +2511,9 @@ class PythonAstHygieneTests(_TempWorkspaceMixin, unittest.TestCase):
         )
 
     def test_parenthesized_with_is_rejected(self):
-        src = "import contextlib\n\nwith (\n    contextlib.nullcontext(),\n):\n    pass\n"
+        src = (
+            "import contextlib\n\nwith (\n    contextlib.nullcontext(),\n):\n    pass\n"
+        )
         root = self.make_temp_dir()
         target = root / "paren.py"
         target.write_text(src, encoding="utf-8")
