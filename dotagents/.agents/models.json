@@ -36,7 +36,7 @@
     "local-max": {
       "description": "Zero-SSD-swap local autonomous mode (start-only audit).",
       "audit": "start-only",
-      "mode_policy": "1 GPU task at a time; reuse loaded model for titles; fresh per-iteration context (zero SSD swap); isolated branch/worktree, green checkpoints, `HANDOFF.md`.",
+      "mode_policy": "1 GPU task at a time; reuse loaded model for titles; fresh per-iteration context (zero SSD swap); isolated branch/worktree; green checkpoints; `HANDOFF.md`. Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, image/UI `read_file`, final gate, blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, docs, 1st-pass review.",
       "worker": {
         "provider": "opencode",
         "model": "strata/inkling-2-mini-sq-15",
