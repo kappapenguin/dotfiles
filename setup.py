@@ -5,12 +5,10 @@ import ast
 import copy
 import datetime
 import errno
-import fnmatch
 import io
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -29,10 +27,11 @@ REPO_ROOT = Path(__file__).resolve().parent
 STATE_FILE = REPO_ROOT / ".dotfiles-state.json"
 
 VALID_TRIGGERS = {"always_on", "glob", "model_decision", "manual"}
-GEMINI_MD_START = (
-    "<!-- dotagents:start (managed by dotfiles/setup.py; do not edit inside) -->"
+GENERATED_MODE_REL = Path("dotagents") / "generated" / "opencode-mode.md"
+RETIRED_POLICIES = (
+    ("skill.use", "delegate-opencode"),
+    ("skill.use", "review-batch"),
 )
-GEMINI_MD_END = "<!-- dotagents:end -->"
 
 JSONC_COMMENT_RE = re.compile(
     r'("(?:\\.|[^"\\])*")|(?://[^\r\n]*|/\*.*?\*/)', re.DOTALL
@@ -42,13 +41,11 @@ FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", re.DOTA
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 NEG_TRIGGER_RE = re.compile(r"(?i)\b(don't|do not|never)\s+use\b")
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-RULE_PATH_RE = re.compile(r"(?:^|/)\.agents/rules/(?:common|commander)/[^/]+\.md$")
-GEMINI_RULE_OR_SKILL_RE = re.compile(
-    r"(?:^|/)\.agents/(?:skills|rules/(?:common|commander))/?$"
-)
 README_SKILL_ROW_RE = re.compile(r"(?m)^\|\s*`([a-z0-9]+(?:-[a-z0-9]+)*)`\s*\|")
-COMMON_FORBIDDEN_RE = re.compile(
-    r"(delegate_task|opencode-delegation|providerInstanceId)"
+GENERIC_FORBIDDEN_RE = re.compile(
+    r"(?i)(T3 Code|Antigravity|OpenCode|delegate_task|orchestrator_capabilities"
+    r"|providerInstanceId|t3_thread_|GEMINI\.md|opencode\.jsonc|session-start\.mjs"
+    r"|delegate-opencode|review-batch|\.gemini\b|\.claude\b)"
 )
 PORTABILITY_PATH_RE = re.compile(
     # Split literals so this pattern does not flag its own source text.
@@ -136,6 +133,10 @@ def get_nvim_link_path(home: Path):
 
 def get_opencode_config_path(home: Path) -> Path:
     return get_xdg_config_dir(home) / "opencode" / "opencode.jsonc"
+
+
+def get_generated_mode_path(home: Path) -> Path:
+    return get_xdg_config_dir(home) / GENERATED_MODE_REL
 
 
 def get_dotagents_local_models_path(home: Path) -> Path:
@@ -570,15 +571,6 @@ def sync_text_file(
     )
 
 
-def _sorted_md_files(directory: Path) -> list:
-    if not directory.is_dir():
-        return []
-    return sorted(
-        [p for p in directory.iterdir() if p.is_file() and p.suffix == ".md"],
-        key=lambda p: p.name,
-    )
-
-
 # --- Cross-platform link / junction helpers ---
 
 
@@ -789,98 +781,53 @@ def strip_frontmatter(text: str) -> str:
     return FRONTMATTER_RE.sub("", text.replace("\r\n", "\n"), count=1).strip()
 
 
-def load_dotagents_rule_dirs(dot_root: Path):
-    rules_json = dot_root / ".agents" / "rules.json"
-    if not rules_json.is_file():
-        return [], f"Missing {rules_json}"
-    try:
-        data = json.loads(read_utf8(rules_json))
-        entries = data.get("entries") if isinstance(data, dict) else None
-        if not isinstance(entries, list) or not entries:
-            return [], f"Invalid or empty entries in {rules_json}"
-        dirs = []
-        for ent in entries:
-            ep = (
-                str((ent or {}).get("path", "")).strip()
-                if isinstance(ent, dict)
-                else ""
-            )
-            if not ep:
-                return [], f"Empty entry path in {rules_json}"
-            abs_ent = Path(ep) if os.path.isabs(ep) else (dot_root / ep)
-            if not is_subpath(abs_ent, dot_root):
-                return [], f"Rule directory '{ep}' escapes dotagents"
-            if not abs_ent.is_dir():
-                return [], f"Rule directory '{ep}' does not exist"
-            dirs.append(to_slash(abs_ent))
-        return dirs, ""
-    except Exception as exc:
-        return [], f"Cannot parse {rules_json}: {exc}"
+def load_dotagents_rule_files(dot_root: Path):
+    rules_root = dot_root / ".agents" / "rules"
+    if not rules_root.is_dir():
+        return [], f"Missing rule directory: {to_slash(rules_root)}"
+    files = sorted((p for p in rules_root.rglob("*.md") if p.is_file()), key=to_slash)
+    if not files:
+        return [], f"No rule files under {to_slash(rules_root)}"
+    return files, ""
 
 
-def load_dotagents_rules(dot_root: Path, rule_dirs: list = None):
-    if rule_dirs is None:
-        rule_dirs, err = load_dotagents_rule_dirs(dot_root)
-        if err:
-            return [], [], err
+def _load_rule_entries(dot_root: Path):
+    files, err = load_dotagents_rule_files(dot_root)
+    if err:
+        return [], [], err
     agents_dir = dot_root / ".agents"
-    always_on_rules, conditional_entries = [], []
-    for dir_slash in rule_dirs:
-        rdir = Path(dir_slash)
-        cond_files = []
-        for rfile in _sorted_md_files(rdir):
-            try:
-                rtext = read_utf8(rfile)
-            except (OSError, UnicodeDecodeError) as exc:
-                return [], [], f"Cannot read {to_slash(rfile)}: {exc}"
-            fm = parse_frontmatter(rtext)
-            if fm is None:
-                return [], [], f"Missing YAML frontmatter in {to_slash(rfile)}"
-            trigger = get_frontmatter_value(fm, "trigger")
-            if trigger not in VALID_TRIGGERS:
-                return [], [], f"Invalid trigger '{trigger}' in {to_slash(rfile)}"
-            if trigger == "always_on":
-                rel_base = agents_dir if is_subpath(rfile, agents_dir) else dot_root
-                rel_label = to_slash(rfile.relative_to(rel_base))
-                body = strip_frontmatter(rtext)
-                if body:
-                    always_on_rules.append((rel_label, body))
-            else:
-                cond_files.append(rfile.name)
-        if cond_files:
-            conditional_entries.append({"path": dir_slash, "include_only": cond_files})
-    return always_on_rules, conditional_entries, ""
+    always_on, skipped = [], []
+    for rfile in files:
+        try:
+            rtext = read_utf8(rfile)
+        except (OSError, UnicodeDecodeError) as exc:
+            return [], [], f"Cannot read {to_slash(rfile)}: {exc}"
+        fm = parse_frontmatter(rtext)
+        if fm is None:
+            return [], [], f"Missing YAML frontmatter in {to_slash(rfile)}"
+        trigger = get_frontmatter_value(fm, "trigger")
+        if trigger not in VALID_TRIGGERS:
+            return [], [], f"Invalid trigger '{trigger}' in {to_slash(rfile)}"
+        if trigger == "always_on":
+            rel_label = to_slash(rfile.relative_to(agents_dir))
+            body = strip_frontmatter(rtext)
+            if body:
+                always_on.append((rel_label, body, to_slash(rfile)))
+        else:
+            skipped.append(to_slash(rfile))
+    return always_on, skipped, ""
 
 
-def _is_commander_rule_dir(dir_slash: str) -> bool:
-    norm = to_slash(dir_slash).lower()
-    return norm.endswith("/rules/commander") or "/rules/commander/" in norm
+def load_dotagents_rules(dot_root: Path):
+    """Return (always_on [(rel, body, path)], skipped_paths, error)."""
+    return _load_rule_entries(dot_root)
 
 
-def load_opencode_common_rules(dot_root: Path, rule_dirs: list = None):
-    if rule_dirs is None:
-        rule_dirs, err = load_dotagents_rule_dirs(dot_root)
-        if err:
-            return [], [], err
-    rules, skipped_non_always_on = [], []
-    for dir_slash in rule_dirs:
-        if _is_commander_rule_dir(dir_slash):
-            continue
-        rdir = Path(dir_slash)
-        for rfile in _sorted_md_files(rdir):
-            try:
-                rtext = read_utf8(rfile)
-            except (OSError, UnicodeDecodeError) as exc:
-                return [], [], f"Cannot read {to_slash(rfile)}: {exc}"
-            fm = parse_frontmatter(rtext)
-            if fm is not None and get_frontmatter_value(fm, "trigger") == "always_on":
-                rules.append(to_slash(rfile))
-            else:
-                skipped_non_always_on.append(to_slash(rfile))
-    return rules, skipped_non_always_on, ""
-
-
-MODEL_PLACEHOLDER_RE = re.compile(r"\{\{([a-z0-9_.-]+)\}\}")
+def load_opencode_rule_paths(dot_root: Path):
+    entries, skipped, err = _load_rule_entries(dot_root)
+    if err:
+        return [], [], err
+    return [path for _rel, _body, path in entries], skipped, ""
 
 
 def _is_auto_model(value) -> bool:
@@ -1182,236 +1129,90 @@ def _save_local_model_profile(home: Path, profile_name: str, check_only: bool):
     )
 
 
-def _format_model_slot_summary(slot: dict, role: str) -> str:
-    slot = slot if isinstance(slot, dict) else {}
+def _format_model_slot_summary(slot, role: str = "worker") -> str:
+    if not isinstance(slot, dict) or not slot:
+        return "none"
     model = "" if slot.get("model") is None else str(slot.get("model")).strip()
     variant = "" if slot.get("variant") is None else str(slot.get("variant")).strip()
-    provider = str(slot.get("provider") or "opencode").strip() or "opencode"
+    provider = str(slot.get("provider") or "").strip()
     if _is_auto_model(model):
         role_desc = (
-            "optimal fast/cost-effective available coding model"
+            "best available coding model"
             if role == "worker"
-            else "optimal available review model"
+            else "best available review model"
         )
-        var_part = f"; prefer variant `{variant}` when supported" if variant else ""
-        return (
-            f"auto (call `orchestrator_capabilities` and pick the {role_desc} "
-            f"under `{provider}`{var_part})"
-        )
-    var_part = f" (`variant`: `{variant}`)" if variant else ""
-    return f"`{model}`{var_part}"
+        text = f"auto (resolve the {role_desc} at runtime)"
+    else:
+        text = f"`{model}`"
+    extras = []
+    if provider:
+        extras.append(f"provider `{provider}`")
+    if variant:
+        extras.append(f"variant `{variant}`")
+    return f"{text} ({', '.join(extras)})" if extras else text
 
 
-def _render_model_placeholders(text: str, models: dict) -> str:
-    if not isinstance(models, dict):
-        return text
-    worker = models.get("worker") if isinstance(models.get("worker"), dict) else {}
-    review = models.get("review") if isinstance(models.get("review"), dict) else {}
-    title = models.get("title") if isinstance(models.get("title"), dict) else {}
-    executor = (
-        models.get("executor") if isinstance(models.get("executor"), dict) else None
+def _build_opencode_mode_text(models) -> str:
+    models = models if isinstance(models, dict) else {}
+    profile = str(models.get("profile") or "default").strip() or "default"
+    audit = str(models.get("audit") or "full").strip() or "full"
+    policy = (
+        str(models.get("mode_policy") or "").strip()
+        or "Balanced delegation between orchestrator and worker."
     )
     fallbacks = [
         str(m).strip()
-        for m in (
-            models.get("fallbacks") if isinstance(models.get("fallbacks"), list) else []
-        )
+        for m in (models.get("fallbacks") or [])
         if m is not None and str(m).strip()
     ]
     forbidden = [
         str(p).strip()
-        for p in (
-            models.get("forbidden") if isinstance(models.get("forbidden"), list) else []
-        )
+        for p in (models.get("forbidden") or [])
         if p is not None and str(p).strip()
     ]
-    worker_model = (
-        "auto"
-        if _is_auto_model(worker.get("model"))
-        else str(worker.get("model")).strip()
-    )
-    review_model = (
-        "auto"
-        if _is_auto_model(review.get("model"))
-        else str(review.get("model")).strip()
-    )
-    title_model = (
-        "auto"
-        if _is_auto_model(title.get("model"))
-        else str(title.get("model")).strip()
-    )
-    profile_name = str(models.get("profile") or "default").strip() or "default"
-    audit_mode = str(models.get("audit") or "full").strip() or "full"
-    audit_map = {
-        "full": "Full Orchestrator gate (start plan, core/security edits, and final verification).",
-        "start-only": "Start-only Orchestrator audit (verify goal, criteria, verify cmd, and branch/worktree ONCE at launch; return only on `LOOP_STATUS: ESCALATE` / 2 consecutive failures / visual `read_file` / user request).",
-        "none": "No routine Orchestrator audit (escalate only on fatal blockers or 2 consecutive failures).",
-    }
-    audit_summary = audit_map.get(audit_mode, audit_map["full"])
     rt = models.get("runtime") if isinstance(models.get("runtime"), dict) else {}
     rt_url = str(rt.get("health_url") or "").strip()
     rt_cmd = str(rt.get("start_cmd") or "").strip()
-    runtime_summary = (
-        f"if `{rt_url}` is down, auto-start via `{rt_cmd}`"
-        if (rt_url and rt_cmd)
-        else (
-            f"auto-start via `{rt_cmd}`" if rt_cmd else "none (cloud/managed provider)"
-        )
-    )
-    mode_policy = (
-        str(models.get("mode_policy") or "").strip()
-        or "Balanced delegation between Orchestrator and worker."
-    )
-    executor_summary = (
-        f"{_format_model_slot_summary(executor, 'worker')} (Tier-2 leaf; 1-hop max, serialized GPU)"
-        if executor is not None
-        else "none (single-tier direct execution)"
-    )
-    values = {
-        "profile": profile_name,
-        "audit": audit_mode,
-        "audit.summary": audit_summary,
-        "runtime.summary": runtime_summary,
-        "executor.summary": executor_summary,
-        "mode.policy": mode_policy,
-        "worker.provider": str(worker.get("provider") or "opencode").strip()
-        or "opencode",
-        "worker.model": worker_model,
-        "worker.variant": str(worker.get("variant") or "").strip(),
-        "worker.summary": _format_model_slot_summary(worker, "worker"),
-        "review.provider": str(review.get("provider") or "opencode").strip()
-        or "opencode",
-        "review.model": review_model,
-        "review.variant": str(review.get("variant") or "").strip(),
-        "review.summary": _format_model_slot_summary(review, "review"),
-        "title.model": title_model,
-        "fallbacks.summary": (
-            ", ".join(f"`{m}`" for m in fallbacks)
-            if fallbacks
-            else "auto (pick next available free/local model via `orchestrator_capabilities`)"
-        ),
-        "forbidden.summary": (
-            ", ".join(f"`{p}`" for p in forbidden) if forbidden else "none"
-        ),
-    }
-
-    def _replace(match):
-        key = match.group(1)
-        return values[key] if key in values else match.group(0)
-
-    return MODEL_PLACEHOLDER_RE.sub(_replace, text)
-
-
-def _render_gemini_md_block(always_on_rules: list, models: dict = None) -> str:
-    sections = "\n\n".join(
-        f"<!-- source: {rel} -->\n{_render_model_placeholders(body, models)}"
-        for rel, body in always_on_rules
-    )
-    return (
-        f"{GEMINI_MD_START}\n{sections}\n{GEMINI_MD_END}"
-        if sections
-        else f"{GEMINI_MD_START}\n{GEMINI_MD_END}"
-    )
-
-
-def _merge_gemini_md(existing_text, block: str):
-    if existing_text is None:
-        return block + "\n", ""
-    norm = existing_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    if not norm.strip():
-        return block + "\n", ""
-    start_count = norm.count(GEMINI_MD_START)
-    end_count = norm.count(GEMINI_MD_END)
-    if start_count > 1 or end_count > 1 or start_count != end_count:
-        return "", "Malformed dotagents managed block markers in GEMINI.md"
-    if start_count == 1:
-        start_idx = norm.index(GEMINI_MD_START)
-        end_idx = norm.index(GEMINI_MD_END)
-        if end_idx < start_idx:
-            return "", "Malformed dotagents managed block markers in GEMINI.md"
-        merged = norm[:start_idx] + block + norm[end_idx + len(GEMINI_MD_END) :]
-        return (merged if merged.endswith("\n") else merged + "\n"), ""
-    return norm.rstrip() + "\n\n" + block + "\n", ""
-
-
-def _merge_gemini_entries(
-    existing_obj, desired_paths: list, dot_slash: str, home: Path = None
-) -> dict:
-    base = copy.deepcopy(existing_obj) if isinstance(existing_obj, dict) else {}
-    existing_entries = (
-        base.get("entries") if isinstance(base.get("entries"), list) else []
-    )
-    key_fn = (lambda p: to_slash(p).lower()) if IS_WINDOWS else to_slash
-    managed_prefix = key_fn(dot_slash) + "/.agents/"
-
-    desired_specs = []
-    for item in desired_paths:
-        if isinstance(item, dict):
-            spec = copy.deepcopy(item)
-            spec["path"] = to_slash(spec.get("path", ""))
-        else:
-            spec = {"path": to_slash(item)}
-        if spec["path"]:
-            desired_specs.append(spec)
-    desired_keys = {key_fn(spec["path"]) for spec in desired_specs}
-
-    kept, seen = [], set()
-    existing_by_key = {}
-    for entry in existing_entries:
-        if (
-            not isinstance(entry, dict)
-            or "path" not in entry
-            or entry.get("path") is None
-        ):
-            kept.append(copy.deepcopy(entry))
-            continue
-        raw_p = str(entry.get("path", "")).strip()
-        if not raw_p:
-            continue
-        norm_p = to_slash(raw_p)
-        np = key_fn(norm_p)
-        if np in desired_keys:
-            if np not in existing_by_key:
-                existing_by_key[np] = copy.deepcopy(entry)
-            continue
-        if np.startswith(managed_prefix):
-            continue
-        if GEMINI_RULE_OR_SKILL_RE.search(norm_p):
-            if (
-                raw_p.startswith(("~/", "~\\")) or os.path.isabs(raw_p)
-            ) and not resolve_user_path(raw_p, home).exists():
-                continue
-        if np not in seen:
-            kept.append(copy.deepcopy(entry))
-            seen.add(np)
-
-    for spec in desired_specs:
-        np = key_fn(spec["path"])
-        if np not in seen:
-            ent = copy.deepcopy(existing_by_key.get(np, {}))
-            for k, v in spec.items():
-                ent[k] = copy.deepcopy(v)
-            kept.append(ent)
-            seen.add(np)
-
-    base["entries"] = kept
-    return base
+    if rt_url and rt_cmd:
+        runtime = f"if `{rt_url}` is down, run `{rt_cmd}`"
+    elif rt_cmd:
+        runtime = f"run `{rt_cmd}` before local work"
+    else:
+        runtime = "none (cloud or managed provider)"
+    lines = [
+        "# Generated agent mode (OpenCode / T3 Code)",
+        "",
+        "<!-- Generated by dotfiles/setup.py from dotagents/.agents/models.json. Do not edit. -->",
+        "",
+        f"- **Profile**: `{profile}` (audit: `{audit}`)",
+        f"- **Mode policy**: {policy}",
+        f"- **Worker slot**: {_format_model_slot_summary(models.get('worker'), 'worker')}",
+        f"- **Review slot**: {_format_model_slot_summary(models.get('review'), 'review')}",
+        f"- **Executor slot**: {_format_model_slot_summary(models.get('executor'), 'worker')}",
+        f"- **Fallbacks**: {', '.join(f'`{m}`' for m in fallbacks) if fallbacks else 'none'}",
+        f"- **Forbidden**: {', '.join(f'`{p}`' for p in forbidden) if forbidden else 'none'}",
+        f"- **Local runtime**: {runtime}",
+        "",
+        "## Routing",
+        "",
+        "- Parent agents delegate exploration, settled implementation, and 1st-pass review to the worker/review slots, and use the executor slot for at most one serialized hop.",
+        "- Leaf or child agents must not delegate again; finish only the assigned task.",
+        "- When a local runtime is configured, start it before local work if its health URL is down.",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def _merge_opencode_config(
     oc_desired: dict,
     defaults: dict,
-    dot_slash: str,
-    common_rules: list,
-    home: Path,
-    managed_rule_dirs: list = None,
+    desired_instructions: list,
+    managed_roots: list,
+    home: Path = None,
     models: dict = None,
 ) -> dict:
-    managed_prefixes = [f"{dot_slash}/.agents/rules/"] + [
-        f"{to_slash(d)}/" for d in (managed_rule_dirs or [])
-    ]
     key_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
-    common_basenames = {key_fn(Path(rp).name) for rp in common_rules}
+    managed_prefixes = [to_slash(r).lower().rstrip("/") + "/" for r in managed_roots]
     instructions, seen = [], set()
     for entry in (
         oc_desired.get("instructions")
@@ -1422,36 +1223,39 @@ def _merge_opencode_config(
             continue
         entry_text = str(entry)
         norm = entry_text.replace("\\", "/")
-        norm_low = norm.lower()
-        if any(norm_low.startswith(pfx.lower()) for pfx in managed_prefixes):
-            continue
-        if (not re.match(r"^https?://", norm)) and RULE_PATH_RE.search(norm):
-            if "/rules/commander/" in norm_low:
+        is_user_path = entry_text.startswith(("~/", "~\\")) or os.path.isabs(entry_text)
+        if is_user_path:
+            resolved = to_slash(resolve_user_path(entry_text, home)).lower()
+            if any(resolved.startswith(pfx) for pfx in managed_prefixes):
                 continue
-            is_abs_or_home = entry_text.startswith(("~/", "~\\")) or os.path.isabs(
-                entry_text
-            )
-            if (
-                is_abs_or_home
-                and "/rules/common/" in norm_low
-                and key_fn(Path(norm).name) in common_basenames
-            ):
-                continue
-            if is_abs_or_home and (not any(ch in entry_text for ch in ("*", "?", "["))):
-                if not resolve_user_path(entry_text, home).is_file():
-                    continue
         ekey = key_fn(norm)
         if ekey not in seen:
             instructions.append(entry_text)
             seen.add(ekey)
-    for rp in common_rules:
-        rkey = key_fn(rp)
-        if rkey not in seen:
-            instructions.append(rp)
-            seen.add(rkey)
+    for path in desired_instructions:
+        pkey = key_fn(to_slash(path))
+        if pkey not in seen:
+            instructions.append(path)
+            seen.add(pkey)
     oc_desired["instructions"] = instructions
 
-    for key in ("model", "formatter", "tool_output"):
+    policies = oc_desired.get("policies")
+    if isinstance(policies, list):
+        kept_policies = [
+            p
+            for p in policies
+            if not (
+                isinstance(p, dict)
+                and (str(p.get("action", "")), str(p.get("resource", "")))
+                in RETIRED_POLICIES
+            )
+        ]
+        if kept_policies:
+            oc_desired["policies"] = kept_policies
+        else:
+            oc_desired.pop("policies", None)
+
+    for key in ("formatter", "tool_output"):
         if key in defaults:
             oc_desired[key] = copy.deepcopy(defaults[key])
 
@@ -1484,7 +1288,10 @@ def _merge_opencode_config(
             title_cfg["model"] = str(title_model).strip()
             agents["title"] = title_cfg
 
-    oc_desired["agents"] = agents
+    if agents:
+        oc_desired["agents"] = agents
+    elif "agents" in oc_desired:
+        oc_desired.pop("agents", None)
 
     defaults_commands = defaults.get("commands")
     if isinstance(defaults_commands, dict):
@@ -1496,185 +1303,49 @@ def _merge_opencode_config(
         for k, v in defaults_commands.items():
             commands[k] = copy.deepcopy(v)
         oc_desired["commands"] = commands
-
-    default_policies = [
-        copy.deepcopy(p)
-        for p in (
-            defaults.get("policies")
-            if isinstance(defaults.get("policies"), list)
-            else []
-        )
-        if isinstance(p, dict)
-    ]
-    default_sigs = {
-        (str(p.get("action", "")), str(p.get("resource", ""))) for p in default_policies
-    }
-    user_policies, user_idx = [], {}
-    for p in (
-        oc_desired.get("policies")
-        if isinstance(oc_desired.get("policies"), list)
-        else []
-    ):
-        if not isinstance(p, dict):
-            continue
-        sig = (str(p.get("action", "")), str(p.get("resource", "")))
-        if sig in default_sigs:
-            continue
-        if sig in user_idx:
-            user_policies[user_idx[sig]] = None
-        user_idx[sig] = len(user_policies)
-        user_policies.append(copy.deepcopy(p))
-    oc_desired["policies"] = [
-        p for p in user_policies if p is not None
-    ] + default_policies
     return oc_desired
 
 
 # --- Module handlers & declarative registry ---
 
 
-def _sync_gemini_targets(
-    rows: list,
-    home: Path,
-    dot_root: Path,
-    dot_slash: str,
-    rule_dirs: list,
-    check_only: bool,
-    models: dict = None,
-    models_err: str = "",
-):
-    gemini_dir = home / ".gemini" / "config"
-    gemini_md = home / ".gemini" / "GEMINI.md"
-    rules_cfg = gemini_dir / "rules.json"
-
-    def _sync_json(label: str, cfg: Path, desired_paths: list):
-        st = get_json_state(cfg)
-        desired = (
-            {}
-            if st["error"]
-            else _merge_gemini_entries(st["obj"], desired_paths, dot_slash, home)
-        )
-        rows.append(sync_json_object(label, cfg, desired, st, check_only))
-
-    _sync_json(
-        "Antigravity skills.json",
-        gemini_dir / "skills.json",
-        [f"{dot_slash}/.agents/skills"],
-    )
-
-    always_on_rules, conditional_entries, rule_err = load_dotagents_rules(
-        dot_root, rule_dirs
-    )
-    if rule_err:
-        rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", rule_err))
-        rows.append(("Antigravity rules.json", str(rules_cfg), "[ERROR]", rule_err))
-        return
-
-    existing_md, read_md_err = None, ""
-    if gemini_md.is_file():
-        try:
-            existing_md = gemini_md.read_bytes().decode("utf-8-sig")
-        except Exception as exc:
-            read_md_err = f"Cannot read {gemini_md}: {exc}"
-    if models_err:
-        rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", models_err))
-    elif read_md_err:
-        rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", read_md_err))
-    else:
-        merged_md, merge_err = _merge_gemini_md(
-            existing_md, _render_gemini_md_block(always_on_rules, models)
-        )
-        if merge_err:
-            rows.append(("Antigravity GEMINI.md", str(gemini_md), "[ERROR]", merge_err))
-        else:
-            rows.append(
-                sync_text_file(
-                    "Antigravity GEMINI.md",
-                    gemini_md,
-                    merged_md,
-                    check_only,
-                    ok_detail="Managed rules block matches",
-                    create_detail="Created with dotagents always_on rules",
-                    update_detail="Updated dotagents always_on rules",
-                )
-            )
-    if conditional_entries or rules_cfg.is_file():
-        _sync_json("Antigravity rules.json", rules_cfg, conditional_entries)
-    else:
-        rows.append(
-            (
-                "Antigravity rules.json",
-                str(rules_cfg),
-                "[OK]",
-                "Not needed (all rules in GEMINI.md)",
-            )
-        )
-
-
-def _sync_hook_config(rows: list, home: Path, dot_slash: str, check_only: bool):
-    hooks_json = home / ".gemini" / "config" / "hooks.json"
-    hooks_state = get_json_state(hooks_json)
-    if hooks_state["error"]:
-        rows.append(
-            sync_json_object(
-                "Antigravity hooks.json", hooks_json, {}, hooks_state, check_only
-            )
-        )
-        return
-    hooks_desired = (
-        copy.deepcopy(hooks_state["obj"]) if hooks_state["obj"] is not None else {}
-    )
-    hooks_desired.pop("agentcontrol-session-start", None)
-    hook_script = f"{dot_slash}/.agents/hooks/session-start.mjs"
-    hook_cmd = (
-        f"node {shlex.quote(hook_script)}"
-        if (not IS_WINDOWS and any(ch in hook_script for ch in ("$", "`", '"', "\\")))
-        else f'node "{hook_script}"'
-    )
-    hooks_desired["dotagents-session-start"] = {
-        "SessionStart": [{"type": "command", "command": hook_cmd, "timeout": 10}]
-    }
-    rows.append(
-        sync_json_object(
-            "Antigravity hooks.json",
-            hooks_json,
-            hooks_desired,
-            hooks_state,
-            check_only,
-            ok_detail="SessionStart hook already current",
-            create_detail="Created with SessionStart hook",
-            update_detail="Upserted SessionStart hook",
-        )
-    )
-
-
 def _sync_opencode_target(
     rows: list,
     home: Path,
     dot_root: Path,
-    dot_slash: str,
-    rule_dirs: list,
     check_only: bool,
     models: dict = None,
     models_err: str = "",
 ):
-    common_rules, skipped_oc_rules, oc_rule_err = load_opencode_common_rules(
-        dot_root, rule_dirs
-    )
-    managed_rule_dirs = [d for d in (rule_dirs or []) if not _is_commander_rule_dir(d)]
-
     oc_path = get_opencode_config_path(home)
-    if oc_rule_err:
-        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", oc_rule_err))
+    mode_path = get_generated_mode_path(home)
+    if models_err or not isinstance(models, dict):
+        detail = models_err or "Model configuration is missing"
+        rows.append(("Generated agent mode", str(mode_path), "[ERROR]", detail))
+        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", detail))
         return
-    if models_err:
-        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", models_err))
+
+    rule_paths, skipped_rules, rule_err = load_opencode_rule_paths(dot_root)
+    if rule_err:
+        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", rule_err))
         return
-    if skipped_oc_rules:
+    if skipped_rules:
         print(
-            f"[WARN] Skipping non-always_on rule(s) for OpenCode instructions: {', '.join(skipped_oc_rules)}",
+            f"[WARN] Skipping non-always_on rule(s) for OpenCode instructions: {', '.join(skipped_rules)}",
             file=sys.stderr,
         )
+    rows.append(
+        sync_text_file(
+            "Generated agent mode",
+            mode_path,
+            _build_opencode_mode_text(models),
+            check_only,
+            ok_detail="Generated mode is current",
+            create_detail="Generated from models.json",
+            update_detail="Regenerated from models.json",
+        )
+    )
+
     if oc_path.with_suffix(".json").is_file() and not oc_path.is_file():
         print(
             f"[WARN] Existing opencode.json found at {oc_path.with_suffix('.json')}; setup writes opencode.jsonc separately.",
@@ -1717,13 +1388,13 @@ def _sync_opencode_target(
         else {"$schema": "https://opencode.ai/config.json"}
     )
     try:
+        desired_instructions = rule_paths + [to_slash(mode_path)]
         oc_desired = _merge_opencode_config(
             base,
             defaults,
-            dot_slash,
-            common_rules,
+            desired_instructions,
+            [dot_root / ".agents", mode_path.parent],
             home,
-            managed_rule_dirs=managed_rule_dirs,
             models=models,
         )
         rows.append(
@@ -1734,8 +1405,8 @@ def _sync_opencode_target(
                 oc_state,
                 check_only,
                 ok_detail="defaults/instructions already current",
-                create_detail="Created with defaults and always_on common instructions",
-                update_detail="Updated defaults and always_on common instructions",
+                create_detail="Created with defaults, rules, and generated mode",
+                update_detail="Updated defaults, rules, and generated mode",
             )
         )
     except Exception as exc:
@@ -1753,35 +1424,22 @@ def sync_dotagents(
     home: Path, check_only: bool, skip_claude: bool, profile_override: str = None
 ):
     dot_root = REPO_ROOT / "dotagents"
-    dot_slash = to_slash(dot_root)
     rows = []
-
-    if shutil.which("node") is None:
-        print(
-            "[WARN] 'node' command not found in PATH; Antigravity SessionStart hook requires Node.js at runtime.",
-            file=sys.stderr,
-        )
-
     skills_target = dot_root / ".agents" / "skills"
-    rule_dirs, rule_dirs_err = load_dotagents_rule_dirs(dot_root)
-    rules_arg = rule_dirs if not rule_dirs_err else None
     models, models_err = load_dotagents_models(
         dot_root, home, profile_override=profile_override
     )
     if profile_override and not models_err:
         rows.append(_save_local_model_profile(home, models["profile"], check_only))
 
-    _sync_gemini_targets(
+    _sync_opencode_target(
         rows,
         home,
         dot_root,
-        dot_slash,
-        rules_arg,
         check_only,
         models=models,
         models_err=models_err,
     )
-    _sync_hook_config(rows, home, dot_slash, check_only)
 
     rows.append(
         sync_link(
@@ -1800,17 +1458,6 @@ def sync_dotagents(
                 check_only,
             )
         )
-
-    _sync_opencode_target(
-        rows,
-        home,
-        dot_root,
-        dot_slash,
-        rules_arg,
-        check_only,
-        models=models,
-        models_err=models_err,
-    )
 
     return all(r[2] != "[ERROR]" for r in rows), rows
 
@@ -1831,133 +1478,31 @@ def _validate_global_json_file(
     return st["obj"]
 
 
-def _validate_global_gemini(
-    home: Path,
-    assert_true,
-    dot_slash: str,
-    always_on_rules: list,
-    conditional_entries: list,
-    rule_err: str,
-    models: dict = None,
-    models_err: str = "",
+def _validate_generated_mode(
+    home: Path, assert_true, models: dict = None, models_err: str = ""
 ):
-    exp_skills = f"{dot_slash}/.agents/skills"
-    gemini_md = home / ".gemini" / "GEMINI.md"
-    assert_true(gemini_md.is_file(), "Global GEMINI.md exists")
-    if gemini_md.is_file():
-        try:
-            raw_md = gemini_md.read_bytes()
-        except OSError as exc:
-            assert_true(False, f"Global GEMINI.md is readable: {exc}")
-        else:
-            assert_true(
-                not raw_md.startswith(b"\xef\xbb\xbf"), "Global GEMINI.md has no BOM"
-            )
-            assert_true(b"\r" not in raw_md, "Global GEMINI.md uses LF line endings")
-            if (not rule_err) and (not models_err):
-                expected_block = _render_gemini_md_block(always_on_rules, models)
-                assert_true(
-                    expected_block in raw_md.decode("utf-8-sig", errors="replace"),
-                    "Global GEMINI.md contains current dotagents always_on block",
-                )
-
-    cmp_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
-    skills_obj = _validate_global_json_file(
-        assert_true, "Global skills.json", home / ".gemini" / "config" / "skills.json"
-    )
-    if skills_obj is not None:
-        raw_entries = skills_obj.get("entries")
-        assert_true(
-            isinstance(raw_entries, list), "Global skills.json 'entries' is a list"
-        )
-        paths = [
-            to_slash(e.get("path", ""))
-            for e in (raw_entries if isinstance(raw_entries, list) else [])
-            if isinstance(e, dict)
-        ]
-        assert_true(
-            cmp_fn(exp_skills) in {cmp_fn(p) for p in paths},
-            f"Global skills.json references {exp_skills}",
-        )
-
-    rules_obj = _validate_global_json_file(
-        assert_true,
-        "Global rules.json",
-        home / ".gemini" / "config" / "rules.json",
-        require_exists=bool(conditional_entries),
-    )
-    if rules_obj is not None:
-        raw_entries = rules_obj.get("entries")
-        assert_true(
-            isinstance(raw_entries, list), "Global rules.json 'entries' is a list"
-        )
-        entries_list = raw_entries if isinstance(raw_entries, list) else []
-        if conditional_entries:
-            by_path = {
-                cmp_fn(to_slash(e.get("path", ""))): e
-                for e in entries_list
-                if isinstance(e, dict)
-            }
-            for cond in conditional_entries:
-                ent = by_path.get(cmp_fn(cond["path"]))
-                assert_true(
-                    ent is not None and ent.get("include_only") == cond["include_only"],
-                    f"Global rules.json references {cond['path']} with include_only",
-                )
-        else:
-            managed_rules_base = cmp_fn(f"{dot_slash}/.agents/rules")
-            paths = [
-                cmp_fn(to_slash(e.get("path", "")))
-                for e in entries_list
-                if isinstance(e, dict)
-            ]
-            assert_true(
-                not any(
-                    p == managed_rules_base or p.startswith(managed_rules_base + "/")
-                    for p in paths
-                ),
-                "Global rules.json has no stale managed dotagents/rules entries",
-            )
-
-
-def _validate_global_hooks(home: Path, assert_true, dot_slash: str):
-    hooks_obj = _validate_global_json_file(
-        assert_true, "Global hooks.json", home / ".gemini" / "config" / "hooks.json"
-    )
-    if hooks_obj is None:
+    mode_path = get_generated_mode_path(home)
+    assert_true(mode_path.is_file(), "Generated agent mode exists")
+    if not mode_path.is_file():
         return
-    assert_true(
-        "agentcontrol-session-start" not in hooks_obj,
-        "Global hooks.json has no legacy agentcontrol-session-start entry",
-    )
-    hook_entry = hooks_obj.get("dotagents-session-start")
-    assert_true(
-        isinstance(hook_entry, dict),
-        "Global hooks.json dotagents-session-start is an object",
-    )
-    sess = hook_entry.get("SessionStart") if isinstance(hook_entry, dict) else None
-    assert_true(isinstance(sess, list), "Global hooks.json SessionStart is a list")
-    expected_hook = f"{dot_slash}/.agents/hooks/session-start.mjs"
-    cmds = [
-        str(h.get("command", ""))
-        for h in (sess if isinstance(sess, list) else [])
-        if isinstance(h, dict)
-    ]
-
-    def _cmd_refs_hook(raw_cmd: str) -> bool:
-        if expected_hook in to_slash(raw_cmd):
-            return True
-        try:
-            tokens = shlex.split(raw_cmd, posix=(not IS_WINDOWS))
-        except ValueError:
-            return False
-        return any(to_slash(tok) == expected_hook for tok in tokens)
-
-    assert_true(len(cmds) > 0, "Global hooks.json SessionStart has an entry")
-    assert_true(
-        any(_cmd_refs_hook(c) for c in cmds),
-        "Global hooks.json SessionStart references the hook script",
-    )
+    try:
+        raw = mode_path.read_bytes()
+    except OSError as exc:
+        assert_true(False, f"Generated agent mode is readable: {exc}")
+        return
+    assert_true(not raw.startswith(b"\xef\xbb\xbf"), "Generated agent mode has no BOM")
+    assert_true(b"\r" not in raw, "Generated agent mode uses LF line endings")
+    text = raw.decode("utf-8", errors="replace")
+    assert_true("{{" not in text, "Generated agent mode has no unresolved placeholders")
+    if isinstance(models, dict) and not models_err:
+        assert_true(
+            text == _build_opencode_mode_text(models),
+            "Generated agent mode matches resolved models.json",
+        )
+        assert_true(
+            f"`{models.get('profile')}`" in text,
+            "Generated agent mode names the active profile",
+        )
 
 
 def _validate_global_links(home: Path, assert_true, saved_opts: dict):
@@ -1986,8 +1531,6 @@ def _validate_global_opencode(
     home: Path,
     assert_true,
     dot_root: Path,
-    dot_slash: str,
-    rule_dirs: list,
     models: dict = None,
     models_err: str = "",
 ):
@@ -2021,31 +1564,25 @@ def _validate_global_opencode(
                     file=sys.stderr,
                 )
 
-    common_rules, _skipped, oc_rule_err = load_opencode_common_rules(
-        dot_root, rule_dirs
-    )
+    rule_paths, _skipped, oc_rule_err = load_opencode_rule_paths(dot_root)
+    mode_path = get_generated_mode_path(home)
+    desired = [] if oc_rule_err else rule_paths + [to_slash(mode_path)]
     instr = oc.get("instructions")
     norm_instr = [to_slash(x) for x in instr] if isinstance(instr, list) else []
     norm_set = {cmp_fn(x) for x in norm_instr}
     if oc_rule_err:
-        assert_true(False, f"OpenCode common rules resolve cleanly ({oc_rule_err})")
-        has_all_common = False
+        assert_true(False, f"OpenCode rules resolve cleanly ({oc_rule_err})")
+        has_all = False
     else:
-        has_all_common = all(cmp_fn(cr) in norm_set for cr in common_rules)
+        has_all = all(cmp_fn(p) in norm_set for p in desired)
     assert_true(
-        isinstance(instr, list)
-        and (
-            not any(
-                (not re.match(r"^https?://", x)) and ("rules/commander" in x.lower())
-                for x in norm_instr
-            )
-        )
-        and has_all_common,
-        "Global opencode.jsonc instructions contain managed always_on rules without commander rules",
+        isinstance(instr, list) and has_all,
+        "Global opencode.jsonc instructions include always_on rules and generated mode",
     )
-    managed_prefixes = [f"{dot_slash.lower()}/.agents/"]
-    if not oc_rule_err:
-        managed_prefixes.extend(f"{to_slash(d).lower()}/" for d in (rule_dirs or []))
+    managed_prefixes = [
+        f"{to_slash(dot_root / '.agents').lower()}/",
+        f"{to_slash(mode_path.parent).lower()}/",
+    ]
     if isinstance(instr, list):
         for raw_i in instr:
             if raw_i is None:
@@ -2061,9 +1598,7 @@ def _validate_global_opencode(
             if (not is_user_rel) and (not os.path.isabs(s_i)):
                 continue
             s_slash = to_slash(s_i)
-            managed = bool(RULE_PATH_RE.search(s_slash)) or any(
-                s_slash.lower().startswith(pfx) for pfx in managed_prefixes
-            )
+            managed = any(s_slash.lower().startswith(pfx) for pfx in managed_prefixes)
             if managed:
                 assert_true(
                     resolve_user_path(s_i, home).is_file(),
@@ -2115,7 +1650,8 @@ def _validate_global_opencode(
     )
     oc_agents = oc.get("agents")
     assert_true(
-        isinstance(oc_agents, dict), "Global opencode.jsonc 'agents' is an object"
+        oc_agents is None or isinstance(oc_agents, dict),
+        "Global opencode.jsonc 'agents' is an object when present",
     )
     defaults_agents = defaults.get("agents")
     if isinstance(defaults_agents, dict):
@@ -2155,56 +1691,11 @@ def _validate_global_opencode(
                 isinstance(oc_commands, dict) and _json_equal(oc_commands.get(k), v),
                 f"Global opencode.jsonc 'commands.{k}' matches defaults",
             )
-    oc_policies = oc.get("policies")
-
-    def _policy_sig(p):
-        if not isinstance(p, dict):
-            return None
-        vals = (p.get("action"), p.get("resource"), p.get("effect"))
-        return vals if all(v is None or isinstance(v, str) for v in vals) else None
-
-    oc_sigs = (
-        {s for s in (_policy_sig(p) for p in oc_policies) if s is not None}
-        if isinstance(oc_policies, list)
-        else set()
-    )
-    defaults_policies = defaults.get("policies")
-    if isinstance(defaults_policies, list):
-        for p in defaults_policies:
-            sig = _policy_sig(p)
-            if sig is None:
-                continue
-            action, resource, effect = sig
-            assert_true(
-                isinstance(oc_policies, list) and sig in oc_sigs,
-                f"Global opencode.jsonc policies include {p.get('action')}:{p.get('resource')}:{p.get('effect')}",
-            )
-            if (
-                isinstance(action, str)
-                and isinstance(resource, str)
-                and all(ch not in action and ch not in resource for ch in ("*", "?"))
-            ):
-                assert_true(
-                    _policy_effective_effect(oc_policies, action, resource) == effect,
-                    f"Global opencode.jsonc effective policy for {action}:{resource} is {effect}",
-                )
 
 
 def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
     saved_opts = saved_opts or {}
     dot_root = REPO_ROOT / "dotagents"
-    dot_slash = to_slash(dot_root)
-    rule_dirs, rule_dirs_err = load_dotagents_rule_dirs(dot_root)
-    rules_arg = rule_dirs if not rule_dirs_err else None
-    always_on_rules, conditional_entries, rule_err = load_dotagents_rules(
-        dot_root, rules_arg
-    )
-    assert_true(
-        not rule_err,
-        f"Local rules resolve cleanly ({rule_err})"
-        if rule_err
-        else "Local rules resolve cleanly",
-    )
     models, models_err = load_dotagents_models(dot_root, home)
     assert_true(
         not models_err,
@@ -2213,24 +1704,12 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
         else "Model configuration resolves cleanly",
     )
 
-    _validate_global_gemini(
-        home,
-        assert_true,
-        dot_slash,
-        always_on_rules,
-        conditional_entries,
-        rule_err,
-        models=models,
-        models_err=models_err,
-    )
-    _validate_global_hooks(home, assert_true, dot_slash)
     _validate_global_links(home, assert_true, saved_opts)
+    _validate_generated_mode(home, assert_true, models=models, models_err=models_err)
     _validate_global_opencode(
         home,
         assert_true,
         dot_root,
-        dot_slash,
-        rules_arg,
         models=models,
         models_err=models_err,
     )
@@ -2270,7 +1749,7 @@ def make_dir_link_module(
 MODULES = [
     {
         "name": "dotagents",
-        "desc": "Agent rules, skills, hooks, and OpenCode defaults",
+        "desc": "Agent rules, skills, generated mode, and editor defaults",
         "sync": sync_dotagents,
         "validate": validate_global_dotagents,
     },
@@ -2286,21 +1765,6 @@ MODULE_MAP = {m["name"]: m for m in MODULES}
 
 
 # --- Validation helpers ---
-
-
-def _policy_effective_effect(policies, action: str, resource: str):
-    effect = None
-    for policy in policies if isinstance(policies, list) else []:
-        if not isinstance(policy, dict):
-            continue
-        p_act = policy.get("action")
-        p_res = policy.get("resource")
-        p_eff = policy.get("effect")
-        if not all(isinstance(v, str) for v in (p_act, p_res, p_eff)):
-            continue
-        if fnmatch.fnmatchcase(action, p_act) and fnmatch.fnmatchcase(resource, p_res):
-            effect = p_eff
-    return effect
 
 
 def _try_read_utf8(path: Path, label: str, assert_true):
@@ -2373,65 +1837,36 @@ def _validate_skills(dot_root: Path, assert_true):
         )
         assert_true(sfile.stat().st_size <= 2500, f"{pfx}: SKILL.md <= 2,500 bytes")
         assert_true(len(stext.splitlines()) <= 40, f"{pfx}: SKILL.md <= 40 lines")
+        assert_true(
+            not GENERIC_FORBIDDEN_RE.search(stext),
+            f"{pfx}: no harness-specific terms",
+        )
         _validate_md_links(sfile, stext, pfx, assert_true)
     return [d.name for d in skill_dirs]
 
 
 def _validate_rules(dot_root: Path, assert_true):
     print("\n== Rules ==")
-    common_dir = dot_root / ".agents" / "rules" / "common"
-    rule_dirs = [common_dir, dot_root / ".agents" / "rules" / "commander"]
-    extra_dirs, _ = load_dotagents_rule_dirs(dot_root)
-    seen_dirs = {normalize_path(d) for d in rule_dirs}
-    for d_str in extra_dirs:
-        d_path = Path(d_str)
-        d_norm = normalize_path(d_path)
-        if d_norm not in seen_dirs:
-            rule_dirs.append(d_path)
-            seen_dirs.add(d_norm)
-    for rdir in rule_dirs:
-        rel_dir = (
-            to_slash(rdir.relative_to(REPO_ROOT))
-            if is_subpath(rdir, REPO_ROOT)
-            else to_slash(rdir)
-        )
-        if not rdir.is_dir():
-            assert_true(False, f"Rule directory is missing: {rel_dir}")
+    rule_files, err = load_dotagents_rule_files(dot_root)
+    assert_true(not err, err or "Rule files resolve")
+    for rfile in rule_files:
+        pfx = f"Rule '{to_slash(rfile.relative_to(REPO_ROOT)) if is_subpath(rfile, REPO_ROOT) else to_slash(rfile)}'"
+        rtext = _try_read_utf8(rfile, pfx, assert_true)
+        if rtext is None:
             continue
-        rfiles = _sorted_md_files(rdir)
-        assert_true(len(rfiles) > 0, f"Found {len(rfiles)} rule files in {rel_dir}")
-        for rfile in rfiles:
-            pfx = f"Rule '{to_slash(rfile.relative_to(REPO_ROOT)) if is_subpath(rfile, REPO_ROOT) else to_slash(rfile)}'"
-            rtext = _try_read_utf8(rfile, pfx, assert_true)
-            if rtext is None:
-                continue
-            fm = parse_frontmatter(rtext)
-            assert_true(fm is not None, f"{pfx}: has YAML frontmatter")
-            if fm is not None:
-                assert_true(
-                    get_frontmatter_value(fm, "trigger") in VALID_TRIGGERS,
-                    f"{pfx}: trigger is valid",
-                )
-            if not _is_commander_rule_dir(to_slash(rdir)):
-                assert_true(
-                    not COMMON_FORBIDDEN_RE.search(rtext),
-                    f"{pfx}: no delegation terms in non-commander rules",
-                )
-            assert_true(len(rtext.splitlines()) <= 25, f"{pfx}: <= 25 lines")
-            assert_true(rfile.stat().st_size <= 1800, f"{pfx}: <= 1,800 bytes")
-    rules_root = dot_root / ".agents" / "rules"
-    if rules_root.is_dir():
-        registered = {normalize_path(Path(d)) for d in extra_dirs}
-        for rfile in sorted(rules_root.rglob("*.md"), key=to_slash):
-            rel = (
-                to_slash(rfile.relative_to(REPO_ROOT))
-                if is_subpath(rfile, REPO_ROOT)
-                else to_slash(rfile)
-            )
+        fm = parse_frontmatter(rtext)
+        assert_true(fm is not None, f"{pfx}: has YAML frontmatter")
+        if fm is not None:
             assert_true(
-                normalize_path(rfile.parent) in registered,
-                f"Rule '{rel}' belongs to a directory registered in rules.json",
+                get_frontmatter_value(fm, "trigger") in VALID_TRIGGERS,
+                f"{pfx}: trigger is valid",
             )
+        assert_true(
+            not GENERIC_FORBIDDEN_RE.search(rtext),
+            f"{pfx}: no harness-specific terms",
+        )
+        assert_true(len(rtext.splitlines()) <= 25, f"{pfx}: <= 25 lines")
+        assert_true(rfile.stat().st_size <= 1800, f"{pfx}: <= 1,800 bytes")
 
 
 def _validate_dotagents_docs(dot_root: Path, skill_names: list, assert_true):
@@ -2451,51 +1886,37 @@ def _validate_dotagents_docs(dot_root: Path, skill_names: list, assert_true):
                     rm.group(1) in skill_names,
                     f"dotagents/README.md skill row '{rm.group(1)}' matches an existing skill",
                 )
-            for sub in ("common", "commander"):
-                rdir = dot_root / ".agents" / "rules" / sub
-                for rfile in _sorted_md_files(rdir):
-                    assert_true(
-                        f"rules/{sub}/{rfile.name}" in rtext,
-                        f"dotagents/README.md documents rules/{sub}/{rfile.name}",
-                    )
+            rule_files, _err = load_dotagents_rule_files(dot_root)
+            for rfile in rule_files:
+                rel = to_slash(rfile.relative_to(dot_root / ".agents"))
+                assert_true(
+                    rel in rtext,
+                    f"dotagents/README.md documents {rel}",
+                )
 
 
-def _validate_manifests(dot_root: Path, assert_true, skill_names: list = None):
-    print("\n== Local manifests & hooks ==")
-    if skill_names is None:
-        skills_dir = dot_root / ".agents" / "skills"
-        skill_names = (
-            [d.name for d in skills_dir.iterdir() if d.is_dir()]
-            if skills_dir.is_dir()
-            else []
-        )
-    valid_skills = set(skill_names)
-    rules_json = dot_root / ".agents" / "rules.json"
+def _validate_manifests(dot_root: Path, assert_true):
+    print("\n== Local manifests ==")
+    agents_dir = dot_root / ".agents"
     assert_true(
-        rules_json.is_file(), "Local manifest exists: dotagents/.agents/rules.json"
+        not (agents_dir / "rules.json").is_file(),
+        "No rules.json manifest: rules are scanned from rules/*.md",
     )
-    if rules_json.is_file():
-        try:
-            entries = json.loads(read_utf8(rules_json)).get("entries") or []
-            assert_true(len(entries) > 0, "dotagents/.agents/rules.json has entries")
-            for ent in entries:
-                ep = str((ent or {}).get("path", "")).strip()
-                if not ep:
-                    assert_true(False, "dotagents/.agents/rules.json entry has a path")
-                    continue
-                abs_ent = Path(ep) if os.path.isabs(ep) else (dot_root / ep)
-                assert_true(
-                    is_subpath(abs_ent, dot_root),
-                    f"dotagents/.agents/rules.json entry '{ep}' is inside dotagents",
-                )
-                assert_true(
-                    abs_ent.exists(),
-                    f"dotagents/.agents/rules.json entry '{ep}' exists",
-                )
-        except Exception as exc:
-            assert_true(False, f"dotagents/.agents/rules.json is valid JSON: {exc}")
+    assert_true(
+        not (agents_dir / "hooks").exists(),
+        "No hooks directory under dotagents/.agents",
+    )
+    for retired in (
+        agents_dir / "rules" / "commander",
+        agents_dir / "skills" / "delegate-opencode",
+        agents_dir / "skills" / "review-batch",
+    ):
+        assert_true(
+            not retired.exists(),
+            f"Retired path is absent: {to_slash(retired.relative_to(dot_root))}",
+        )
 
-    models_path = dot_root / ".agents" / "models.json"
+    models_path = agents_dir / "models.json"
     assert_true(
         models_path.is_file(),
         "Local models manifest exists: dotagents/.agents/models.json",
@@ -2509,33 +1930,15 @@ def _validate_manifests(dot_root: Path, assert_true, skill_names: list = None):
             else "dotagents/.agents/models.json is valid",
         )
         if models_obj is not None:
-            always_on_rules, _cond, r_err = load_dotagents_rules(dot_root)
-            if not r_err:
-                raw_models = json.loads(read_utf8(models_path))
-                profile_names = (
-                    sorted(raw_models["profiles"].keys())
-                    if isinstance(raw_models.get("profiles"), dict)
-                    else [None]
-                )
-                unresolved = set()
-                for pname in profile_names:
-                    p_obj, p_err = (
-                        load_dotagents_models(dot_root, profile_override=pname)
-                        if pname is not None
-                        else (models_obj, "")
-                    )
-                    if not p_err and p_obj is not None:
-                        rendered_block = _render_gemini_md_block(always_on_rules, p_obj)
-                        unresolved.update(MODEL_PLACEHOLDER_RE.findall(rendered_block))
-                unresolved_sorted = sorted(unresolved)
-                assert_true(
-                    not unresolved_sorted,
-                    f"Rendered dotagents rules have no unresolved model placeholders ({', '.join(unresolved_sorted)})"
-                    if unresolved_sorted
-                    else "Rendered dotagents rules have no unresolved model placeholders",
-                )
+            text = _build_opencode_mode_text(models_obj)
+            assert_true("{{" not in text, "Generated mode has no placeholders")
+            assert_true(text.endswith("\n"), "Generated mode ends with LF")
+            assert_true(
+                f"`{models_obj.get('profile')}`" in text,
+                "Generated mode names the active profile",
+            )
 
-    defaults_path = dot_root / ".agents" / "opencode.defaults.json"
+    defaults_path = agents_dir / "opencode.defaults.json"
     assert_true(
         defaults_path.is_file(),
         "Local defaults exist: dotagents/.agents/opencode.defaults.json",
@@ -2543,88 +1946,35 @@ def _validate_manifests(dot_root: Path, assert_true, skill_names: list = None):
     if defaults_path.is_file():
         try:
             ddata = json.loads(read_utf8(defaults_path))
-            for k in ("formatter", "tool_output", "policies"):
+            for k in ("formatter", "tool_output", "commands"):
                 assert_true(
                     k in ddata, f"dotagents/.agents/opencode.defaults.json has '{k}'"
                 )
-            if "commands" in ddata:
-                cmds = ddata.get("commands")
-                assert_true(
-                    isinstance(cmds, dict),
-                    "dotagents/.agents/opencode.defaults.json 'commands' is an object",
-                )
-                if isinstance(cmds, dict):
-                    for cname, cval in cmds.items():
-                        assert_true(
-                            isinstance(cname, str) and bool(cname.strip()),
-                            f"dotagents/.agents/opencode.defaults.json command name is non-empty: {cname}",
-                        )
-                        assert_true(
-                            isinstance(cval, dict)
-                            and isinstance(cval.get("template"), str)
-                            and bool(cval.get("template").strip()),
-                            f"dotagents/.agents/opencode.defaults.json command '{cname}' has non-empty 'template'",
-                        )
-            policies = ddata.get("policies")
             assert_true(
-                isinstance(policies, list),
-                "dotagents/.agents/opencode.defaults.json 'policies' is a list",
+                "policies" not in ddata,
+                "dotagents/.agents/opencode.defaults.json has no skill deny policies",
             )
-            if isinstance(policies, list):
-                for policy in policies:
-                    if not isinstance(policy, dict):
-                        assert_true(
-                            False,
-                            "dotagents/.agents/opencode.defaults.json policy item is an object",
-                        )
-                        continue
-                    action = policy.get("action")
-                    resource = policy.get("resource")
-                    effect = policy.get("effect")
+            cmds = ddata.get("commands")
+            assert_true(
+                isinstance(cmds, dict),
+                "dotagents/.agents/opencode.defaults.json 'commands' is an object",
+            )
+            if isinstance(cmds, dict):
+                for cname, cval in cmds.items():
                     assert_true(
-                        isinstance(action, str) and bool(action.strip()),
-                        f"dotagents/.agents/opencode.defaults.json policy action is a non-empty string: {action}",
+                        isinstance(cname, str) and bool(cname.strip()),
+                        f"dotagents/.agents/opencode.defaults.json command name is non-empty: {cname}",
                     )
                     assert_true(
-                        isinstance(resource, str) and bool(resource.strip()),
-                        f"dotagents/.agents/opencode.defaults.json policy resource is a non-empty string: {resource}",
+                        isinstance(cval, dict)
+                        and isinstance(cval.get("template"), str)
+                        and bool(cval.get("template").strip()),
+                        f"dotagents/.agents/opencode.defaults.json command '{cname}' has non-empty 'template'",
                     )
-                    assert_true(
-                        effect in {"allow", "deny"},
-                        f"dotagents/.agents/opencode.defaults.json policy effect is allow/deny: {effect}",
-                    )
-                    if (
-                        action == "skill.use"
-                        and isinstance(resource, str)
-                        and resource.strip()
-                        and not any(ch in resource for ch in ("*", "?"))
-                    ):
-                        assert_true(
-                            resource in valid_skills,
-                            f"dotagents/.agents/opencode.defaults.json policy resource '{resource}' is an existing skill",
-                        )
         except Exception as exc:
             assert_true(
                 False, f"dotagents/.agents/opencode.defaults.json is valid JSON: {exc}"
             )
-
-    hook_mjs = dot_root / ".agents" / "hooks" / "session-start.mjs"
-    assert_true(
-        hook_mjs.is_file(),
-        "SessionStart hook exists: dotagents/.agents/hooks/session-start.mjs",
-    )
-    if hook_mjs.is_file():
-        node_exe = shutil.which("node")
-        if node_exe:
-            assert_true(
-                subprocess.run(
-                    [node_exe, "--check", str(hook_mjs)], capture_output=True
-                ).returncode
-                == 0,
-                "session-start.mjs passes 'node --check'",
-            )
-        else:
-            print("[SKIP] node --check skipped (node not in PATH)")
 
     ml_cfg = REPO_ROOT / "nvim" / ".markdownlint.json"
     assert_true(
@@ -3070,7 +2420,7 @@ def run_validate(skip_global: bool) -> int:
     skill_names = _validate_skills(dot_root, assert_true)
     _validate_rules(dot_root, assert_true)
     _validate_dotagents_docs(dot_root, skill_names, assert_true)
-    _validate_manifests(dot_root, assert_true, skill_names)
+    _validate_manifests(dot_root, assert_true)
     _validate_repo_docs_and_structure(assert_true)
     _validate_encodings_and_git(repo_files, assert_true)
 

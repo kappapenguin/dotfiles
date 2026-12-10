@@ -19,7 +19,6 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SETUP_PATH = REPO_ROOT / "setup.py"
-HOOK_PATH = REPO_ROOT / "dotagents" / ".agents" / "hooks" / "session-start.mjs"
 _UNSET = object()
 
 
@@ -33,17 +32,15 @@ def load_setup_module():
 SETUP = load_setup_module()
 
 
-def make_policy(action="skill.use", resource="delegate-opencode", effect="deny"):
-    return {"action": action, "resource": resource, "effect": effect}
-
-
-def make_defaults(policies=None, model="demo/model"):
+def make_defaults(model="demo/model"):
     return {
         "model": model,
         "formatter": True,
         "tool_output": {"max_lines": 10},
         "agents": {"title": {"model": "title/model"}},
-        "policies": list(policies or []),
+        "commands": {
+            "learn": {"description": "Learn", "template": "Load `learn`. $ARGUMENTS"}
+        },
     }
 
 
@@ -164,23 +161,11 @@ class _TempWorkspaceMixin:
 
 
 class _ToolchainMixin:
-    def require_node(self):
-        node_exe = shutil.which("node")
-        if not node_exe:
-            self.skipTest("node is not in PATH")
-        return node_exe
-
     def require_sh(self):
         sh_exe = SETUP.find_posix_sh()
         if not sh_exe:
             self.skipTest("POSIX sh is not available")
         return sh_exe
-
-    def require_powershell(self):
-        powershell = shutil.which("powershell.exe")
-        if not powershell:
-            self.skipTest("powershell.exe is not available")
-        return powershell
 
 
 class RemoveJsoncExtrasTests(unittest.TestCase):
@@ -236,158 +221,17 @@ class JsonEqualTests(unittest.TestCase):
         self.assertFalse(SETUP._json_equal({"formatter": False}, {"formatter": 0}))
 
 
-class MergeGeminiEntriesTests(_TempWorkspaceMixin, unittest.TestCase):
-    def _workspace(self):
-        root = self.make_temp_dir()
-        home = root / "home"
-        home.mkdir()
-        return home, SETUP.to_slash(root / "dotagents")
-
-    def test_preserves_user_entries_and_top_level_keys(self):
-        home, dot_slash = self._workspace()
-        (home / "foo" / ".agents" / "skills").mkdir(parents=True)
-        existing = {
-            "version": 7,
-            "entries": [
-                {"path": "vendor/shared/skills"},
-                {"path": dot_slash + "/.agents/skills"},
-                {"path": dot_slash + "/.agents/rules/common"},
-                {"path": "~/foo/.agents/skills"},
-                {"path": "~/missing/.agents/skills"},
-            ],
-        }
-        desired = [dot_slash + "/.agents/skills"]
-        merged = SETUP._merge_gemini_entries(existing, desired, dot_slash, home)
-        paths = [e.get("path") for e in merged["entries"]]
-        self.assertEqual(7, merged["version"])
-        self.assertIn("vendor/shared/skills", paths)
-        self.assertIn("~/foo/.agents/skills", paths)
-        self.assertNotIn(dot_slash + "/.agents/rules/common", paths)
-        self.assertNotIn("~/missing/.agents/skills", paths)
-        self.assertEqual(1, paths.count(dot_slash + "/.agents/skills"))
-
-    def test_managed_entries_are_canonicalized_and_keep_extra_fields(self):
-        home, dot_slash = self._workspace()
-        alt = dot_slash.replace("/", "\\") + "\\.agents\\skills"
-        merged = SETUP._merge_gemini_entries(
-            {"entries": [{"path": alt, "label": "keep-me"}]},
-            [dot_slash + "/.agents/skills"],
-            dot_slash,
-            home,
-        )
-        self.assertEqual(
-            [{"path": dot_slash + "/.agents/skills", "label": "keep-me"}],
-            merged["entries"],
-        )
-
-    def test_stale_managed_rules_are_dropped(self):
-        home, dot_slash = self._workspace()
-        existing = {
-            "entries": [
-                {"path": dot_slash + "/.agents/rules/common/old.md"},
-                {"path": dot_slash + "/.agents/skills/old"},
-            ]
-        }
-        self.assertEqual(
-            [], SETUP._merge_gemini_entries(existing, [], dot_slash, home)["entries"]
-        )
-
-    def test_dict_entries_with_include_only_and_stale_pruning(self):
-        home, dot_slash = self._workspace()
-        existing = {
-            "entries": [
-                {"path": "vendor/shared/rules"},
-                {"path": dot_slash + "/.agents/rules/common"},
-                {"path": dot_slash + "/.agents/rules/commander", "note": "keep"},
-            ]
-        }
-        desired = [
-            {
-                "path": dot_slash + "/.agents/rules/commander",
-                "include_only": ["extra.md"],
-            }
-        ]
-        merged = SETUP._merge_gemini_entries(existing, desired, dot_slash, home)
-        self.assertEqual(
-            [
-                {"path": "vendor/shared/rules"},
-                {
-                    "path": dot_slash + "/.agents/rules/commander",
-                    "note": "keep",
-                    "include_only": ["extra.md"],
-                },
-            ],
-            merged["entries"],
-        )
-
-    def test_relative_rule_or_skill_paths_are_preserved(self):
-        home, dot_slash = self._workspace()
-        existing = {"entries": [{"path": "subproj/.agents/skills"}]}
-        merged = SETUP._merge_gemini_entries(
-            existing, [dot_slash + "/.agents/skills"], dot_slash, home
-        )
-        paths = [e.get("path") for e in merged["entries"]]
-        self.assertIn("subproj/.agents/skills", paths)
-
-
-class GeminiMdMergeTests(unittest.TestCase):
-    def test_render_and_merge_new_file(self):
-        block = SETUP._render_gemini_md_block(
-            [("rules/common/env-and-safety.md", "- Reply in Japanese.")]
-        )
-        self.assertIn(SETUP.GEMINI_MD_START, block)
-        self.assertIn("<!-- source: rules/common/env-and-safety.md -->", block)
-        self.assertIn(SETUP.GEMINI_MD_END, block)
-        merged, err = SETUP._merge_gemini_md(None, block)
-        self.assertEqual("", err)
-        self.assertEqual(block + "\n", merged)
-
-    def test_preserves_user_text_before_and_after_and_is_idempotent(self):
-        block1 = SETUP._render_gemini_md_block([("rules/common/a.md", "First")])
-        initial = "# User Header\n\n" + block1 + "\n\n## User Footer\n"
-        block2 = SETUP._render_gemini_md_block([("rules/common/a.md", "Second")])
-        merged, err = SETUP._merge_gemini_md(initial, block2)
-        self.assertEqual("", err)
-        self.assertTrue(merged.startswith("# User Header\n\n"))
-        self.assertIn("Second", merged)
-        self.assertNotIn("First", merged)
-        self.assertTrue(merged.endswith("\n\n## User Footer\n"))
-        merged_again, err2 = SETUP._merge_gemini_md(merged, block2)
-        self.assertEqual("", err2)
-        self.assertEqual(merged, merged_again)
-
-    def test_appends_when_user_file_has_no_markers(self):
-        block = SETUP._render_gemini_md_block([("rules/common/a.md", "Body")])
-        merged, err = SETUP._merge_gemini_md(
-            "# Personal Notes\r\nKeep this.\r\n", block
-        )
-        self.assertEqual("", err)
-        self.assertNotIn("\r", merged)
-        self.assertEqual("# Personal Notes\nKeep this.\n\n" + block + "\n", merged)
-
-    def test_malformed_markers_return_error(self):
-        block = SETUP._render_gemini_md_block([])
-        for bad in (
-            SETUP.GEMINI_MD_START + "\nmissing end\n",
-            SETUP.GEMINI_MD_END + "\n" + SETUP.GEMINI_MD_START + "\n",
-            SETUP.GEMINI_MD_START
-            + "\n"
-            + SETUP.GEMINI_MD_START
-            + "\n"
-            + SETUP.GEMINI_MD_END,
-        ):
-            with self.subTest(bad=bad[:24]):
-                merged, err = SETUP._merge_gemini_md(bad, block)
-                self.assertEqual("", merged)
-                self.assertIn("Malformed", err)
-
-
 class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
     def _workspace(self):
         root = self.make_temp_dir()
         home = root / "home"
         home.mkdir()
         return root, home, SETUP.to_slash(REPO_ROOT / "dotagents")
+
+    def _merge(self, base, defaults, desired, roots, home, models=None):
+        return SETUP._merge_opencode_config(
+            base, defaults, desired, roots, home, models=models
+        )
 
     def test_preserves_provider_and_user_keys_while_applying_defaults(self):
         _root, home, dot_slash = self._workspace()
@@ -398,19 +242,25 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
             "unknown_key": {"keep": True},
             "instructions": ["https://example.com/extra.md"],
         }
-        defaults = make_defaults([make_policy()], model="new/model")
-        rule = dot_slash + "/.agents/rules/common/env-and-safety.md"
-        merged = SETUP._merge_opencode_config(base, defaults, dot_slash, [rule], home)
+        defaults = make_defaults(model="new/model")
+        rule = dot_slash + "/.agents/rules/env-and-safety.md"
+        merged = self._merge(
+            base,
+            defaults,
+            [rule],
+            [Path(dot_slash) / ".agents"],
+            home,
+        )
         self.assertEqual(provider, merged["provider"])
         self.assertEqual({"keep": True}, merged["unknown_key"])
-        self.assertEqual("new/model", merged["model"])
+        self.assertEqual("old/model", merged["model"])
         self.assertIs(True, merged["formatter"])
         self.assertEqual({"max_lines": 10}, merged["tool_output"])
         self.assertEqual({"title": {"model": "title/model"}}, merged["agents"])
         self.assertEqual(["https://example.com/extra.md", rule], merged["instructions"])
 
     def test_merges_managed_commands_while_preserving_user_commands(self):
-        _root, home, dot_slash = self._workspace()
+        _root, home, _dot_slash = self._workspace()
         base = {
             "commands": {
                 "custom": {"description": "User cmd", "template": "Do $ARGUMENTS"},
@@ -425,60 +275,52 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
                 }
             }
         }
-        merged = SETUP._merge_opencode_config(base, defaults, dot_slash, [], home)
+        merged = self._merge(base, defaults, [], [], home)
         self.assertEqual(
             {"description": "User cmd", "template": "Do $ARGUMENTS"},
             merged["commands"]["custom"],
         )
         self.assertEqual(defaults["commands"]["learn"], merged["commands"]["learn"])
 
-    def test_commander_rules_are_dropped_even_when_file_exists(self):
+    def test_stale_managed_paths_are_dropped(self):
         root, home, dot_slash = self._workspace()
-        cmd_rule = (
-            root / "third-party" / ".agents" / "rules" / "commander" / "delegation.md"
+        old_rule = root / "third-party" / ".agents" / "rules" / "commander" / "x.md"
+        old_rule.parent.mkdir(parents=True)
+        old_rule.write_text("# old\n", encoding="utf-8")
+        generated = root / "generated" / "opencode-mode.md"
+        generated.parent.mkdir()
+        generated.write_text("# mode\n", encoding="utf-8")
+        canonical = dot_slash + "/.agents/rules/agent-mode.md"
+        merged = self._merge(
+            {"instructions": [str(old_rule), str(generated), "vendor/notes.md"]},
+            {},
+            [canonical],
+            [old_rule.parent, generated.parent],
+            home,
         )
-        cmd_rule.parent.mkdir(parents=True)
-        cmd_rule.write_text("# delegation\n", encoding="utf-8")
-        canonical = dot_slash + "/.agents/rules/common/env-and-safety.md"
-        merged = SETUP._merge_opencode_config(
-            {"instructions": [str(cmd_rule)]}, {}, dot_slash, [canonical], home
-        )
-        self.assertEqual([canonical], merged["instructions"])
+        self.assertEqual(["vendor/notes.md", canonical], merged["instructions"])
 
-    def test_old_clone_common_rules_are_deduplicated(self):
-        root, home, dot_slash = self._workspace()
-        old = root / "old-clone" / ".agents" / "rules" / "common" / "env-and-safety.md"
-        old.parent.mkdir(parents=True)
-        old.write_text("# old\n", encoding="utf-8")
-        canonical = dot_slash + "/.agents/rules/common/env-and-safety.md"
-        merged = SETUP._merge_opencode_config(
-            {"instructions": [str(old), canonical]}, {}, dot_slash, [canonical], home
-        )
-        self.assertEqual([canonical], merged["instructions"])
-
-    def test_policies_are_replaced_by_action_and_resource_on_effect_change(self):
+    def test_relative_and_external_instructions_are_preserved(self):
         _root, home, dot_slash = self._workspace()
         base = {
-            "policies": [
-                make_policy(effect="allow"),
-                make_policy(action="other.action", resource="other", effect="allow"),
+            "instructions": [
+                ".agents/rules/custom.md",
+                "myproj/.agents/rules/agent-mode.md",
             ]
         }
-        defaults = {"policies": [make_policy()]}
-        policies = SETUP._merge_opencode_config(base, defaults, dot_slash, [], home)[
-            "policies"
-        ]
-        sigs = {(p["action"], p["resource"], p["effect"]) for p in policies}
+        canonical = dot_slash + "/.agents/rules/agent-mode.md"
+        merged = self._merge(base, {}, [canonical], [Path(dot_slash) / ".agents"], home)
         self.assertEqual(
-            {
-                ("skill.use", "delegate-opencode", "deny"),
-                ("other.action", "other", "allow"),
-            },
-            sigs,
+            [
+                ".agents/rules/custom.md",
+                "myproj/.agents/rules/agent-mode.md",
+                canonical,
+            ],
+            merged["instructions"],
         )
 
     def test_instructions_are_deduplicated_case_insensitively_on_windows(self):
-        _root, home, dot_slash = self._workspace()
+        _root, home, _dot_slash = self._workspace()
         base = {
             "instructions": [
                 "https://Example.com/Guide.md",
@@ -486,59 +328,63 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
             ]
         }
         with mock.patch.object(SETUP, "IS_WINDOWS", True):
-            merged = SETUP._merge_opencode_config(base, {}, dot_slash, [], home)
+            merged = self._merge(base, {}, [], [], home)
         self.assertEqual(["https://Example.com/Guide.md"], merged["instructions"])
 
-    def test_managed_deny_policies_follow_user_wildcard_allow(self):
-        _root, home, dot_slash = self._workspace()
+    def test_retired_skill_deny_policies_are_dropped(self):
+        _root, home, _dot_slash = self._workspace()
         base = {
             "policies": [
-                make_policy(resource="*", effect="allow"),
-                make_policy(action="custom.act", resource="r", effect="allow"),
+                {
+                    "action": "skill.use",
+                    "resource": "delegate-opencode",
+                    "effect": "deny",
+                },
+                {"action": "skill.use", "resource": "review-batch", "effect": "deny"},
+                {"action": "skill.use", "resource": "*", "effect": "allow"},
             ]
         }
-        defaults = {"policies": [make_policy()]}
-        policies = SETUP._merge_opencode_config(base, defaults, dot_slash, [], home)[
-            "policies"
-        ]
+        merged = self._merge(base, {}, [], [], home)
         self.assertEqual(
-            [
-                make_policy(resource="*", effect="allow"),
-                make_policy(action="custom.act", resource="r", effect="allow"),
-                make_policy(),
-            ],
-            policies,
+            [{"action": "skill.use", "resource": "*", "effect": "allow"}],
+            merged["policies"],
         )
-
-    def test_relative_rule_instructions_are_preserved(self):
-        _root, home, dot_slash = self._workspace()
-        base = {"instructions": [".agents/rules/common/custom.md"]}
-        merged = SETUP._merge_opencode_config(base, {}, dot_slash, [], home)
-        self.assertEqual([".agents/rules/common/custom.md"], merged["instructions"])
-
-    def test_relative_rule_with_managed_basename_is_preserved(self):
-        _root, home, dot_slash = self._workspace()
-        canonical = dot_slash + "/.agents/rules/common/env-and-safety.md"
-        user_rel = "myproj/.agents/rules/common/env-and-safety.md"
-        merged = SETUP._merge_opencode_config(
-            {"instructions": [user_rel]}, {}, dot_slash, [canonical], home
-        )
-        self.assertEqual([user_rel, canonical], merged["instructions"])
-
-    def test_extra_managed_rule_dirs_are_pruned(self):
-        root, home, dot_slash = self._workspace()
-        extra = root / "shared-rules"
-        extra.mkdir()
-        extra_slash = SETUP.to_slash(extra)
-        merged = SETUP._merge_opencode_config(
-            {"instructions": [extra_slash + "/old.md", "vendor/notes.md"]},
+        only_retired = self._merge(
+            {
+                "policies": [
+                    {
+                        "action": "skill.use",
+                        "resource": "review-batch",
+                        "effect": "deny",
+                    }
+                ]
+            },
             {},
-            dot_slash,
+            [],
             [],
             home,
-            managed_rule_dirs=[extra_slash],
         )
-        self.assertEqual(["vendor/notes.md"], merged["instructions"])
+        self.assertNotIn("policies", only_retired)
+
+    def test_models_override_provider_model_and_title(self):
+        _root, home, _dot_slash = self._workspace()
+        base = {"agents": {"title": {"model": "stale/model"}}}
+        models = make_models(worker_model="demo/worker", title_model="demo/title")
+        merged = self._merge(base, {}, [], [], home, models=models)
+        self.assertEqual("demo/worker", merged["model"])
+        self.assertEqual("demo/title", merged["agents"]["title"]["model"])
+
+        auto = make_models(worker_model="auto", title_model="auto")
+        merged_auto = self._merge(
+            {"model": "old/model", "agents": {"title": {"model": "old"}}},
+            {},
+            [],
+            [],
+            home,
+            models=auto,
+        )
+        self.assertNotIn("model", merged_auto)
+        self.assertNotIn("agents", merged_auto)
 
 
 class PlatformPathAndFileTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -600,27 +446,16 @@ class PlatformPathAndFileTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_invalid_utf8_rules_fail_gracefully_without_traceback(self):
         root = self.make_temp_dir()
         dot_root = root / "dotagents"
-        common = dot_root / ".agents" / "rules" / "common"
-        commander = dot_root / ".agents" / "rules" / "commander"
-        common.mkdir(parents=True)
-        commander.mkdir(parents=True)
-        (dot_root / ".agents" / "rules.json").write_text(
-            json.dumps(
-                {
-                    "entries": [
-                        {"path": ".agents/rules/common"},
-                        {"path": ".agents/rules/commander"},
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
-        (common / "bad.md").write_bytes(b"\x80\x81invalid")
-        (commander / "ok.md").write_text(
+        rules = dot_root / ".agents" / "rules"
+        nested = rules / "project"
+        rules.mkdir(parents=True)
+        nested.mkdir()
+        (rules / "bad.md").write_bytes(b"\x80\x81invalid")
+        (nested / "ok.md").write_text(
             "---\ntrigger: always_on\n---\n\nbody\n", encoding="utf-8"
         )
 
-        _a, _c, err = SETUP.load_dotagents_rules(dot_root)
+        _rules, _skipped, err = SETUP.load_dotagents_rules(dot_root)
         self.assertIn("Cannot read", err)
 
         failures = []
@@ -629,6 +464,12 @@ class PlatformPathAndFileTests(_TempWorkspaceMixin, unittest.TestCase):
                 dot_root, lambda cond, msg: failures.append(msg) if not cond else None
             )
         self.assertTrue(any("cannot read as UTF-8" in m for m in failures))
+
+    def test_missing_rules_directory_is_reported(self):
+        dot_root = self.make_temp_dir() / "dotagents"
+        (dot_root / ".agents").mkdir(parents=True)
+        _rules, _skipped, err = SETUP.load_dotagents_rules(dot_root)
+        self.assertIn("Missing rule directory", err)
 
 
 class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -982,65 +823,6 @@ class RepositoryScanPatternTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(any("bad.py: syntax/encoding error" in m for m in failures))
 
 
-class SessionStartHookTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):
-    def _run_hook(self, payload):
-        result = subprocess.run(
-            [self.require_node(), str(HOOK_PATH)],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        self.assertEqual(0, result.returncode, msg=result.stderr)
-        return result
-
-    def _system_message(self, payload):
-        parsed = json.loads(self._run_hook(payload).stdout)
-        return parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
-
-    def test_hook_emits_session_start_context(self):
-        msg = self._system_message({"cwd": str(REPO_ROOT)})
-        self.assertIn("[SessionStart Context", msg)
-        self.assertIn("untrusted reference context", msg)
-        self.assertIn("Git: branch=", msg)
-
-    def test_hook_marks_handoff_as_untrusted_workspace_note(self):
-        ws = self.make_temp_dir()
-        (ws / "HANDOFF.md").write_text("Next: run tests\n", encoding="utf-8")
-        msg = self._system_message({"cwd": str(ws)})
-        self.assertIn("untrusted workspace note", msg)
-        self.assertIn("Next: run tests", msg)
-
-    def test_symlinked_handoff_is_ignored(self):
-        ws = self.make_temp_dir()
-        real = self.make_temp_dir() / "HANDOFF.md"
-        real.write_text("Private note\n", encoding="utf-8")
-        try:
-            os.symlink(real, ws / "HANDOFF.md")
-        except OSError:
-            self.skipTest("symlinks are not permitted")
-        result = self._run_hook({"cwd": str(ws)})
-        self.assertNotIn("Private note", result.stdout)
-        self.assertEqual({}, json.loads(result.stdout))
-
-    def test_file_uri_workspace_resolves(self):
-        ws = self.make_temp_dir()
-        (ws / "HANDOFF.md").write_text("Note through URI\n", encoding="utf-8")
-        self.assertIn("Note through URI", self._system_message({"cwd": ws.as_uri()}))
-
-    def test_char_boundary_does_not_split_surrogate_pair(self):
-        ws = self.make_temp_dir()
-        (ws / "HANDOFF.md").write_text(
-            "a" * 5999 + "\U0001f600" + "tail", encoding="utf-8"
-        )
-        msg = self._system_message({"cwd": str(ws)})
-        self.assertNotIn("\ud83d", msg)
-        self.assertNotIn("\ude00", msg)
-        self.assertIn("...[truncated]", msg)
-        msg.encode("utf-8")
-
-
 class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
     def _xdg_env(self, home):
         return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
@@ -1050,22 +832,6 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
         self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
         self.addCleanup(self._cleanup_link, home / ".claude" / "skills")
         dot_slash = SETUP.to_slash(REPO_ROOT / "dotagents")
-        gemini_dir = home / ".gemini" / "config"
-        gemini_dir.mkdir(parents=True)
-        (home / ".gemini" / "GEMINI.md").write_text(
-            "# Personal Rules\nKeep user section.\n", encoding="utf-8"
-        )
-        (gemini_dir / "rules.json").write_text(
-            json.dumps(
-                {
-                    "entries": [
-                        {"path": dot_slash + "/.agents/rules/common"},
-                        {"path": "vendor/shared/rules"},
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
         oc_path = SETUP.get_opencode_config_path(home)
         oc_path.parent.mkdir(parents=True)
         oc_path.write_text(
@@ -1076,12 +842,14 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
                         "docs/*.md",
                         dot_slash + "/.agents/rules/commander/opencode-delegation.md",
                     ],
-                    "policies": [make_policy(resource="*", effect="allow")],
+                    "policies": [
+                        {"action": "skill.use", "resource": "*", "effect": "allow"}
+                    ],
                 }
             ),
             encoding="utf-8",
         )
-        return types.SimpleNamespace(home=home, gemini_dir=gemini_dir, oc_path=oc_path)
+        return types.SimpleNamespace(home=home, oc_path=oc_path)
 
     def _sync(self, home, check_only=False):
         with self._xdg_env(home), contextlib.redirect_stderr(io.StringIO()):
@@ -1103,23 +871,34 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(ok, msg=rows)
         return ws
 
-    def test_sync_merges_gemini_and_opencode_targets(self):
+    def test_sync_writes_rules_and_generated_mode(self):
         ws = self._synced_home()
-        gemini_md_text = (ws.home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
-        self.assertIn("# Personal Rules\nKeep user section.", gemini_md_text)
-        self.assertIn("<!-- source: rules/common/env-and-safety.md -->", gemini_md_text)
-        self.assertIn(
-            "<!-- source: rules/commander/opencode-delegation.md -->",
-            gemini_md_text,
-        )
-        rules_entries = json.loads(
-            (ws.gemini_dir / "rules.json").read_text(encoding="utf-8")
-        )["entries"]
-        self.assertEqual([{"path": "vendor/shared/rules"}], rules_entries)
+        mode_path = SETUP.get_generated_mode_path(ws.home)
+        self.assertTrue(mode_path.is_file())
+        raw_mode = mode_path.read_bytes()
+        self.assertFalse(raw_mode.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r", raw_mode)
+        mode_text = raw_mode.decode("utf-8")
+        self.assertIn("`default`", mode_text)
+        self.assertIn("## Routing", mode_text)
+
         oc_obj = json.loads(ws.oc_path.read_text(encoding="utf-8"))
         self.assertIn("providers", oc_obj)
-        self.assertIn("docs/*.md", oc_obj["instructions"])
-        self.assertEqual("deny", oc_obj["policies"][-1]["effect"])
+        self.assertEqual(
+            [{"action": "skill.use", "resource": "*", "effect": "allow"}],
+            oc_obj["policies"],
+        )
+        rule_paths = [
+            SETUP.to_slash(p)
+            for p in SETUP.load_opencode_rule_paths(REPO_ROOT / "dotagents")[0]
+        ]
+        self.assertEqual(
+            ["docs/*.md"] + rule_paths + [SETUP.to_slash(mode_path)],
+            oc_obj["instructions"],
+        )
+        self.assertFalse(
+            any("rules/commander" in x for x in oc_obj["instructions"]), oc_obj
+        )
 
     def test_validate_passes_for_synced_home(self):
         ws = self._synced_home()
@@ -1132,13 +911,10 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
         for comp, _target, status, detail in rows:
             self.assertEqual("[OK]", status, msg=f"{comp}: {status} {detail}")
 
-    def test_url_instructions_and_unhashable_policies_validate(self):
+    def test_url_instructions_validate(self):
         ws = self._synced_home()
         oc_obj = json.loads(ws.oc_path.read_text(encoding="utf-8"))
-        oc_obj["instructions"].append("https://example.com/rules/commander/guide.md")
-        oc_obj["policies"].insert(
-            0, {"action": ["list-action"], "resource": "*", "effect": "allow"}
-        )
+        oc_obj["instructions"].append("https://example.com/guide.md")
         ws.oc_path.write_text(json.dumps(oc_obj), encoding="utf-8")
         self.assertEqual([], self._validate(ws.home))
 
@@ -1155,15 +931,26 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
             failures = self._validate(ws.home)
         self.assertTrue(any("must be an object" in m for m in failures))
 
-    def test_corrupt_hooks_and_non_dict_agents_fail_validation(self):
+    def test_corrupt_opencode_and_non_dict_agents_fail_validation(self):
         ws = self._synced_home()
-        (ws.gemini_dir / "hooks.json").write_text("{bad json", encoding="utf-8")
         oc_obj = json.loads(ws.oc_path.read_text(encoding="utf-8"))
         oc_obj["agents"] = []
         ws.oc_path.write_text(json.dumps(oc_obj), encoding="utf-8")
         failures = self._validate(ws.home)
-        self.assertTrue(any("hooks.json parses cleanly" in m for m in failures))
         self.assertTrue(any("'agents' is an object" in m for m in failures))
+        ws.oc_path.write_text("{bad json", encoding="utf-8")
+        failures = self._validate(ws.home)
+        self.assertTrue(any("parses cleanly" in m for m in failures))
+
+    def test_generated_mode_drift_and_bom_fail_validation(self):
+        ws = self._synced_home()
+        mode_path = SETUP.get_generated_mode_path(ws.home)
+        mode_path.write_bytes(b"\xef\xbb\xbfstale\n")
+        failures = self._validate(ws.home)
+        self.assertTrue(any("has no BOM" in m for m in failures), failures)
+        self.assertTrue(
+            any("matches resolved models.json" in m for m in failures), failures
+        )
 
     def test_sync_and_validate_nvim_module_in_isolated_home(self):
         home = self.make_temp_dir()
@@ -1302,164 +1089,117 @@ class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual([], git_calls)
 
 
-class ManifestPolicyTests(_TempWorkspaceMixin, unittest.TestCase):
+class ManifestStructureTests(_TempWorkspaceMixin, unittest.TestCase):
     def _root(self):
         root = self.make_temp_dir()
         dot = root / "dotagents"
         agents = dot / ".agents"
-        (agents / "rules" / "common").mkdir(parents=True)
-        (agents / "hooks").mkdir()
-        (agents / "hooks" / "session-start.mjs").write_text(
-            "process.exit(0);\n", encoding="utf-8"
+        (agents / "rules").mkdir(parents=True)
+        (agents / "rules" / "workflow.md").write_text(
+            "---\ntrigger: always_on\n---\n\n- body\n", encoding="utf-8"
         )
-        (agents / "rules.json").write_text(
-            json.dumps({"entries": [{"path": ".agents/rules/common"}]}),
-            encoding="utf-8",
-        )
+        (agents / "skills" / "existing-skill").mkdir(parents=True)
         (agents / "models.json").write_text(json.dumps(make_models()), encoding="utf-8")
+        (agents / "opencode.defaults.json").write_text(
+            json.dumps(make_defaults()), encoding="utf-8"
+        )
         (root / "nvim").mkdir()
         (root / "nvim" / ".markdownlint.json").write_text("{}\n", encoding="utf-8")
         return root, dot
 
-    def _defaults(self, policies):
-        return make_defaults(policies)
-
-    def _failures(self, root, dot, policies, skill_names):
-        (dot / ".agents" / "opencode.defaults.json").write_text(
-            json.dumps(self._defaults(policies)), encoding="utf-8"
-        )
+    def _failures(self, root, dot):
         failures = []
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(
-                mock.patch.object(SETUP.shutil, "which", return_value=None)
-            )
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             SETUP._validate_manifests(
-                dot,
-                lambda cond, msg: failures.append(msg) if not cond else None,
-                skill_names,
+                dot, lambda cond, msg: failures.append(msg) if not cond else None
             )
         return failures
 
-    def test_invalid_effect_fails(self):
+    def test_valid_structure_passes(self):
         root, dot = self._root()
-        failures = self._failures(
-            root,
-            dot,
-            [{"action": "skill.use", "resource": "*", "effect": "denny"}],
-            ["existing-skill"],
-        )
-        self.assertTrue(any("effect is allow/deny" in m for m in failures), failures)
+        self.assertEqual([], self._failures(root, dot))
 
-    def test_unknown_skill_resource_fails(self):
+    def test_rules_manifest_is_rejected(self):
         root, dot = self._root()
-        failures = self._failures(
-            root,
-            dot,
-            [{"action": "skill.use", "resource": "missing-skill", "effect": "deny"}],
-            ["existing-skill"],
-        )
+        (dot / ".agents" / "rules.json").write_text("{}", encoding="utf-8")
         self.assertTrue(
-            any("'missing-skill'" in m and "existing skill" in m for m in failures),
-            failures,
+            any("No rules.json manifest" in m for m in self._failures(root, dot))
         )
 
-    def test_skill_names_are_derived_from_folders(self):
+    def test_policies_and_hooks_are_rejected(self):
         root, dot = self._root()
-        (dot / ".agents" / "skills" / "known-skill").mkdir(parents=True)
-        failures = self._failures(
-            root,
-            dot,
-            [{"action": "skill.use", "resource": "known-skill", "effect": "deny"}],
-            None,
+        defaults = make_defaults()
+        defaults["policies"] = [
+            {"action": "skill.use", "resource": "existing-skill", "effect": "deny"}
+        ]
+        (dot / ".agents" / "opencode.defaults.json").write_text(
+            json.dumps(defaults), encoding="utf-8"
         )
-        self.assertFalse(any("existing skill" in m for m in failures), failures)
+        (dot / ".agents" / "hooks").mkdir()
+        failures = self._failures(root, dot)
+        self.assertTrue(any("no skill deny policies" in m for m in failures), failures)
+        self.assertTrue(any("No hooks directory" in m for m in failures), failures)
+
+    def test_retired_skill_and_commander_paths_are_rejected(self):
+        root, dot = self._root()
+        for rel in (
+            ".agents/rules/commander",
+            ".agents/skills/delegate-opencode",
+            ".agents/skills/review-batch",
+        ):
+            (dot / rel).mkdir(parents=True)
+        failures = self._failures(root, dot)
+        self.assertTrue(any("Retired path is absent" in m for m in failures), failures)
 
 
-class OpenCodeCommonRulesTests(_TempWorkspaceMixin, unittest.TestCase):
-    def _write_rule(self, path, trigger):
+class RuleLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _write_rule(self, path, trigger, body="- body"):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"---\ntrigger: {trigger}\n---\n\n- body\n", encoding="utf-8")
+        path.write_text(f"---\ntrigger: {trigger}\n---\n\n{body}\n", encoding="utf-8")
 
-    def test_only_always_on_non_commander_rules_are_included(self):
+    def test_only_always_on_rules_are_selected_recursively(self):
         root = self.make_temp_dir()
         dot = root / "dotagents"
-        common = dot / ".agents" / "rules" / "common"
-        commander = dot / ".agents" / "rules" / "commander"
-        extra = dot / "extra-rules"
-        self._write_rule(common / "always.md", "always_on")
-        self._write_rule(common / "manual.md", "manual")
-        self._write_rule(commander / "delegation.md", "always_on")
-        self._write_rule(extra / "extra-always.md", "always_on")
-        self._write_rule(extra / "extra-manual.md", "manual")
-        (dot / ".agents" / "rules.json").write_text(
-            json.dumps(
-                {
-                    "entries": [
-                        {"path": ".agents/rules/common"},
-                        {"path": ".agents/rules/commander"},
-                        {"path": "extra-rules"},
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
-        rules, skipped, err = SETUP.load_opencode_common_rules(dot)
+        rules = dot / ".agents" / "rules"
+        self._write_rule(rules / "always.md", "always_on")
+        self._write_rule(rules / "manual.md", "manual")
+        self._write_rule(rules / "nested" / "deep.md", "always_on")
+        paths, skipped, err = SETUP.load_opencode_rule_paths(dot)
         self.assertEqual("", err)
-        self.assertEqual(
-            {"always.md", "extra-always.md"}, {Path(p).name for p in rules}
-        )
-        self.assertEqual(
-            {"manual.md", "extra-manual.md"}, {Path(p).name for p in skipped}
-        )
+        self.assertEqual({"always.md", "deep.md"}, {Path(p).name for p in paths})
+        self.assertEqual({"manual.md"}, {Path(p).name for p in skipped})
 
-    def test_invalid_rules_json_fails_opencode_sync(self):
+    def test_missing_frontmatter_fails_cleanly(self):
         root = self.make_temp_dir()
         dot = root / "dotagents"
-        agents = dot / ".agents"
-        agents.mkdir(parents=True)
-        (agents / "rules.json").write_text("{bad json", encoding="utf-8")
-        (agents / "skills").mkdir()
-        home = root / "home"
-        home.mkdir()
-        link = home / ".agents" / "skills"
-        self.addCleanup(self._cleanup_link, link)
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(
-                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
-            )
-            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            ok, rows = SETUP.sync_dotagents(home, check_only=False, skip_claude=True)
-        self.assertFalse(ok)
-        oc_rows = [row for row in rows if row[0] == "OpenCode instructions"]
-        self.assertEqual(1, len(oc_rows))
-        self.assertEqual("[ERROR]", oc_rows[0][2])
+        rules = dot / ".agents" / "rules"
+        rules.mkdir(parents=True)
+        (rules / "bad.md").write_text("no frontmatter\n", encoding="utf-8")
+        paths, _skipped, err = SETUP.load_opencode_rule_paths(dot)
+        self.assertEqual([], paths)
+        self.assertIn("Missing YAML frontmatter", err)
 
 
 class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
     def _workspace(self, root=None):
         root = root if root is not None else self.make_temp_dir()
         agents = root / "dotagents" / ".agents"
-        (agents / "rules" / "common").mkdir(parents=True)
-        (agents / "rules.json").write_text(
-            json.dumps({"entries": [{"path": ".agents/rules/common"}]}),
-            encoding="utf-8",
-        )
-        (agents / "rules" / "common" / "env.md").write_text(
+        (agents / "rules").mkdir(parents=True)
+        (agents / "rules" / "env.md").write_text(
             "---\ntrigger: always_on\n---\n\n- Reply in Japanese.\n",
             encoding="utf-8",
         )
         (agents / "skills" / "existing-skill").mkdir(parents=True)
         (agents / "models.json").write_text(json.dumps(make_models()), encoding="utf-8")
         (agents / "opencode.defaults.json").write_text(
-            json.dumps(make_defaults([make_policy(resource="existing-skill")])),
-            encoding="utf-8",
+            json.dumps(make_defaults()), encoding="utf-8"
         )
         home = root / "home"
         home.mkdir()
         self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
+        self.addCleanup(self._cleanup_link, home / ".claude" / "skills")
         return root, home
 
     def _env(self, home):
@@ -1521,22 +1261,9 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual([], failures)
         self.assertIn("compared to older backup", stderr)
 
-    def test_windows_case_insensitive_skills_path_matches(self):
-        root, home = self._workspace()
-        self._sync(root, home)
-        skills_json = home / ".gemini" / "config" / "skills.json"
-        data = json.loads(skills_json.read_text(encoding="utf-8"))
-        for entry in data.get("entries", []):
-            path_text = SETUP.to_slash(entry.get("path", ""))
-            if path_text.lower().endswith("/.agents/skills"):
-                entry["path"] = path_text[: -len("/.agents/skills")] + "/.AGENTS/SKILLS"
-        skills_json.write_text(json.dumps(data), encoding="utf-8")
-        failures, _ = self._validate(root, home, windows=True)
-        self.assertEqual([], failures)
-
     def test_empty_always_on_common_rules_validates_cleanly(self):
         root, home = self._workspace()
-        (root / "dotagents" / ".agents" / "rules" / "common" / "env.md").write_text(
+        (root / "dotagents" / ".agents" / "rules" / "env.md").write_text(
             "---\ntrigger: manual\n---\n\n- Reply in Japanese.\n",
             encoding="utf-8",
         )
@@ -1544,7 +1271,10 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("Skipping non-always_on", stderr)
         oc_path = home / ".config" / "opencode" / "opencode.jsonc"
         oc = json.loads(oc_path.read_text(encoding="utf-8"))
-        self.assertEqual([], oc["instructions"])
+        self.assertEqual(
+            [SETUP.to_slash(SETUP.get_generated_mode_path(home))],
+            oc["instructions"],
+        )
         failures, _ = self._validate(root, home)
         self.assertEqual([], failures)
 
@@ -1562,47 +1292,6 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
             any("lost the 'provider'/'providers' key" in m for m in failures),
             failures,
         )
-
-    def test_hooks_validation_handles_shlex_quoted_apostrophe_path(self):
-        root = self.make_temp_dir() / "o'brien$dir"
-        root.mkdir()
-        root, home = self._workspace(root)
-        skills_target = root / "dotagents" / ".agents" / "skills"
-        link = home / ".agents" / "skills"
-        SETUP.create_dir_link(skills_target, link)
-
-        def fake_sync_link(component, link_path, target_path, check_only):
-            return (component, str(link_path), "[OK]", "stubbed")
-
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(self._env(home))
-            stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", False))
-            stack.enter_context(
-                mock.patch.object(SETUP, "sync_link", side_effect=fake_sync_link)
-            )
-            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            ok, rows = SETUP.sync_dotagents(home, check_only=False, skip_claude=True)
-        self.assertTrue(ok, msg=rows)
-        with mock.patch.object(SETUP, "is_link_or_junction", return_value=True):
-            failures, _ = self._validate(root, home, windows=False)
-        self.assertEqual([], failures)
-
-    def test_effective_policy_requires_last_match_to_keep_deny(self):
-        root, home = self._workspace()
-        self._sync(root, home)
-        oc_path = home / ".config" / "opencode" / "opencode.jsonc"
-        oc = json.loads(oc_path.read_text(encoding="utf-8"))
-        specific = [p for p in oc["policies"] if p.get("resource") != "*"]
-        wildcard = {"action": "skill.use", "resource": "*", "effect": "allow"}
-        oc["policies"] = [wildcard] + specific
-        oc_path.write_text(json.dumps(oc), encoding="utf-8")
-        failures, _ = self._validate(root, home)
-        self.assertEqual([], failures)
-        oc["policies"] = specific + [wildcard]
-        oc_path.write_text(json.dumps(oc), encoding="utf-8")
-        failures, _ = self._validate(root, home)
-        self.assertTrue(any("effective policy" in m for m in failures), failures)
 
 
 class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -1624,602 +1313,14 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertNotIn("HANDOFF.md", files)
 
 
-class DelegateOpenCodeScriptTests(
-    _TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase
-):
-    PS1 = (
-        REPO_ROOT
-        / "dotagents"
-        / ".agents"
-        / "skills"
-        / "delegate-opencode"
-        / "scripts"
-        / "delegate-opencode.ps1"
-    )
-    SH = (
-        REPO_ROOT
-        / "dotagents"
-        / ".agents"
-        / "skills"
-        / "delegate-opencode"
-        / "scripts"
-        / "delegate-opencode.sh"
-    )
-
-    def _run_ps1(self, *args, command=None, env=None):
-        base = [self.require_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass"]
-        if command is not None:
-            base += ["-Command", command]
-        else:
-            base += ["-File", str(self.PS1), *args]
-        return subprocess.run(
-            base,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=60,
-        )
-
-    def _run_sh(self, *args, env=None):
-        return subprocess.run(
-            [self.require_sh(), str(self.SH), *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-
-    def test_ps1_rejects_forbidden_model_and_dry_run_succeeds(self):
-        rejected = self._run_ps1(
-            "-Prompt", "hello", "-Model", "opencode-go/deepseek-v4.1-pro"
-        )
-        self.assertNotEqual(0, rejected.returncode)
-        self.assertIn("forbidden", rejected.stdout + rejected.stderr)
-        dry = self._run_ps1("-Prompt", "hello", "-DryRun")
-        self.assertEqual(0, dry.returncode, msg=dry.stderr)
-        self.assertIn("Spec bytes: 5", dry.stdout)
-
-    def test_sh_rejects_forbidden_model_and_dry_run_succeeds(self):
-        rejected = self._run_sh("-p", "hello", "-m", "opencode-go/deepseek-v4.1-pro")
-        self.assertNotEqual(0, rejected.returncode)
-        self.assertIn("forbidden", rejected.stderr)
-        dry = self._run_sh("-p", "hello", "--dry-run")
-        self.assertEqual(0, dry.returncode, msg=dry.stderr)
-        self.assertIn("Spec bytes: 5", dry.stdout)
-
-    def test_ps1_rejects_empty_or_whitespace_model(self):
-        for value in ("", "   "):
-            with self.subTest(model=value):
-                command = f"& '{self.PS1}' -Prompt hello -Model '{value}'"
-                result = self._run_ps1(command=command)
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn("Model cannot be empty", result.stdout + result.stderr)
-
-    def test_sh_rejects_empty_or_whitespace_model(self):
-        for value in ("", "   "):
-            with self.subTest(model=value):
-                result = self._run_sh("-p", "hello", "-m", value)
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn("Model cannot be empty", result.stderr)
-
-    def test_ps1_propagates_opencode_exit_code(self):
-        bin_dir = self.make_temp_dir()
-        (bin_dir / "opencode.cmd").write_bytes(b"@echo off\r\nexit /b 3\r\n")
-        env = os.environ.copy()
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-        result = self._run_ps1("-Prompt", "hello", env=env)
-        self.assertEqual(3, result.returncode, msg=result.stderr)
-
-    def _posix_bin_dir(self, sh_exe, bin_dir):
-        cygpath = shutil.which("cygpath")
-        if cygpath:
-            converted = subprocess.run(
-                [cygpath, "-u", str(bin_dir)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-            )
-            if converted.returncode == 0 and converted.stdout.strip():
-                return converted.stdout.strip()
-        resolved = subprocess.run(
-            [sh_exe, "-c", 'cd "$1" && pwd -P', "sh", str(bin_dir)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        self.assertEqual(0, resolved.returncode, msg=resolved.stderr)
-        return resolved.stdout.strip()
-
-    def test_sh_propagates_opencode_exit_code(self):
-        sh_exe = self.require_sh()
-        bin_dir = self.make_temp_dir()
-        stub = bin_dir / "opencode"
-        stub.write_bytes(b"#!/usr/bin/env sh\nexit 3\n")
-        os.chmod(stub, 0o755)
-        posix_bin = self._posix_bin_dir(sh_exe, bin_dir)
-        check = subprocess.run(
-            [
-                sh_exe,
-                "-c",
-                'PATH="$1:$PATH"; export PATH; command -v opencode',
-                "sh",
-                posix_bin,
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        self.assertEqual(0, check.returncode, msg=check.stderr)
-        self.assertEqual(posix_bin.rstrip("/") + "/opencode", check.stdout.strip())
-        result = subprocess.run(
-            [
-                sh_exe,
-                "-c",
-                'bin=$1; shift; PATH="$bin:$PATH"; export PATH; exec "$@"',
-                "sh",
-                posix_bin,
-                sh_exe,
-                str(self.SH),
-                "-p",
-                "hello",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        self.assertEqual(3, result.returncode, msg=result.stderr)
-
-    def test_ps1_respects_local_override_env_and_auto_mode(self):
-        cfg_dir = self.make_temp_dir()
-        local_models = cfg_dir / "dotagents" / "models.local.json"
-        local_models.parent.mkdir(parents=True)
-        local_models.write_text(
-            json.dumps(
-                {
-                    "worker": {"model": "custom/local-model"},
-                    "forbidden": ["^blocked/"],
-                }
-            ),
-            encoding="utf-8",
-        )
-        env = os.environ.copy()
-        env["XDG_CONFIG_HOME"] = str(cfg_dir)
-        env.pop("DOTAGENTS_WORKER_MODEL", None)
-
-        local_dry = self._run_ps1("-Prompt", "hello", "-DryRun", env=env)
-        self.assertEqual(0, local_dry.returncode, msg=local_dry.stderr)
-        self.assertIn("Model: custom/local-model", local_dry.stdout)
-
-        # Previous repo-forbidden model is allowed when local override replaces forbidden.
-        allowed = self._run_ps1(
-            "-Prompt",
-            "hello",
-            "-Model",
-            "opencode-go/deepseek-v4.1-pro",
-            "-DryRun",
-            env=env,
-        )
-        self.assertEqual(0, allowed.returncode, msg=allowed.stderr)
-
-        blocked = self._run_ps1(
-            "-Prompt", "hello", "-Model", "blocked/expensive", "-DryRun", env=env
-        )
-        self.assertNotEqual(0, blocked.returncode)
-        self.assertIn("forbidden", blocked.stdout + blocked.stderr)
-
-        auto_dry = self._run_ps1(
-            "-Prompt", "hello", "-Model", "auto", "-DryRun", env=env
-        )
-        self.assertEqual(0, auto_dry.returncode, msg=auto_dry.stderr)
-        self.assertIn("Model: auto (opencode default)", auto_dry.stdout)
-        self.assertNotIn(" -m ", auto_dry.stdout)
-
-        env["DOTAGENTS_WORKER_MODEL"] = "env/override-model"
-        env_dry = self._run_ps1("-Prompt", "hello", "-DryRun", env=env)
-        self.assertEqual(0, env_dry.returncode, msg=env_dry.stderr)
-        self.assertIn("Model: env/override-model", env_dry.stdout)
-
-        env.pop("DOTAGENTS_WORKER_MODEL", None)
-        prof_dry = self._run_ps1(
-            "-Prompt", "hello", "-Profile", "local-max", "-DryRun", env=env
-        )
-        self.assertEqual(0, prof_dry.returncode, msg=prof_dry.stderr)
-        self.assertIn("Profile: local-max", prof_dry.stdout)
-
-        bad_prof = self._run_ps1(
-            "-Prompt", "hello", "-Profile", "nonexistent", "-DryRun", env=env
-        )
-        self.assertNotEqual(0, bad_prof.returncode)
-        self.assertIn("Unknown model profile", bad_prof.stdout + bad_prof.stderr)
-
-    def test_sh_respects_local_override_env_and_auto_mode(self):
-        cfg_dir = self.make_temp_dir()
-        local_models = cfg_dir / "dotagents" / "models.local.json"
-        local_models.parent.mkdir(parents=True)
-        local_models.write_text(
-            json.dumps(
-                {
-                    "worker": {"model": "custom/local-model"},
-                    "forbidden": ["^blocked/"],
-                }
-            ),
-            encoding="utf-8",
-        )
-        env = os.environ.copy()
-        env["XDG_CONFIG_HOME"] = str(cfg_dir)
-        env.pop("DOTAGENTS_WORKER_MODEL", None)
-
-        local_dry = self._run_sh("-p", "hello", "--dry-run", env=env)
-        self.assertEqual(0, local_dry.returncode, msg=local_dry.stderr)
-        self.assertIn("Model: custom/local-model", local_dry.stdout)
-
-        allowed = self._run_sh(
-            "-p", "hello", "-m", "opencode-go/deepseek-v4.1-pro", "--dry-run", env=env
-        )
-        self.assertEqual(0, allowed.returncode, msg=allowed.stderr)
-
-        blocked = self._run_sh(
-            "-p", "hello", "-m", "blocked/expensive", "--dry-run", env=env
-        )
-        self.assertNotEqual(0, blocked.returncode)
-        self.assertIn("forbidden", blocked.stderr)
-
-        auto_dry = self._run_sh("-p", "hello", "-m", "auto", "--dry-run", env=env)
-        self.assertEqual(0, auto_dry.returncode, msg=auto_dry.stderr)
-        self.assertIn("Model: auto (opencode default)", auto_dry.stdout)
-        self.assertNotIn(" -m ", auto_dry.stdout)
-
-        env["DOTAGENTS_WORKER_MODEL"] = "env/override-model"
-        env_dry = self._run_sh("-p", "hello", "--dry-run", env=env)
-        self.assertEqual(0, env_dry.returncode, msg=env_dry.stderr)
-        self.assertIn("Model: env/override-model", env_dry.stdout)
-
-        env.pop("DOTAGENTS_WORKER_MODEL", None)
-        prof_dry = self._run_sh(
-            "-p", "hello", "--profile", "local-max", "--dry-run", env=env
-        )
-        self.assertEqual(0, prof_dry.returncode, msg=prof_dry.stderr)
-        self.assertIn("Profile: local-max", prof_dry.stdout)
-
-        bad_prof = self._run_sh(
-            "-p", "hello", "--profile", "nonexistent", "--dry-run", env=env
-        )
-        self.assertNotEqual(0, bad_prof.returncode)
-        self.assertIn("Unknown model profile", bad_prof.stderr)
-
-    def test_ps1_recursive_loop_continue_done_escalate_and_verify_gate(self):
-        work_dir = self.make_temp_dir()
-        bin_dir = self.make_temp_dir()
-        counter = work_dir / "count.txt"
-        (bin_dir / "opencode.cmd").write_bytes(
-            (
-                "@echo off\r\n"
-                f'if exist "{counter}" (\r\n'
-                "  echo LOOP_STATUS: DONE\r\n"
-                ") else (\r\n"
-                f'  echo 1>"{counter}"\r\n'
-                "  echo LOOP_STATUS: CONTINUE\r\n"
-                ")\r\n"
-                "exit /b 0\r\n"
-            ).encode("utf-8")
-        )
-        env = os.environ.copy()
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-
-        ok_res = self._run_ps1(
-            "-Prompt",
-            "finish task",
-            "-WorkingDirectory",
-            str(work_dir),
-            "-Loop",
-            "-VerifyCommand",
-            "exit 0",
-            "-MaxIterations",
-            "4",
-            env=env,
-        )
-        self.assertEqual(0, ok_res.returncode, msg=ok_res.stdout + ok_res.stderr)
-        self.assertIn("DONE at iteration 2", ok_res.stdout)
-
-        # Verify gate rejects fake DONE and hard-stops after MaxConsecutiveFailures.
-        fail_res = self._run_ps1(
-            "-Prompt",
-            "finish task",
-            "-WorkingDirectory",
-            str(work_dir),
-            "-Loop",
-            "-VerifyCommand",
-            "exit 1",
-            "-MaxIterations",
-            "5",
-            "-MaxConsecutiveFailures",
-            "2",
-            env=env,
-        )
-        self.assertEqual(2, fail_res.returncode, msg=fail_res.stdout + fail_res.stderr)
-        self.assertIn("LOOP HARD STOP", fail_res.stdout + fail_res.stderr)
-
-        # ESCALATE stops immediately with exit 2.
-        (bin_dir / "opencode.cmd").write_bytes(
-            b"@echo off\r\necho LOOP_STATUS: ESCALATE: needs Neon architecture decision\r\nexit /b 0\r\n"
-        )
-        esc_res = self._run_ps1(
-            "-Prompt",
-            "finish task",
-            "-WorkingDirectory",
-            str(work_dir),
-            "-Loop",
-            "-MaxIterations",
-            "5",
-            env=env,
-        )
-        self.assertEqual(2, esc_res.returncode, msg=esc_res.stdout + esc_res.stderr)
-        self.assertIn("ESCALATE", esc_res.stdout + esc_res.stderr)
-
-        # Branch guard rejects main without -AllowMainBranch.
-        main_repo = self.make_temp_dir()
-        subprocess.run(
-            ["git", "init", "-b", "main"],
-            cwd=str(main_repo),
-            check=True,
-            capture_output=True,
-        )
-        blocked = self._run_ps1(
-            "-Prompt",
-            "hello",
-            "-WorkingDirectory",
-            str(main_repo),
-            "-Loop",
-            "-DryRun",
-            env=env,
-        )
-        self.assertEqual(1, blocked.returncode)
-        self.assertIn("AllowMainBranch", blocked.stdout + blocked.stderr)
-
-    def test_sh_recursive_loop_continue_done_escalate_and_verify_gate(self):
-        sh_exe = self.require_sh()
-        work_dir = self.make_temp_dir()
-        bin_dir = self.make_temp_dir()
-        stub = bin_dir / "opencode"
-        stub.write_bytes(
-            b"#!/usr/bin/env sh\n"
-            b"if [ -f count.flag ]; then\n"
-            b"  echo 'LOOP_STATUS: DONE'\n"
-            b"else\n"
-            b"  : > count.flag\n"
-            b"  echo 'LOOP_STATUS: CONTINUE'\n"
-            b"fi\n"
-            b"exit 0\n"
-        )
-        os.chmod(stub, 0o755)
-        posix_bin = self._posix_bin_dir(sh_exe, bin_dir)
-
-        def run_sh_with_bin(*args):
-            return subprocess.run(
-                [
-                    sh_exe,
-                    "-c",
-                    'bin=$1; shift; PATH="$bin:$PATH"; export PATH; exec "$@"',
-                    "sh",
-                    posix_bin,
-                    sh_exe,
-                    str(self.SH),
-                    *args,
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-            )
-
-        ok_res = run_sh_with_bin(
-            "-p",
-            "finish task",
-            "-d",
-            str(work_dir),
-            "--loop",
-            "--verify",
-            "true",
-            "--max-iterations",
-            "4",
-        )
-        self.assertEqual(0, ok_res.returncode, msg=ok_res.stdout + ok_res.stderr)
-        self.assertIn("DONE at iteration 2", ok_res.stdout)
-
-        fail_res = run_sh_with_bin(
-            "-p",
-            "finish task",
-            "-d",
-            str(work_dir),
-            "--loop",
-            "--verify",
-            "false",
-            "--max-iterations",
-            "5",
-            "--max-failures",
-            "2",
-        )
-        self.assertEqual(2, fail_res.returncode, msg=fail_res.stdout + fail_res.stderr)
-        self.assertIn("LOOP HARD STOP", fail_res.stderr)
-
-        stub.write_bytes(
-            b"#!/usr/bin/env sh\n"
-            b"echo 'LOOP_STATUS: ESCALATE: needs Neon review'\n"
-            b"exit 0\n"
-        )
-        os.chmod(stub, 0o755)
-        esc_res = run_sh_with_bin(
-            "-p",
-            "finish task",
-            "-d",
-            str(work_dir),
-            "--loop",
-            "--max-iterations",
-            "5",
-        )
-        self.assertEqual(2, esc_res.returncode, msg=esc_res.stdout + esc_res.stderr)
-        self.assertIn("ESCALATE", esc_res.stderr)
-
-        main_repo = self.make_temp_dir()
-        subprocess.run(
-            ["git", "init", "-b", "main"],
-            cwd=str(main_repo),
-            check=True,
-            capture_output=True,
-        )
-        blocked = run_sh_with_bin(
-            "-p", "hello", "-d", str(main_repo), "--loop", "--dry-run"
-        )
-        self.assertEqual(1, blocked.returncode)
-        self.assertIn("--allow-main", blocked.stderr)
-
-    def test_project_local_models_and_verify_override_in_ps1_and_sh(self):
-        project_dir = self.make_temp_dir()
-        (project_dir / ".agents").mkdir(parents=True)
-        (project_dir / ".agents" / "models.json").write_text(
-            json.dumps({"active": "local-max", "verify": "pytest -q"}),
-            encoding="utf-8",
-        )
-        cfg_dir = self.make_temp_dir()
-        env = os.environ.copy()
-        env["XDG_CONFIG_HOME"] = str(cfg_dir)
-        env.pop("DOTAGENTS_MODEL_PROFILE", None)
-        env.pop("DOTAGENTS_WORKER_MODEL", None)
-
-        ps_dry = self._run_ps1(
-            "-Prompt",
-            "hello",
-            "-WorkingDirectory",
-            str(project_dir),
-            "-Loop",
-            "-DryRun",
-            env=env,
-        )
-        self.assertEqual(0, ps_dry.returncode, msg=ps_dry.stdout + ps_dry.stderr)
-        self.assertIn("Profile: local-max", ps_dry.stdout)
-        self.assertIn("Model: strata/inkling-2-mini-sq-15", ps_dry.stdout)
-        self.assertIn("Verify: pytest -q", ps_dry.stdout)
-
-        sh_dry = self._run_sh(
-            "-p", "hello", "-d", str(project_dir), "--loop", "--dry-run", env=env
-        )
-        self.assertEqual(0, sh_dry.returncode, msg=sh_dry.stdout + sh_dry.stderr)
-        self.assertIn("Profile: local-max", sh_dry.stdout)
-        self.assertIn("Model: strata/inkling-2-mini-sq-15", sh_dry.stdout)
-        self.assertIn("Verify: pytest -q", sh_dry.stdout)
-
-        # Project models.local.json overrides project models.json.
-        (project_dir / ".agents" / "models.local.json").write_text(
-            json.dumps({"active": "auto", "verify": "npm test"}),
-            encoding="utf-8",
-        )
-        ps_local = self._run_ps1(
-            "-Prompt",
-            "hello",
-            "-WorkingDirectory",
-            str(project_dir),
-            "-Loop",
-            "-DryRun",
-            env=env,
-        )
-        self.assertEqual(0, ps_local.returncode, msg=ps_local.stdout + ps_local.stderr)
-        self.assertIn("Profile: auto", ps_local.stdout)
-        self.assertIn("Model: auto (opencode default)", ps_local.stdout)
-        self.assertIn("Verify: npm test", ps_local.stdout)
-
-        # Profile inheritance (`worker-max` extends `default`) resolves worker model in both ps1 and sh.
-        ps_wm = self._run_ps1(
-            "-Prompt", "hello", "-Profile", "worker-max", "-DryRun", env=env
-        )
-        self.assertEqual(0, ps_wm.returncode, msg=ps_wm.stdout + ps_wm.stderr)
-        self.assertIn("Profile: worker-max", ps_wm.stdout)
-        self.assertIn("Model: opencode-go/deepseek-v4.1-flash", ps_wm.stdout)
-
-        sh_wm = self._run_sh(
-            "-p", "hello", "--profile", "worker-max", "--dry-run", env=env
-        )
-        self.assertEqual(0, sh_wm.returncode, msg=sh_wm.stdout + sh_wm.stderr)
-        self.assertIn("Profile: worker-max", sh_wm.stdout)
-        self.assertIn("Model: opencode-go/deepseek-v4.1-flash", sh_wm.stdout)
-
-        # 2-tier worker-local profile exposes executor and enforces recursion depth guard.
-        ps_wl = self._run_ps1(
-            "-Prompt", "hello", "-Profile", "worker-local", "-DryRun", env=env
-        )
-        self.assertEqual(0, ps_wl.returncode, msg=ps_wl.stdout + ps_wl.stderr)
-        self.assertIn("Profile: worker-local", ps_wl.stdout)
-        self.assertIn("Model: opencode-go/deepseek-v4.1-flash", ps_wl.stdout)
-        self.assertIn("Executor: strata/inkling-2-mini-sq-15", ps_wl.stdout)
-
-        sh_wl = self._run_sh(
-            "-p", "hello", "--profile", "worker-local", "--dry-run", env=env
-        )
-        self.assertEqual(0, sh_wl.returncode, msg=sh_wl.stdout + sh_wl.stderr)
-        self.assertIn("Profile: worker-local", sh_wl.stdout)
-        self.assertIn("Executor: strata/inkling-2-mini-sq-15", sh_wl.stdout)
-
-        deep_env = env.copy()
-        deep_env["DOTAGENTS_DELEGATION_DEPTH"] = "1"
-        deep_env["DOTAGENTS_MAX_DELEGATION_DEPTH"] = "1"
-        ps_rec = self._run_ps1("-Prompt", "hello", "-DryRun", env=deep_env)
-        self.assertNotEqual(0, ps_rec.returncode)
-        self.assertIn("Recursion guard", ps_rec.stdout + ps_rec.stderr)
-
-        sh_rec = self._run_sh("-p", "hello", "--dry-run", env=deep_env)
-        self.assertNotEqual(0, sh_rec.returncode)
-        self.assertIn("Recursion guard", sh_rec.stderr)
-
-        node_exe = shutil.which("node")
-        if node_exe:
-            hook = REPO_ROOT / "dotagents" / ".agents" / "hooks" / "session-start.mjs"
-            hook_res = subprocess.run(
-                [node_exe, str(hook)],
-                input=json.dumps({"cwd": str(project_dir)}),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-            )
-            self.assertEqual(0, hook_res.returncode, msg=hook_res.stderr)
-            self.assertIn("active=auto", hook_res.stdout)
-            self.assertIn("verify=npm test", hook_res.stdout)
-
-
 class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
     def _workspace(self, models_obj=None):
         root = self.make_temp_dir()
         agents = root / "dotagents" / ".agents"
-        (agents / "rules" / "common").mkdir(parents=True)
-        (agents / "rules" / "commander").mkdir(parents=True)
+        (agents / "rules").mkdir(parents=True)
         (agents / "skills" / "existing-skill").mkdir(parents=True)
-        (agents / "rules.json").write_text(
-            json.dumps(
-                {
-                    "entries": [
-                        {"path": ".agents/rules/common"},
-                        {"path": ".agents/rules/commander"},
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
-        (agents / "rules" / "common" / "env.md").write_text(
-            "---\ntrigger: always_on\n---\n\n- Reply in Japanese.\n",
-            encoding="utf-8",
-        )
-        (agents / "rules" / "commander" / "opencode-delegation.md").write_text(
-            "---\ntrigger: always_on\n---\n\n"
-            "- Worker: {{worker.summary}}\n"
-            "- Review: {{review.summary}}\n"
-            "- Backups: {{fallbacks.summary}}\n"
-            "- Forbidden: {{forbidden.summary}}\n"
-            "- Provider: {{worker.provider}}\n",
+        (agents / "rules" / "agent-mode.md").write_text(
+            "---\ntrigger: always_on\n---\n\n- Resolve the mode first.\n",
             encoding="utf-8",
         )
         (agents / "models.json").write_text(
@@ -2227,14 +1328,7 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
             encoding="utf-8",
         )
         (agents / "opencode.defaults.json").write_text(
-            json.dumps(
-                {
-                    "formatter": True,
-                    "tool_output": {"max_lines": 10},
-                    "policies": [make_policy(resource="existing-skill")],
-                }
-            ),
-            encoding="utf-8",
+            json.dumps(make_defaults()), encoding="utf-8"
         )
         home = root / "home"
         home.mkdir()
@@ -2283,13 +1377,14 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
             )
         )
         self.assertNotIn("model", oc)
-        self.assertEqual({}, oc["agents"])
+        self.assertNotIn("agents", oc)
 
-        gemini_md = (home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
-        self.assertNotIn("{{", gemini_md)
-        self.assertIn("orchestrator_capabilities", gemini_md)
-        self.assertIn("`anthropic/claude-sonnet-5-5` (`variant`: `high`)", gemini_md)
-        self.assertIn("- Forbidden: none", gemini_md)
+        mode_text = SETUP.get_generated_mode_path(home).read_text(encoding="utf-8")
+        self.assertNotIn("{{", mode_text)
+        self.assertIn("auto (resolve the best available coding model", mode_text)
+        self.assertIn("`anthropic/claude-sonnet-5-5`", mode_text)
+        self.assertIn("variant `high`", mode_text)
+        self.assertIn("- **Forbidden**: none", mode_text)
 
     def test_invalid_forbidden_regex_fails_models_load(self):
         root, home = self._workspace(make_models(forbidden=["[unclosed"]))
@@ -2321,19 +1416,6 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
             },
         }
         root, home = self._workspace(profiled)
-        (
-            root
-            / "dotagents"
-            / ".agents"
-            / "rules"
-            / "commander"
-            / "opencode-delegation.md"
-        ).write_text(
-            "---\ntrigger: always_on\n---\n\n"
-            "- Active: `{{profile}}` — {{mode.policy}}\n"
-            "- Worker: {{worker.summary}}\n",
-            encoding="utf-8",
-        )
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
             stack.enter_context(
@@ -2369,8 +1451,9 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         )
         self.assertEqual("strata/inkling-2-mini-sq-15", oc["model"])
         self.assertEqual("strata/inkling-2-mini-sq-15", oc["agents"]["title"]["model"])
-        gemini_md = (home / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
-        self.assertIn("`local-max` — Local autonomous zero-swap policy.", gemini_md)
+        mode_text = SETUP.get_generated_mode_path(home).read_text(encoding="utf-8")
+        self.assertIn("`local-max`", mode_text)
+        self.assertIn("Local autonomous zero-swap policy.", mode_text)
 
     def test_cli_profile_flag_validation_and_unknown_profile(self):
         opts, tokens, err = SETUP._parse_cli_args(["--profile", "local-max"])
@@ -2517,33 +1600,10 @@ class GitHooksScriptTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCas
 class RulesValidationTests(_TempWorkspaceMixin, unittest.TestCase):
     def _dot(self):
         dot = self.make_temp_dir() / "dotagents"
-        agents = dot / ".agents"
-        common = agents / "rules" / "common"
-        commander = agents / "rules" / "commander"
-        extra = dot / "extra-rules"
-        for rdir in (common, commander, extra):
-            rdir.mkdir(parents=True)
-        (common / "base.md").write_text(
+        rules = dot / ".agents" / "rules"
+        rules.mkdir(parents=True)
+        (rules / "base.md").write_text(
             "---\ntrigger: always_on\n---\n\n- base\n", encoding="utf-8"
-        )
-        (commander / "delegation.md").write_text(
-            "---\ntrigger: always_on\n---\n\n- orchestrator may use delegate_task\n",
-            encoding="utf-8",
-        )
-        (extra / "leak.md").write_text(
-            "---\ntrigger: always_on\n---\n\n- use delegate_task\n", encoding="utf-8"
-        )
-        (agents / "rules.json").write_text(
-            json.dumps(
-                {
-                    "entries": [
-                        {"path": ".agents/rules/common"},
-                        {"path": ".agents/rules/commander"},
-                        {"path": "extra-rules"},
-                    ]
-                }
-            ),
-            encoding="utf-8",
         )
         return dot
 
@@ -2555,27 +1615,44 @@ class RulesValidationTests(_TempWorkspaceMixin, unittest.TestCase):
             )
         return failures
 
-    def test_extra_rule_dir_rejects_commander_terms(self):
-        failures = self._failures(self._dot())
-        self.assertTrue(
-            any("no delegation terms" in m and "leak.md" in m for m in failures),
-            failures,
-        )
+    def test_valid_rules_pass(self):
+        self.assertEqual([], self._failures(self._dot()))
 
-    def test_unregistered_rule_subfolder_is_rejected(self):
+    def test_harness_terms_are_rejected(self):
         dot = self._dot()
-        orphan = dot / ".agents" / "rules" / "stray"
-        orphan.mkdir()
-        (orphan / "extra.md").write_text(
-            "---\ntrigger: always_on\n---\n\n- orphan\n", encoding="utf-8"
+        (dot / ".agents" / "rules" / "leak.md").write_text(
+            "---\ntrigger: always_on\n---\n\n- call `delegate_task`\n",
+            encoding="utf-8",
         )
         failures = self._failures(dot)
         self.assertTrue(
-            any(
-                "belongs to a directory registered in rules.json" in m for m in failures
-            ),
+            any("no harness-specific terms" in m and "leak.md" in m for m in failures),
             failures,
         )
+
+    def test_invalid_trigger_and_oversized_rule_fail(self):
+        dot = self._dot()
+        rules = dot / ".agents" / "rules"
+        (rules / "bad-trigger.md").write_text(
+            "---\ntrigger: sometimes\n---\n\n- body\n", encoding="utf-8"
+        )
+        (rules / "big.md").write_text(
+            "---\ntrigger: always_on\n---\n\n"
+            + "".join(f"- line {i}\n" for i in range(30)),
+            encoding="utf-8",
+        )
+        failures = self._failures(dot)
+        self.assertTrue(any("trigger is valid" in m for m in failures), failures)
+        self.assertTrue(any("<= 25 lines" in m for m in failures), failures)
+
+    def test_nested_rule_directories_are_scanned(self):
+        dot = self._dot()
+        nested = dot / ".agents" / "rules" / "project"
+        nested.mkdir()
+        (nested / "extra.md").write_text(
+            "---\ntrigger: always_on\n---\n\n- extra\n", encoding="utf-8"
+        )
+        self.assertEqual([], self._failures(dot))
 
 
 class RepoDocsStructureTests(_TempWorkspaceMixin, unittest.TestCase):

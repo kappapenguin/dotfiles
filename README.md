@@ -10,7 +10,7 @@ dotfiles/
 ├─ setup.py     # 統一セットアップ / 同期 / 更新 / 検証本体 (単一ファイル)
 ├─ setup        # POSIX (Linux/macOS/WSL/Git Bash) 用ランチャー
 ├─ setup.cmd    # Windows (PowerShell/cmd) から ./setup (.\setup) で呼ぶランチャー
-├─ dotagents/   # AI エージェント共通ルール・スキル・フック・OpenCode 既定設定
+├─ dotagents/   # AI エージェント共通ルール・スキル・モデルプロファイル
 ├─ nvim/        # LazyVim ベースの Neovim 設定
 ├─ tests/       # setup.py 単体・E2E テスト
 ├─ .githooks/   # 自動検証 (pre-commit / pre-push) と pull 後自動再同期
@@ -20,7 +20,6 @@ dotfiles/
 ## 前提条件と 1 コマンドセットアップ
 
 - **Python 3.8+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.13`）。
-- **Node.js** が必要です（`dotagents` の SessionStart フック `session-start.mjs` 用）。
 - **Neovim 0.11.2+** が必要です（`nvim` モジュール）。外部 CLI フォーマッタ・リンタは言語ごとの任意依存です。
 
 ```bash
@@ -34,7 +33,7 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 
 | モジュール | 配布先 (Windows) | 配布先 (Linux / macOS) | 詳細 |
 | --- | --- | --- | --- |
-| `dotagents` | `~/.gemini/GEMINI.md`, `~/.gemini/config/*.json`, `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` | 左記同 | [dotagents/README.md](dotagents/README.md) |
+| `dotagents` | `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` | 左記同 | [dotagents/README.md](dotagents/README.md) |
 | `nvim` | `${XDG_CONFIG_HOME:-%LOCALAPPDATA%}/nvim` (Junction) | `${XDG_CONFIG_HOME:-~/.config}/nvim` (Symlink) | [nvim/README.md](nvim/README.md) |
 
 ```bash

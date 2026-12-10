@@ -4,7 +4,7 @@
     "default": {
       "description": "Balanced flow: Orchestrator core/final gate + cloud worker.",
       "audit": "full",
-      "mode_policy": "Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, image/UI `read_file`, final gate (raw outputs/diffs/images), blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
+      "mode_policy": "Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, visual/UI inspection, final gate (raw outputs/diffs/images), blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
       "worker": {
         "provider": "opencode",
         "model": "opencode-go/deepseek-v4.1-flash",
@@ -36,7 +36,7 @@
     "local-max": {
       "description": "Zero-SSD-swap local autonomous mode (start-only audit).",
       "audit": "start-only",
-      "mode_policy": "1 GPU task at a time; reuse loaded model for titles; fresh per-iteration context (zero SSD swap); isolated branch/worktree; green checkpoints; `HANDOFF.md`. Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, image/UI `read_file`, final gate, blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, docs, 1st-pass review.",
+      "mode_policy": "1 GPU task at a time; reuse loaded model for titles; fresh per-iteration context (zero SSD swap); isolated branch/worktree; green checkpoints; `HANDOFF.md`. Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, visual/UI inspection, final gate, blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, docs, 1st-pass review.",
       "worker": {
         "provider": "opencode",
         "model": "strata/inkling-2-mini-sq-15",
@@ -91,7 +91,7 @@
     "auto": {
       "description": "Balanced flow with dynamic runtime model selection.",
       "audit": "full",
-      "mode_policy": "Same balanced split as `default`, picking models dynamically via `orchestrator_capabilities` or OpenCode default.",
+      "mode_policy": "Same balanced split as `default`, resolving models dynamically through the harness capabilities.",
       "worker": {
         "provider": "opencode",
         "model": "auto",
