@@ -14,11 +14,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # ubuntu-latest moved to a release without a Python 3.9 toolchain, so
+        # the oldest supported interpreter stays pinned to the last image that ships it.
         include:
+          - os: ubuntu-22.04
+            python-version: '3.9'
           - os: ubuntu-latest
             python-version: '3.12'
-          - os: ubuntu-latest
-            python-version: '3.9'
           - os: windows-latest
             python-version: '3.12'
           - os: macos-latest

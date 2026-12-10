@@ -831,9 +831,12 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
         home = self.make_temp_dir()
         self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
         self.addCleanup(self._cleanup_link, home / ".claude" / "skills")
+        env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
+        env.start()
+        self.addCleanup(env.stop)
         dot_slash = SETUP.to_slash(REPO_ROOT / "dotagents")
         oc_path = SETUP.get_opencode_config_path(home)
-        oc_path.parent.mkdir(parents=True)
+        oc_path.parent.mkdir(parents=True, exist_ok=True)
         oc_path.write_text(
             json.dumps(
                 {
@@ -1272,7 +1275,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         oc_path = home / ".config" / "opencode" / "opencode.jsonc"
         oc = json.loads(oc_path.read_text(encoding="utf-8"))
         self.assertEqual(
-            [SETUP.to_slash(SETUP.get_generated_mode_path(home))],
+            [SETUP.to_slash(home / ".config" / SETUP.GENERATED_MODE_REL)],
             oc["instructions"],
         )
         failures, _ = self._validate(root, home)
@@ -1379,7 +1382,9 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertNotIn("model", oc)
         self.assertNotIn("agents", oc)
 
-        mode_text = SETUP.get_generated_mode_path(home).read_text(encoding="utf-8")
+        mode_text = (home / ".config" / SETUP.GENERATED_MODE_REL).read_text(
+            encoding="utf-8"
+        )
         self.assertNotIn("{{", mode_text)
         self.assertIn("auto (resolve the best available coding model", mode_text)
         self.assertIn("`anthropic/claude-sonnet-5-5`", mode_text)
@@ -1451,7 +1456,9 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         )
         self.assertEqual("strata/inkling-2-mini-sq-15", oc["model"])
         self.assertEqual("strata/inkling-2-mini-sq-15", oc["agents"]["title"]["model"])
-        mode_text = SETUP.get_generated_mode_path(home).read_text(encoding="utf-8")
+        mode_text = (home / ".config" / SETUP.GENERATED_MODE_REL).read_text(
+            encoding="utf-8"
+        )
         self.assertIn("`local-max`", mode_text)
         self.assertIn("Local autonomous zero-swap policy.", mode_text)
 
