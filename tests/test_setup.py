@@ -85,6 +85,14 @@ def _proc_result(returncode=0, stdout="", stderr=""):
 
 
 class _TempWorkspaceMixin:
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        os.environ.pop("XDG_DATA_HOME", None)
+
     def make_temp_dir(self) -> Path:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -462,6 +470,29 @@ class PlatformPathAndFileTests(_TempWorkspaceMixin, unittest.TestCase):
         (dot_root / ".agents").mkdir(parents=True)
         _rules, _skipped, err = SETUP.load_opencode_rule_paths(dot_root)
         self.assertIn("Missing rule directory", err)
+
+    def test_workspace_mixin_clears_ambient_xdg_env(self):
+        ambient = self.make_temp_dir()
+        config_home = str(ambient / "ambient-config")
+        data_home = str(ambient / "ambient-data")
+        with mock.patch.dict(
+            os.environ,
+            {"XDG_CONFIG_HOME": config_home, "XDG_DATA_HOME": data_home},
+            clear=False,
+        ):
+            class _Probe(_TempWorkspaceMixin, unittest.TestCase):
+                def test_cleared(self):
+                    home = self.make_temp_dir()
+                    self.assertEqual(home / ".config", SETUP.get_xdg_config_dir(home))
+                    self.assertNotIn("XDG_CONFIG_HOME", os.environ)
+                    self.assertNotIn("XDG_DATA_HOME", os.environ)
+
+            result = unittest.TextTestRunner(stream=io.StringIO()).run(
+                unittest.TestSuite([_Probe("test_cleared")])
+            )
+            self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+            self.assertEqual(config_home, os.environ["XDG_CONFIG_HOME"])
+            self.assertEqual(data_home, os.environ["XDG_DATA_HOME"])
 
 
 class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
