@@ -6,8 +6,8 @@
   },
   "commands": {
     "learn": {
-      "description": "Reflect on this session and propose durable rule/skill updates before applying",
-      "template": "Load the `learn` skill and follow it strictly. Focus (optional): $ARGUMENTS"
+      "description": "Propose minimal, approval-gated SSOT rule/skill diffs (or no-op)",
+      "template": "Load and follow the `learn` skill strictly (propose diffs or 1-line no-op; do not edit before explicit approval). Focus: $ARGUMENTS"
     }
   }
 }
