@@ -5,14 +5,15 @@ return {
       servers = {
         ["*"] = {
           keys = {
-            -- disable <C-K>
             { "<c-k>", false, mode = "i" },
           },
         },
         -- Godot
         gdscript = {
           name = "godot",
-          cmd = vim.lsp.rpc.connect("127.0.0.1", tonumber(vim.env.GDScript_Port) or 6005),
+          cmd = function(dispatchers)
+            return vim.lsp.rpc.connect("127.0.0.1", tonumber(vim.env.GDScript_Port) or 6005)(dispatchers)
+          end,
         },
         -- Dioxus Tailwind
         tailwindcss = {

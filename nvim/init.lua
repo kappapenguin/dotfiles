@@ -1,12 +1,5 @@
-------------------
---   LazyVim    --
-------------------
--- load lazyvim
 require("config.lazy")
 
----------------
---  Function --
----------------
 -- mark cursor before scrolling
 local last_scroll_time = 0
 local function mark_scroll(cmd)
@@ -26,7 +19,6 @@ local function mark_scroll(cmd)
   end
 end
 
--- count characters
 vim.api.nvim_create_user_command("CharCount", function(opts)
   local lines
   if opts.range > 0 then
@@ -45,18 +37,22 @@ vim.api.nvim_create_user_command("CharCount", function(opts)
   vim.notify(vim.fn.strchars(table.concat(lines, "")) .. " chars")
 end, { range = true })
 
----------------
---  Options  --
----------------
 if (vim.env.SSH_CONNECTION or "") == "" and (vim.env.SSH_TTY or "") == "" then
   vim.opt.clipboard = "unnamedplus"
 end
 vim.opt.spell = false
 vim.opt.wrap = true
 vim.opt.breakindent = true
+vim.opt.smartindent = true
+vim.opt.tabstop = 2
+vim.opt.shiftwidth = 2
+vim.opt.expandtab = true
 
-local function options(expandtab)
-  -- use space indent in default
+local function options(ev, expandtab)
+  local buf = ev and ev.buf or 0
+  if vim.bo[buf].buftype ~= "" then
+    return
+  end
   if expandtab == nil then
     expandtab = true
   end
@@ -65,31 +61,26 @@ local function options(expandtab)
   vim.opt_local.spell = false
   vim.opt_local.wrap = true
   vim.opt_local.breakindent = true
-
-  -- format
   vim.opt_local.smartindent = true
   vim.opt_local.tabstop = 2
   vim.opt_local.shiftwidth = 2
   vim.opt_local.expandtab = expandtab
 end
 
--- apply options
 options()
---   space indent
 local opt_group = vim.api.nvim_create_augroup("user_options", { clear = true })
 vim.api.nvim_create_autocmd("FileType", {
   group = opt_group,
   pattern = "*",
-  callback = function()
-    options()
+  callback = function(ev)
+    options(ev)
   end,
 })
---   tab indent
 vim.api.nvim_create_autocmd("FileType", {
   group = opt_group,
   pattern = { "gdscript", "make", "go", "gitconfig" },
-  callback = function()
-    options(false)
+  callback = function(ev)
+    options(ev, false)
   end,
 })
 --   disable LazyVim's wrap_spell autocmd so spell stays off on text/markdown
@@ -101,12 +92,8 @@ vim.api.nvim_create_autocmd("User", {
   end,
 })
 
----------------
---  Keymaps  --
----------------
 local opts = { silent = true }
 
--- insert
 vim.keymap.set("i", "jj", "<Esc>", opts)
 vim.keymap.set("i", "<C-l>", "<Del>", opts)
 vim.keymap.set("i", "<C-k>", "<C-o>O", opts)
@@ -117,6 +104,3 @@ vim.keymap.set({ "n", "v" }, "<C-d>", "5j", opts)
 vim.keymap.set({ "n", "v" }, "P", "gP", opts)
 vim.keymap.set({ "n", "v" }, "<ScrollWheelDown>", mark_scroll("3<C-e>"), opts)
 vim.keymap.set({ "n", "v" }, "<ScrollWheelUp>", mark_scroll("3<C-y>"), opts)
-
--- notify completion
-vim.notify("initialization completed")

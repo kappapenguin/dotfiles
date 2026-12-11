@@ -3,6 +3,7 @@ local config_path = vim.fn.stdpath("config") .. "/.markdownlint.json"
 return {
   {
     "mfussenegger/nvim-lint",
+    optional = true,
     opts = {
       linters = {
         ["markdownlint-cli2"] = {

@@ -28,9 +28,13 @@ STATE_FILE = REPO_ROOT / ".dotfiles-state.json"
 
 VALID_TRIGGERS = {"always_on", "glob", "model_decision", "manual"}
 GENERATED_MODE_REL = Path("dotagents") / "generated" / "opencode-mode.md"
-RETIRED_POLICIES = (
-    ("skill.use", "delegate-opencode"),
-    ("skill.use", "review-batch"),
+MAX_FILE_BACKUPS = 5
+MANAGED_BLOCK_START = (
+    "<!-- dotagents:start (managed by dotfiles/setup.py; do not edit inside) -->"
+)
+MANAGED_BLOCK_END = "<!-- dotagents:end -->"
+MANAGED_BLOCK_RE = re.compile(
+    r"<!--\s*dotagents:start\b.*?-->.*?<!--\s*dotagents:end\s*-->\r?\n?", re.DOTALL
 )
 
 JSONC_COMMENT_RE = re.compile(
@@ -69,35 +73,20 @@ SECRET_PATTERNS = (
 BOOL_FLAGS = {
     "--help": "help",
     "-h": "help",
-    "-Help": "help",
-    "-?": "help",
     "--all": "all",
     "-a": "all",
-    "-All": "all",
     "--check": "check",
-    "-CheckOnly": "check",
     "--update": "update",
     "-u": "update",
-    "-Update": "update",
     "--validate": "validate",
-    "-Validate": "validate",
     "--test": "test",
-    "-Test": "test",
     "--skip-global": "skip_global",
-    "-SkipGlobal": "skip_global",
-    "-SkipGlobalCheck": "skip_global",
     "--allow-worktree": "allow_worktree",
-    "-AllowWorktree": "allow_worktree",
     "--sync-saved": "sync_saved",
-    "-SyncSaved": "sync_saved",
     "--skip-hook": "skip_hook",
-    "-SkipHook": "skip_hook",
     "--no-skip-hook": "no_skip_hook",
-    "-NoSkipHook": "no_skip_hook",
     "--skip-claude": "skip_claude",
-    "-SkipClaude": "skip_claude",
     "--no-skip-claude": "no_skip_claude",
-    "-NoSkipClaude": "no_skip_claude",
 }
 
 CANONICAL_FLAGS = {}
@@ -137,6 +126,10 @@ def get_opencode_config_path(home: Path) -> Path:
 
 def get_generated_mode_path(home: Path) -> Path:
     return get_xdg_config_dir(home) / GENERATED_MODE_REL
+
+
+def get_gemini_instructions_path(home: Path) -> Path:
+    return home / ".gemini" / "GEMINI.md"
 
 
 def get_dotagents_local_models_path(home: Path) -> Path:
@@ -200,6 +193,30 @@ def _find_git_shell(name: str):
     return None
 
 
+def _find_stylua():
+    exe = shutil.which("stylua")
+    if exe:
+        return exe
+    candidates = []
+    data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if IS_WINDOWS:
+        if data:
+            for root_name in ("nvim-data", "nvim"):
+                bin_dir = Path(data) / root_name / "mason" / "bin"
+                candidates.extend([bin_dir / "stylua.exe", bin_dir / "stylua.cmd"])
+        local = os.environ.get("LOCALAPPDATA", "").strip()
+        if local:
+            bin_dir = Path(local) / "nvim-data" / "mason" / "bin"
+            candidates.extend([bin_dir / "stylua.exe", bin_dir / "stylua.cmd"])
+    else:
+        base = Path(data) if data else (get_home_dir() / ".local" / "share")
+        candidates.append(base / "nvim" / "mason" / "bin" / "stylua")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 def find_posix_bash():
     found = _find_git_shell("bash")
     if found or not IS_WINDOWS:
@@ -225,6 +242,9 @@ def _run_git(args: list, **kwargs):
     git_exe = shutil.which("git")
     if not (REPO_ROOT / ".git").exists() or not git_exe:
         return None
+    if kwargs.get("text") and "encoding" not in kwargs:
+        kwargs["encoding"] = "utf-8"
+        kwargs.setdefault("errors", "replace")
     return subprocess.run([git_exe, "-C", str(REPO_ROOT), *args], **kwargs)
 
 
@@ -258,6 +278,7 @@ def get_repo_files() -> list:
     ignored_dirs = {
         ".git",
         "__pycache__",
+        ".ruff_cache",
         "tmp",
         "logs",
         ".venv",
@@ -275,7 +296,7 @@ def get_repo_files() -> list:
         if (Path(root) / fn) != STATE_FILE
         and not re.search(r"\.bak($|\.)", fn)
         and not fn.endswith((".pyc", ".tmp"))
-        and fn not in {".DS_Store", "Thumbs.db", "HANDOFF.md"}
+        and fn not in {".DS_Store", "Thumbs.db", "HANDOFF.md", "models.local.json"}
     )
 
 
@@ -364,6 +385,21 @@ def _next_backup_path(path: Path) -> Path:
     return bak
 
 
+def _prune_old_backups(path: Path, keep: int):
+    def sort_key(p):
+        try:
+            return (p.stat().st_mtime, p.name)
+        except OSError:
+            return (0.0, p.name)
+
+    backups = [p for p in path.parent.glob(f"{path.name}.bak.*") if p.is_file()]
+    for old in sorted(backups, key=sort_key, reverse=True)[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
 def backup_file_copy(path: Path) -> Path:
     if not IS_WINDOWS:
         mode = _target_file_mode(path, stat.S_IMODE(os.stat(path).st_mode))
@@ -440,11 +476,13 @@ def _write_managed_file(
     create_detail: str,
     update_detail: str,
     error_prefix: str,
+    backup: bool = True,
 ):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        bak_path = backup_file_copy(path) if exists else None
+        bak_path = backup_file_copy(path) if (backup and exists) else None
         write_utf8_no_bom(path, text)
+        _prune_old_backups(path, MAX_FILE_BACKUPS if backup else 0)
         detail = (
             f"{update_detail} ({bak_path.name})"
             if bak_path is not None
@@ -507,11 +545,12 @@ def sync_json_object(
         ok_detail,
     )
     if row is not None:
+        if not check_only:
+            _prune_old_backups(path, MAX_FILE_BACKUPS)
         return row
 
     try:
         text = json.dumps(desired, indent=2, ensure_ascii=False) + "\n"
-        json.loads(text)
     except Exception as exc:
         return (component, str(path), "[ERROR]", f"Failed to write JSON: {exc}")
     return _write_managed_file(
@@ -533,6 +572,7 @@ def sync_text_file(
     ok_detail: str = "Content matches",
     create_detail: str = "Written (UTF-8, no BOM)",
     update_detail: str = "Written (UTF-8, no BOM)",
+    backup: bool = True,
 ):
     exists = path.is_file()
     if exists:
@@ -555,6 +595,8 @@ def sync_text_file(
             ok_detail,
         )
         if row is not None:
+            if not check_only:
+                _prune_old_backups(path, MAX_FILE_BACKUPS if backup else 0)
             return row
 
     elif check_only:
@@ -568,6 +610,7 @@ def sync_text_file(
         create_detail,
         update_detail,
         "Failed to write file",
+        backup=backup,
     )
 
 
@@ -777,10 +820,6 @@ def get_frontmatter_value(fm: str, key: str):
     return val
 
 
-def strip_frontmatter(text: str) -> str:
-    return FRONTMATTER_RE.sub("", text.replace("\r\n", "\n"), count=1).strip()
-
-
 def load_dotagents_rule_files(dot_root: Path):
     rules_root = dot_root / ".agents" / "rules"
     if not rules_root.is_dir():
@@ -791,12 +830,13 @@ def load_dotagents_rule_files(dot_root: Path):
     return files, ""
 
 
-def _load_rule_entries(dot_root: Path):
+def _read_always_on_rules(dot_root: Path):
+    """Return ([(rel_label, body, path_slash), ...], skipped_paths, error)."""
     files, err = load_dotagents_rule_files(dot_root)
     if err:
         return [], [], err
-    agents_dir = dot_root / ".agents"
-    always_on, skipped = [], []
+    rules, skipped = [], []
+    agents_root = dot_root / ".agents"
     for rfile in files:
         try:
             rtext = read_utf8(rfile)
@@ -809,25 +849,23 @@ def _load_rule_entries(dot_root: Path):
         if trigger not in VALID_TRIGGERS:
             return [], [], f"Invalid trigger '{trigger}' in {to_slash(rfile)}"
         if trigger == "always_on":
-            rel_label = to_slash(rfile.relative_to(agents_dir))
-            body = strip_frontmatter(rtext)
+            body = FRONTMATTER_RE.sub("", rtext.replace("\r\n", "\n"), count=1).strip()
             if body:
-                always_on.append((rel_label, body, to_slash(rfile)))
+                rel_label = (
+                    to_slash(rfile.relative_to(agents_root))
+                    if is_subpath(rfile, agents_root)
+                    else to_slash(rfile)
+                )
+                rules.append((rel_label, body, to_slash(rfile)))
         else:
             skipped.append(to_slash(rfile))
-    return always_on, skipped, ""
-
-
-def load_dotagents_rules(dot_root: Path):
-    """Return (always_on [(rel, body, path)], skipped_paths, error)."""
-    return _load_rule_entries(dot_root)
+    return rules, skipped, ""
 
 
 def load_opencode_rule_paths(dot_root: Path):
-    entries, skipped, err = _load_rule_entries(dot_root)
-    if err:
-        return [], [], err
-    return [path for _rel, _body, path in entries], skipped, ""
+    """Return (always_on_paths, skipped_paths, error)."""
+    rules, skipped, err = _read_always_on_rules(dot_root)
+    return [path_slash for (_rel, _body, path_slash) in rules], skipped, err
 
 
 def _is_auto_model(value) -> bool:
@@ -842,13 +880,25 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
     errs = []
-    for text_key in ("description", "mode_policy"):
-        if (
-            text_key in obj
-            and obj[text_key] is not None
-            and not isinstance(obj[text_key], str)
-        ):
-            errs.append(f"{label} '{text_key}' must be a string")
+    allowed_keys = {
+        "mode_policy",
+        "worker",
+        "review",
+        "title",
+        "fallbacks",
+        "forbidden",
+    }
+    if not require_slots:
+        allowed_keys |= {"active", "description"}
+    unknown_keys = set(obj) - allowed_keys
+    if unknown_keys:
+        errs.append(f"{label} has unknown key(s): {', '.join(sorted(unknown_keys))}")
+    if (
+        "mode_policy" in obj
+        and obj["mode_policy"] is not None
+        and not isinstance(obj["mode_policy"], str)
+    ):
+        errs.append(f"{label} 'mode_policy' must be a string")
     for slot in ("worker", "review", "title"):
         if require_slots and slot not in obj:
             errs.append(f"{label} missing '{slot}'")
@@ -859,6 +909,11 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
         if not isinstance(val, dict):
             errs.append(f"{label} '{slot}' must be an object")
             continue
+        unknown_fields = set(val) - {"provider", "model", "variant"}
+        if unknown_fields:
+            errs.append(
+                f"{label} '{slot}' has unknown field(s): {', '.join(sorted(unknown_fields))}"
+            )
         for field in ("provider", "model", "variant"):
             if (
                 field in val
@@ -892,9 +947,8 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
 
 def _merge_models_config(base: dict, override: dict) -> dict:
     merged = copy.deepcopy(base)
-    for text_key in ("description", "mode_policy"):
-        if text_key in override and override[text_key] is not None:
-            merged[text_key] = str(override[text_key])
+    if "mode_policy" in override and override["mode_policy"] is not None:
+        merged["mode_policy"] = str(override["mode_policy"])
     for slot in ("worker", "review", "title"):
         if slot in override and isinstance(override[slot], dict):
             cur = (
@@ -980,7 +1034,7 @@ def _build_opencode_mode_text(models) -> str:
         if p is not None and str(p).strip()
     ]
     lines = [
-        "# Generated agent mode (OpenCode / T3 Code)",
+        "# Generated agent mode",
         "",
         "<!-- Generated by dotfiles/setup.py from dotagents/.agents/models.json. Do not edit. -->",
         "",
@@ -994,6 +1048,29 @@ def _build_opencode_mode_text(models) -> str:
     return "\n".join(lines)
 
 
+def _build_managed_instructions_block(dot_root: Path, models: dict) -> tuple:
+    rules, _skipped, err = _read_always_on_rules(dot_root)
+    if err:
+        return "", err
+    parts = [body for (_rel, body, _path_slash) in rules if body.strip()]
+    parts.append(_build_opencode_mode_text(models).strip())
+    inner = "\n\n".join(parts)
+    block_text = MANAGED_BLOCK_START + "\n\n" + inner + "\n" + MANAGED_BLOCK_END + "\n"
+    return block_text, ""
+
+
+def _merge_managed_block(existing_text: str, block_text: str) -> str:
+    text = existing_text.replace("\r\n", "\n").lstrip("\ufeff")
+    replacement = block_text.rstrip("\n") + "\n"
+    match = MANAGED_BLOCK_RE.search(text)
+    if match:
+        tail = MANAGED_BLOCK_RE.sub("", text[match.end() :])
+        return text[: match.start()] + replacement + tail
+    if not text.strip():
+        return block_text
+    return text.rstrip() + "\n\n" + block_text
+
+
 def _merge_opencode_config(
     oc_desired: dict,
     defaults: dict,
@@ -1002,8 +1079,14 @@ def _merge_opencode_config(
     home: Path = None,
     models: dict = None,
 ) -> dict:
+    oc_desired = copy.deepcopy(oc_desired)
     key_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
-    managed_prefixes = [to_slash(r).lower().rstrip("/") + "/" for r in managed_roots]
+    managed_prefixes = []
+    for root in managed_roots:
+        for raw in (to_slash(root), to_slash(os.path.realpath(str(root)))):
+            prefix = key_fn(raw.rstrip("/")) + "/"
+            if prefix not in managed_prefixes:
+                managed_prefixes.append(prefix)
     instructions, seen = [], set()
     for entry in (
         oc_desired.get("instructions")
@@ -1013,13 +1096,23 @@ def _merge_opencode_config(
         if entry is None:
             continue
         entry_text = str(entry)
-        norm = entry_text.replace("\\", "/")
         is_user_path = entry_text.startswith(("~/", "~\\")) or os.path.isabs(entry_text)
+        resolved_key = None
         if is_user_path:
-            resolved = to_slash(resolve_user_path(entry_text, home)).lower()
-            if any(resolved.startswith(pfx) for pfx in managed_prefixes):
+            user_path = resolve_user_path(entry_text, home)
+            resolved_key = key_fn(to_slash(user_path))
+            real_key = key_fn(to_slash(os.path.realpath(str(user_path))))
+            if any(
+                rk.startswith(pfx)
+                for rk in (resolved_key, real_key)
+                for pfx in managed_prefixes
+            ):
                 continue
-        ekey = key_fn(norm)
+        ekey = (
+            resolved_key
+            if resolved_key is not None
+            else key_fn(entry_text.replace("\\", "/"))
+        )
         if ekey not in seen:
             instructions.append(entry_text)
             seen.add(ekey)
@@ -1029,22 +1122,6 @@ def _merge_opencode_config(
             instructions.append(path)
             seen.add(pkey)
     oc_desired["instructions"] = instructions
-
-    policies = oc_desired.get("policies")
-    if isinstance(policies, list):
-        kept_policies = [
-            p
-            for p in policies
-            if not (
-                isinstance(p, dict)
-                and (str(p.get("action", "")), str(p.get("resource", "")))
-                in RETIRED_POLICIES
-            )
-        ]
-        if kept_policies:
-            oc_desired["policies"] = kept_policies
-        else:
-            oc_desired.pop("policies", None)
 
     for key in ("formatter", "tool_output"):
         if key in defaults:
@@ -1134,6 +1211,7 @@ def _sync_opencode_target(
             ok_detail="Generated mode is current",
             create_detail="Generated from models.json",
             update_detail="Regenerated from models.json",
+            backup=False,
         )
     )
 
@@ -1226,6 +1304,60 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
         models_err=models_err,
     )
 
+    gemini_path = get_gemini_instructions_path(home)
+    if gemini_path.parent.is_dir() or gemini_path.is_file():
+        if models_err or not isinstance(models, dict):
+            rows.append(
+                (
+                    "Gemini global instructions",
+                    str(gemini_path),
+                    "[ERROR]",
+                    models_err or "Model configuration is missing",
+                )
+            )
+        else:
+            block_text, rule_err = _build_managed_instructions_block(dot_root, models)
+            if rule_err:
+                rows.append(
+                    (
+                        "Gemini global instructions",
+                        str(gemini_path),
+                        "[ERROR]",
+                        rule_err,
+                    )
+                )
+            else:
+                desired_text = None
+                if gemini_path.is_file():
+                    try:
+                        existing_text = read_utf8(gemini_path)
+                    except (OSError, UnicodeDecodeError) as exc:
+                        rows.append(
+                            (
+                                "Gemini global instructions",
+                                str(gemini_path),
+                                "[ERROR]",
+                                f"Cannot read existing file: {exc}",
+                            )
+                        )
+                    else:
+                        desired_text = _merge_managed_block(existing_text, block_text)
+                else:
+                    desired_text = block_text
+                if desired_text is not None:
+                    rows.append(
+                        sync_text_file(
+                            "Gemini global instructions",
+                            gemini_path,
+                            desired_text,
+                            check_only,
+                            ok_detail="Managed block is current",
+                            create_detail="Created with managed block",
+                            update_detail="Updated managed block",
+                            backup=True,
+                        )
+                    )
+
     rows.append(
         sync_link(
             "Generic agents skill link",
@@ -1247,13 +1379,9 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
     return all(r[2] != "[ERROR]" for r in rows), rows
 
 
-def _validate_global_json_file(
-    assert_true, label: str, path: Path, require_exists: bool = True
-):
-    exists = path.is_file()
-    if require_exists:
-        assert_true(exists, f"{label} exists")
-    if not exists:
+def _validate_global_json_file(assert_true, label: str, path: Path):
+    if not path.is_file():
+        assert_true(False, f"{label} exists")
         return None
     assert_true(not has_bom(path), f"{label} has no BOM")
     st = get_json_state(path)
@@ -1278,15 +1406,10 @@ def _validate_generated_mode(
     assert_true(not raw.startswith(b"\xef\xbb\xbf"), "Generated agent mode has no BOM")
     assert_true(b"\r" not in raw, "Generated agent mode uses LF line endings")
     text = raw.decode("utf-8", errors="replace")
-    assert_true("{{" not in text, "Generated agent mode has no unresolved placeholders")
     if isinstance(models, dict) and not models_err:
         assert_true(
             text == _build_opencode_mode_text(models),
             "Generated agent mode matches resolved models.json",
-        )
-        assert_true(
-            "- **Mode policy**:" in text,
-            "Generated agent mode includes mode policy",
         )
 
 
@@ -1365,8 +1488,8 @@ def _validate_global_opencode(
         "Global opencode.jsonc instructions include always_on rules and generated mode",
     )
     managed_prefixes = [
-        f"{to_slash(dot_root / '.agents').lower()}/",
-        f"{to_slash(mode_path.parent).lower()}/",
+        cmp_fn(to_slash(dot_root / ".agents").rstrip("/")) + "/",
+        cmp_fn(to_slash(mode_path.parent).rstrip("/")) + "/",
     ]
     if isinstance(instr, list):
         for raw_i in instr:
@@ -1382,14 +1505,15 @@ def _validate_global_opencode(
             is_user_rel = s_i.startswith(("~/", "~\\"))
             if (not is_user_rel) and (not os.path.isabs(s_i)):
                 continue
-            s_slash = to_slash(s_i)
-            managed = any(s_slash.lower().startswith(pfx) for pfx in managed_prefixes)
+            user_p = resolve_user_path(s_i, home)
+            resolved_slash = cmp_fn(to_slash(user_p))
+            managed = any(resolved_slash.startswith(pfx) for pfx in managed_prefixes)
             if managed:
                 assert_true(
-                    resolve_user_path(s_i, home).is_file(),
+                    user_p.is_file(),
                     f"Global opencode.jsonc instruction '{s_i}' exists",
                 )
-            elif not resolve_user_path(s_i, home).is_file():
+            elif not user_p.is_file():
                 print(
                     f"[WARN] Non-managed OpenCode instruction path does not exist: {s_i}",
                     file=sys.stderr,
@@ -1408,62 +1532,77 @@ def _validate_global_opencode(
         assert_true(False, "opencode.defaults.json top-level value must be an object")
         return
 
-    if isinstance(models, dict) and not models_err:
+    models_active = isinstance(models, dict) and not models_err
+    desired_instructions = [] if oc_rule_err else rule_paths + [to_slash(mode_path)]
+    expected = _merge_opencode_config(
+        oc,
+        defaults,
+        desired_instructions,
+        [dot_root / ".agents", mode_path.parent],
+        home,
+        models=models if models_active else None,
+    )
+
+    if models_active:
         worker_model = (models.get("worker") or {}).get("model")
-        if _is_auto_model(worker_model):
-            assert_true(
-                "model" not in oc,
-                "Global opencode.jsonc omits 'model' when worker.model is auto",
-            )
-        else:
-            assert_true(
-                _json_equal(oc.get("model"), str(worker_model).strip()),
-                "Global opencode.jsonc 'model' matches models.json",
-            )
+        worker_auto = _is_auto_model(worker_model)
+        assert_true(
+            ("model" in oc) == ("model" in expected)
+            if worker_auto
+            else _json_equal(oc.get("model"), expected.get("model")),
+            "Global opencode.jsonc omits 'model' when worker.model is auto"
+            if worker_auto
+            else "Global opencode.jsonc 'model' matches models.json",
+        )
     elif "model" in defaults:
         assert_true(
-            _json_equal(oc.get("model"), defaults.get("model")),
+            _json_equal(oc.get("model"), expected.get("model")),
             "Global opencode.jsonc 'model' matches defaults",
         )
-    assert_true(
-        _json_equal(oc.get("formatter"), defaults.get("formatter")),
-        "Global opencode.jsonc 'formatter' matches defaults",
-    )
-    assert_true(
-        _json_equal(oc.get("tool_output"), defaults.get("tool_output")),
-        "Global opencode.jsonc 'tool_output' matches defaults",
-    )
+    for key in ("formatter", "tool_output"):
+        assert_true(
+            _json_equal(oc.get(key), expected.get(key)),
+            f"Global opencode.jsonc '{key}' matches defaults",
+        )
     oc_agents = oc.get("agents")
     assert_true(
         oc_agents is None or isinstance(oc_agents, dict),
         "Global opencode.jsonc 'agents' is an object when present",
     )
+    expected_agents = (
+        expected.get("agents") if isinstance(expected.get("agents"), dict) else {}
+    )
     defaults_agents = defaults.get("agents")
     if isinstance(defaults_agents, dict):
-        for k, v in defaults_agents.items():
-            if k == "title" and isinstance(models, dict) and not models_err:
+        for k in defaults_agents:
+            if k == "title" and models_active:
                 continue
             assert_true(
-                isinstance(oc_agents, dict) and _json_equal(oc_agents.get(k), v),
+                isinstance(oc_agents, dict)
+                and _json_equal(oc_agents.get(k), expected_agents.get(k)),
                 f"Global opencode.jsonc 'agents.{k}' matches defaults",
             )
-    if isinstance(models, dict) and not models_err:
+    if models_active:
         title_model = (models.get("title") or {}).get("model")
+        title_auto = _is_auto_model(title_model)
         actual_title = (
             ((oc_agents or {}).get("title") or {}).get("model")
             if isinstance(oc_agents, dict) and isinstance(oc_agents.get("title"), dict)
             else None
         )
-        if _is_auto_model(title_model):
-            assert_true(
-                actual_title is None,
-                "Global opencode.jsonc omits 'agents.title.model' when title.model is auto",
-            )
-        else:
-            assert_true(
-                _json_equal(actual_title, str(title_model).strip()),
-                "Global opencode.jsonc 'agents.title.model' matches models.json",
-            )
+        expected_title = (
+            (expected_agents.get("title") or {}).get("model")
+            if isinstance(expected_agents.get("title"), dict)
+            else None
+        )
+        assert_true(
+            actual_title is None
+            if title_auto
+            else _json_equal(actual_title, expected_title),
+            "Global opencode.jsonc omits 'agents.title.model' when title.model is auto"
+            if title_auto
+            else "Global opencode.jsonc 'agents.title.model' matches models.json",
+        )
     defaults_commands = defaults.get("commands")
     if isinstance(defaults_commands, dict):
         oc_commands = oc.get("commands")
@@ -1471,9 +1610,15 @@ def _validate_global_opencode(
             isinstance(oc_commands, dict),
             "Global opencode.jsonc 'commands' is an object",
         )
-        for k, v in defaults_commands.items():
+        expected_commands = (
+            expected.get("commands")
+            if isinstance(expected.get("commands"), dict)
+            else {}
+        )
+        for k in defaults_commands:
             assert_true(
-                isinstance(oc_commands, dict) and _json_equal(oc_commands.get(k), v),
+                isinstance(oc_commands, dict)
+                and _json_equal(oc_commands.get(k), expected_commands.get(k)),
                 f"Global opencode.jsonc 'commands.{k}' matches defaults",
             )
 
@@ -1491,6 +1636,34 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
 
     _validate_global_links(home, assert_true, saved_opts)
     _validate_generated_mode(home, assert_true, models=models, models_err=models_err)
+
+    gemini_path = get_gemini_instructions_path(home)
+    if gemini_path.parent.is_dir() or gemini_path.is_file():
+        assert_true(gemini_path.is_file(), "Gemini global instructions exists")
+        if gemini_path.is_file():
+            try:
+                raw_gemini = gemini_path.read_bytes()
+            except OSError as exc:
+                assert_true(False, f"Gemini global instructions is readable: {exc}")
+            else:
+                assert_true(
+                    not raw_gemini.startswith(b"\xef\xbb\xbf"),
+                    "Gemini global instructions has no BOM",
+                )
+                assert_true(
+                    b"\r" not in raw_gemini,
+                    "Gemini global instructions uses LF line endings",
+                )
+                gemini_text = raw_gemini.decode("utf-8", errors="replace")
+                if isinstance(models, dict) and not models_err:
+                    block_text, rule_err = _build_managed_instructions_block(
+                        dot_root, models
+                    )
+                    assert_true(
+                        (not rule_err) and (block_text.strip() in gemini_text),
+                        "Gemini global instructions managed block matches SSOT",
+                    )
+
     _validate_global_opencode(
         home,
         assert_true,
@@ -1691,16 +1864,6 @@ def _validate_manifests(dot_root: Path, assert_true):
         not (agents_dir / "hooks").exists(),
         "No hooks directory under dotagents/.agents",
     )
-    for retired in (
-        agents_dir / "rules" / "commander",
-        agents_dir / "skills" / "delegate-opencode",
-        agents_dir / "skills" / "review-batch",
-    ):
-        assert_true(
-            not retired.exists(),
-            f"Retired path is absent: {to_slash(retired.relative_to(dot_root))}",
-        )
-
     models_path = agents_dir / "models.json"
     assert_true(
         models_path.is_file(),
@@ -1716,7 +1879,6 @@ def _validate_manifests(dot_root: Path, assert_true):
         )
         if models_obj is not None:
             text = _build_opencode_mode_text(models_obj)
-            assert_true("{{" not in text, "Generated mode has no placeholders")
             assert_true(text.endswith("\n"), "Generated mode ends with LF")
             assert_true(
                 "- **Mode policy**:" in text,
@@ -1864,16 +2026,15 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
 
     if pyf.parent.name == "tests":
         return
-    private_fns = [
+    top_fns = [
         fn
         for fn in tree.body
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and fn.name.startswith("_")
         and not fn.name.startswith("__")
     ]
-    dead_helpers = [
+    dead_fns = [
         fn.name
-        for fn in private_fns
+        for fn in top_fns
         if not any(
             isinstance(node, ast.Name)
             and node.id == fn.name
@@ -1883,11 +2044,14 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
             for node in ast.walk(stmt)
         )
     ]
-    if dead_helpers:
-        for name in dead_helpers:
-            assert_true(False, f"{rel}: private helper '{name}' is used")
-    elif private_fns:
-        assert_true(True, f"{rel}: all {len(private_fns)} private helpers are used")
+    if dead_fns:
+        for name in dead_fns:
+            if name.startswith("_"):
+                assert_true(False, f"{rel}: private helper '{name}' is used")
+            else:
+                assert_true(False, f"{rel}: function '{name}' is used")
+    elif top_fns:
+        assert_true(True, f"{rel}: all {len(top_fns)} top-level functions are used")
 
 
 def _validate_doc_file(
@@ -2032,8 +2196,7 @@ def _validate_text_and_lua_files(repo_files: list, assert_true):
     for nf in [
         p
         for p in repo_files
-        if p.suffix
-        in {".md", ".json", ".jsonc", ".mjs", ".lua", ".yml", ".yaml", ".toml"}
+        if p.suffix in {".md", ".json", ".jsonc", ".lua", ".yml", ".yaml", ".toml"}
         or p.name in {".gitignore", ".gitattributes"}
     ]:
         rel, raw_nf = to_slash(nf.relative_to(REPO_ROOT)), nf.read_bytes()
@@ -2103,7 +2266,7 @@ def _validate_text_and_lua_files(repo_files: list, assert_true):
 
     nvim_dir = REPO_ROOT / "nvim"
     stylua_cfg = nvim_dir / "stylua.toml"
-    stylua_exe = shutil.which("stylua")
+    stylua_exe = _find_stylua()
     if stylua_exe and stylua_cfg.is_file() and nvim_dir.is_dir():
         res = subprocess.run(
             [stylua_exe, "--check", "--config-path", str(stylua_cfg), str(nvim_dir)],
@@ -2403,13 +2566,13 @@ def _parse_cli_args(argv: list):
             pos_only = True
         elif arg in BOOL_FLAGS:
             opts[BOOL_FLAGS[arg]] = True
-        elif arg in ("--modules", "-m", "-Modules"):
+        elif arg in ("--modules", "-m"):
             if i + 1 >= len(argv):
                 print(f"Missing value for {arg}", file=sys.stderr)
                 return None, None, 1
             i += 1
             raw_tokens.append(argv[i])
-        elif re.match(r"^(--modules|-m|-Modules)=", arg):
+        elif re.match(r"^(--modules|-m)=", arg):
             raw_tokens.append(arg.split("=", 1)[1])
         elif arg.startswith("-"):
             print(f"Unknown option: {arg}", file=sys.stderr)
@@ -2694,9 +2857,7 @@ def main(argv: list) -> int:
     home, all_rows, all_ok, succeeded_modules = get_home_dir(), [], True, []
 
     for mod in selected_modules:
-        ok, rows = MODULE_MAP[mod]["sync"](
-            home, opts["check"], effective_skip_claude
-        )
+        ok, rows = MODULE_MAP[mod]["sync"](home, opts["check"], effective_skip_claude)
         all_rows.extend(rows)
         all_ok = all_ok and ok
         if ok:

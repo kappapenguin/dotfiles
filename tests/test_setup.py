@@ -90,6 +90,33 @@ class _TempWorkspaceMixin:
         self.addCleanup(tmp.cleanup)
         return Path(tmp.name)
 
+    def xdg_env(self, home):
+        return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
+
+    def make_dotagents_workspace(self, models_obj=None):
+        base = self.make_temp_dir()
+        root = base / "repo"
+        home = base / "home"
+        root.mkdir()
+        home.mkdir()
+        agents = root / "dotagents" / ".agents"
+        (agents / "rules").mkdir(parents=True)
+        (agents / "rules" / "agent-mode.md").write_text(
+            "---\ntrigger: always_on\n---\n\n- Resolve the mode first.\n",
+            encoding="utf-8",
+        )
+        (agents / "skills" / "existing-skill").mkdir(parents=True)
+        (agents / "models.json").write_text(
+            json.dumps(models_obj if models_obj is not None else make_models()),
+            encoding="utf-8",
+        )
+        (agents / "opencode.defaults.json").write_text(
+            json.dumps(make_defaults()), encoding="utf-8"
+        )
+        self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
+        self.addCleanup(self._cleanup_link, home / ".claude" / "skills")
+        return root, home
+
     def _cleanup_link(self, path):
         if SETUP.is_link_or_junction(path) or os.path.lexists(path):
             try:
@@ -331,41 +358,6 @@ class MergeOpencodeConfigTests(_TempWorkspaceMixin, unittest.TestCase):
             merged = self._merge(base, {}, [], [], home)
         self.assertEqual(["https://Example.com/Guide.md"], merged["instructions"])
 
-    def test_retired_skill_deny_policies_are_dropped(self):
-        _root, home, _dot_slash = self._workspace()
-        base = {
-            "policies": [
-                {
-                    "action": "skill.use",
-                    "resource": "delegate-opencode",
-                    "effect": "deny",
-                },
-                {"action": "skill.use", "resource": "review-batch", "effect": "deny"},
-                {"action": "skill.use", "resource": "*", "effect": "allow"},
-            ]
-        }
-        merged = self._merge(base, {}, [], [], home)
-        self.assertEqual(
-            [{"action": "skill.use", "resource": "*", "effect": "allow"}],
-            merged["policies"],
-        )
-        only_retired = self._merge(
-            {
-                "policies": [
-                    {
-                        "action": "skill.use",
-                        "resource": "review-batch",
-                        "effect": "deny",
-                    }
-                ]
-            },
-            {},
-            [],
-            [],
-            home,
-        )
-        self.assertNotIn("policies", only_retired)
-
     def test_models_override_provider_model_and_title(self):
         _root, home, _dot_slash = self._workspace()
         base = {"agents": {"title": {"model": "stale/model"}}}
@@ -455,7 +447,7 @@ class PlatformPathAndFileTests(_TempWorkspaceMixin, unittest.TestCase):
             "---\ntrigger: always_on\n---\n\nbody\n", encoding="utf-8"
         )
 
-        _rules, _skipped, err = SETUP.load_dotagents_rules(dot_root)
+        _rules, _skipped, err = SETUP.load_opencode_rule_paths(dot_root)
         self.assertIn("Cannot read", err)
 
         failures = []
@@ -468,7 +460,7 @@ class PlatformPathAndFileTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_missing_rules_directory_is_reported(self):
         dot_root = self.make_temp_dir() / "dotagents"
         (dot_root / ".agents").mkdir(parents=True)
-        _rules, _skipped, err = SETUP.load_dotagents_rules(dot_root)
+        _rules, _skipped, err = SETUP.load_opencode_rule_paths(dot_root)
         self.assertIn("Missing rule directory", err)
 
 
@@ -824,14 +816,11 @@ class RepositoryScanPatternTests(_TempWorkspaceMixin, unittest.TestCase):
 
 
 class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
-    def _xdg_env(self, home):
-        return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
-
     def _prepare_home(self):
         home = self.make_temp_dir()
         self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
         self.addCleanup(self._cleanup_link, home / ".claude" / "skills")
-        env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
+        env = self.xdg_env(home)
         env.start()
         self.addCleanup(env.stop)
         dot_slash = SETUP.to_slash(REPO_ROOT / "dotagents")
@@ -855,12 +844,12 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
         return types.SimpleNamespace(home=home, oc_path=oc_path)
 
     def _sync(self, home, check_only=False):
-        with self._xdg_env(home), contextlib.redirect_stderr(io.StringIO()):
+        with self.xdg_env(home), contextlib.redirect_stderr(io.StringIO()):
             return SETUP.sync_dotagents(home, check_only=check_only, skip_claude=False)
 
     def _validate(self, home):
         failures = []
-        with self._xdg_env(home), contextlib.redirect_stdout(io.StringIO()):
+        with self.xdg_env(home), contextlib.redirect_stdout(io.StringIO()):
             SETUP.validate_global_dotagents(
                 home,
                 lambda cond, msg: failures.append(msg) if not cond else None,
@@ -974,6 +963,96 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
                 home, lambda c, m: failures.append(m) if not c else None, {}
             )
             self.assertEqual([], failures)
+
+
+class GeminiInstructionsTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _sync(self, root, home):
+        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
+            with contextlib.redirect_stderr(io.StringIO()):
+                ok, rows = SETUP.sync_dotagents(
+                    home, check_only=False, skip_claude=True
+                )
+        self.assertTrue(ok, msg=rows)
+        return rows
+
+    def _validate(self, root, home):
+        failures = []
+        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
+            with contextlib.redirect_stdout(io.StringIO()):
+                SETUP.validate_global_dotagents(
+                    home,
+                    lambda cond, msg: failures.append(msg) if not cond else None,
+                    {"skip_claude": True},
+                )
+        return failures
+
+    def test_gemini_instructions_skipped_without_gemini_dir(self):
+        root, home = self.make_dotagents_workspace()
+        self._sync(root, home)
+        self.assertFalse((home / ".gemini" / "GEMINI.md").exists())
+
+    def test_gemini_legacy_block_is_replaced_and_custom_text_preserved(self):
+        root, home = self.make_dotagents_workspace()
+        gemini_path = SETUP.get_gemini_instructions_path(home)
+        gemini_path.parent.mkdir()
+        gemini_path.write_text(
+            "# Custom\n\nabove\n\n"
+            "<!-- dotagents:start (old) -->\nlegacy\n<!-- dotagents:end -->\n\n"
+            "below\n",
+            encoding="utf-8",
+        )
+        self._sync(root, home)
+        text = gemini_path.read_text(encoding="utf-8")
+        self.assertIn("# Custom", text)
+        self.assertIn("above", text)
+        self.assertIn("below", text)
+        self.assertNotIn("legacy", text)
+        self.assertIn("- Resolve the mode first.", text)
+        self.assertIn(SETUP.MANAGED_BLOCK_START, text)
+        self.assertIn(SETUP.MANAGED_BLOCK_END, text)
+        self.assertGreater(text.index("below"), text.index(SETUP.MANAGED_BLOCK_END))
+        self.assertEqual([], self._validate(root, home))
+
+
+class BackupRotationTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_sync_text_file_without_backup_removes_stale_backups(self):
+        root = self.make_temp_dir()
+        target = root / "config.txt"
+        target.write_text("old\n", encoding="utf-8")
+        stale = target.with_name(target.name + ".bak.20200101-000000")
+        stale.write_text("stale\n", encoding="utf-8")
+        row = SETUP.sync_text_file("Demo", target, "new\n", False, backup=False)
+        self.assertEqual("[UPDATED]", row[2])
+        self.assertEqual("new\n", target.read_text(encoding="utf-8"))
+        self.assertEqual([], list(root.glob("config.txt.bak.*")))
+
+        stale.write_text("stale\n", encoding="utf-8")
+        row = SETUP.sync_text_file("Demo", target, "new\n", False, backup=False)
+        self.assertEqual("[OK]", row[2])
+        self.assertEqual([], list(root.glob("config.txt.bak.*")))
+
+    def test_prune_old_backups_keeps_newest_five(self):
+        root = self.make_temp_dir()
+        target = root / "config.txt"
+        target.write_text("current\n", encoding="utf-8")
+        for idx in range(7):
+            bak = target.with_name(f"{target.name}.bak.{idx:02d}")
+            bak.write_text(f"v{idx}\n", encoding="utf-8")
+            os.utime(bak, (1000 + idx, 1000 + idx))
+        SETUP._prune_old_backups(target, SETUP.MAX_FILE_BACKUPS)
+        remaining = sorted(p.name for p in root.glob("config.txt.bak.*"))
+        self.assertEqual(
+            [f"config.txt.bak.{idx:02d}" for idx in range(2, 7)], remaining
+        )
+
+    def test_sync_text_file_backup_rotates_to_max(self):
+        root = self.make_temp_dir()
+        target = root / "config.txt"
+        target.write_text("start\n", encoding="utf-8")
+        for idx in range(7):
+            SETUP.sync_text_file("Demo", target, f"v{idx}\n", False)
+        backups = list(root.glob("config.txt.bak.*"))
+        self.assertEqual(SETUP.MAX_FILE_BACKUPS, len(backups))
 
 
 class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -1097,21 +1176,10 @@ class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
 
 class ManifestStructureTests(_TempWorkspaceMixin, unittest.TestCase):
     def _root(self):
-        root = self.make_temp_dir()
-        dot = root / "dotagents"
-        agents = dot / ".agents"
-        (agents / "rules").mkdir(parents=True)
-        (agents / "rules" / "workflow.md").write_text(
-            "---\ntrigger: always_on\n---\n\n- body\n", encoding="utf-8"
-        )
-        (agents / "skills" / "existing-skill").mkdir(parents=True)
-        (agents / "models.json").write_text(json.dumps(make_models()), encoding="utf-8")
-        (agents / "opencode.defaults.json").write_text(
-            json.dumps(make_defaults()), encoding="utf-8"
-        )
+        root, _home = self.make_dotagents_workspace()
         (root / "nvim").mkdir()
         (root / "nvim" / ".markdownlint.json").write_text("{}\n", encoding="utf-8")
-        return root, dot
+        return root, root / "dotagents"
 
     def _failures(self, root, dot):
         failures = []
@@ -1148,17 +1216,6 @@ class ManifestStructureTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(any("no skill deny policies" in m for m in failures), failures)
         self.assertTrue(any("No hooks directory" in m for m in failures), failures)
 
-    def test_retired_skill_and_commander_paths_are_rejected(self):
-        root, dot = self._root()
-        for rel in (
-            ".agents/rules/commander",
-            ".agents/skills/delegate-opencode",
-            ".agents/skills/review-batch",
-        ):
-            (dot / rel).mkdir(parents=True)
-        failures = self._failures(root, dot)
-        self.assertTrue(any("Retired path is absent" in m for m in failures), failures)
-
 
 class RuleLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
     def _write_rule(self, path, trigger, body="- body"):
@@ -1189,30 +1246,11 @@ class RuleLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
 
 
 class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
-    def _workspace(self, root=None):
-        root = root if root is not None else self.make_temp_dir()
-        agents = root / "dotagents" / ".agents"
-        (agents / "rules").mkdir(parents=True)
-        (agents / "rules" / "env.md").write_text(
-            "---\ntrigger: always_on\n---\n\n- Reply in Japanese.\n",
-            encoding="utf-8",
-        )
-        (agents / "skills" / "existing-skill").mkdir(parents=True)
-        (agents / "models.json").write_text(json.dumps(make_models()), encoding="utf-8")
-        (agents / "opencode.defaults.json").write_text(
-            json.dumps(make_defaults()), encoding="utf-8"
-        )
-        home = root / "home"
-        home.mkdir()
-        self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
-        self.addCleanup(self._cleanup_link, home / ".claude" / "skills")
-        return root, home
-
-    def _env(self, home):
-        return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
+    def _workspace(self):
+        return self.make_dotagents_workspace()
 
     def _sync(self, root, home):
-        with mock.patch.object(SETUP, "REPO_ROOT", root), self._env(home):
+        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 ok, rows = SETUP.sync_dotagents(
@@ -1225,7 +1263,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
         failures, stderr = [], io.StringIO()
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(self._env(home))
+            stack.enter_context(self.xdg_env(home))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(stderr))
             if windows is not None:
@@ -1269,7 +1307,7 @@ class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
 
     def test_empty_always_on_common_rules_validates_cleanly(self):
         root, home = self._workspace()
-        (root / "dotagents" / ".agents" / "rules" / "env.md").write_text(
+        (root / "dotagents" / ".agents" / "rules" / "agent-mode.md").write_text(
             "---\ntrigger: manual\n---\n\n- Reply in Japanese.\n",
             encoding="utf-8",
         )
@@ -1321,25 +1359,7 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
 
 class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
     def _workspace(self, models_obj=None):
-        root = self.make_temp_dir()
-        agents = root / "dotagents" / ".agents"
-        (agents / "rules").mkdir(parents=True)
-        (agents / "skills" / "existing-skill").mkdir(parents=True)
-        (agents / "rules" / "agent-mode.md").write_text(
-            "---\ntrigger: always_on\n---\n\n- Resolve the mode first.\n",
-            encoding="utf-8",
-        )
-        (agents / "models.json").write_text(
-            json.dumps(models_obj if models_obj is not None else make_models()),
-            encoding="utf-8",
-        )
-        (agents / "opencode.defaults.json").write_text(
-            json.dumps(make_defaults()), encoding="utf-8"
-        )
-        home = root / "home"
-        home.mkdir()
-        self.addCleanup(self._cleanup_link, home / ".agents" / "skills")
-        return root, home
+        return self.make_dotagents_workspace(models_obj)
 
     def test_local_models_override_and_auto_mode_sync_and_validate(self):
         root, home = self._workspace()
@@ -1359,9 +1379,7 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         )
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(
-                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
-            )
+            stack.enter_context(self.xdg_env(home))
             with contextlib.redirect_stderr(io.StringIO()):
                 ok, rows = SETUP.sync_dotagents(
                     home, check_only=False, skip_claude=True
@@ -1400,26 +1418,59 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIsNone(models)
         self.assertIn("not a valid regex", err)
 
-    def test_repo_default_models_and_legacy_active_local_override(self):
+    def test_repo_default_models_and_partial_local_override(self):
         repo_models, repo_err = SETUP.load_dotagents_models(REPO_ROOT / "dotagents")
         self.assertEqual("", repo_err)
-        self.assertEqual("opencode-go/deepseek-v4.1-flash", repo_models["worker"]["model"])
+        self.assertEqual(
+            "opencode-go/deepseek-v4.1-flash", repo_models["worker"]["model"]
+        )
         self.assertEqual("high", repo_models["review"]["variant"])
 
         root, home = self._workspace()
         local_models = home / ".config" / "dotagents" / "models.local.json"
         local_models.parent.mkdir(parents=True)
         local_models.write_text(
-            json.dumps({"active": "default", "review": {"variant": "medium"}}),
+            json.dumps({"review": {"variant": "medium"}}),
             encoding="utf-8",
         )
-        with mock.patch.dict(
-            os.environ, {"XDG_CONFIG_HOME": str(home / ".config")}
-        ):
+        with self.xdg_env(home):
             merged, err = SETUP.load_dotagents_models(root / "dotagents", home)
         self.assertEqual("", err)
         self.assertEqual("demo/worker", merged["worker"]["model"])
         self.assertEqual("medium", merged["review"]["variant"])
+
+    def test_models_schema_rejects_unknown_top_level_and_slot_fields(self):
+        models_obj = make_models()
+        models_obj["bogus"] = True
+        root, home = self._workspace(models_obj)
+        models, err = SETUP.load_dotagents_models(root / "dotagents", home)
+        self.assertIsNone(models)
+        self.assertIn("unknown key(s): bogus", err)
+
+        models_obj = make_models()
+        models_obj["worker"]["unknown"] = True
+        root, home = self._workspace(models_obj)
+        models, err = SETUP.load_dotagents_models(root / "dotagents", home)
+        self.assertIsNone(models)
+        self.assertIn("'worker' has unknown field(s): unknown", err)
+
+    def test_local_models_allow_legacy_keys_but_reject_unknown(self):
+        root, home = self._workspace()
+        local = SETUP.get_dotagents_local_models_path(home)
+        local.parent.mkdir(parents=True)
+        with self.xdg_env(home):
+            local.write_text(
+                json.dumps({"active": "default", "description": "legacy"}),
+                encoding="utf-8",
+            )
+            models, err = SETUP.load_dotagents_models(root / "dotagents", home)
+            self.assertEqual("", err)
+            self.assertIsNotNone(models)
+
+            local.write_text(json.dumps({"bogus": 1}), encoding="utf-8")
+            models, err = SETUP.load_dotagents_models(root / "dotagents", home)
+            self.assertIsNone(models)
+            self.assertIn("unknown key(s): bogus", err)
 
 
 class GitHooksScriptTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):
@@ -1645,6 +1696,12 @@ class PythonAstHygieneTests(_TempWorkspaceMixin, unittest.TestCase):
             any("private helper '_unused' is used" in m for m in failures), failures
         )
 
+    def test_dead_public_function_is_reported(self):
+        failures = self._hygiene("def unused_pub():\n    return 1\n\n\nvalue = 2\n")
+        self.assertTrue(
+            any("function 'unused_pub' is used" in m for m in failures), failures
+        )
+
     def test_test_files_may_keep_private_helpers(self):
         failures = self._hygiene("def _unused():\n    return 1\n", subdir="tests")
         self.assertFalse(any("private helper" in m for m in failures), failures)
@@ -1704,6 +1761,24 @@ class PythonAstHygieneTests(_TempWorkspaceMixin, unittest.TestCase):
             source_text=src,
         )
         self.assertEqual([], failures)
+
+
+class StyluaDiscoveryTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_find_stylua_falls_back_to_mason_bin(self):
+        root = self.make_temp_dir()
+        if SETUP.IS_WINDOWS:
+            bin_dir = root / "nvim-data" / "mason" / "bin"
+            exe = bin_dir / "stylua.cmd"
+            env = {"LOCALAPPDATA": str(root), "XDG_DATA_HOME": ""}
+        else:
+            bin_dir = root / "nvim" / "mason" / "bin"
+            exe = bin_dir / "stylua"
+            env = {"XDG_DATA_HOME": str(root)}
+        bin_dir.mkdir(parents=True)
+        exe.write_text("dummy\n", encoding="utf-8")
+        with mock.patch.object(SETUP.shutil, "which", return_value=None):
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(str(exe), SETUP._find_stylua())
 
 
 class CliTestFlagTests(unittest.TestCase):

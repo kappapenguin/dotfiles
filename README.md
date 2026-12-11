@@ -27,13 +27,13 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup   # Windows cmd.exe のみ .\setup
 ```
 
-既存の設定ディレクトリ（`nvim`・`~/.agents/skills`・`~/.claude/skills`）は `*.bak.<timestamp>` に退避したうえでリンクに置き換え、既存の JSON/JSONC も `*.bak.<timestamp>` に退避します。管理キーの扱いなど詳細は [dotagents/README.md](dotagents/README.md) と [nvim/README.md](nvim/README.md) を参照してください。
+既存の設定ディレクトリ（`nvim`・`~/.agents/skills`・`~/.claude/skills`）や JSON/JSONC は `*.bak.<timestamp>` に退避したうえで置き換えます。管理キーの扱いなど詳細は [dotagents/README.md](dotagents/README.md) と [nvim/README.md](nvim/README.md) を参照してください。
 
 ## モジュール選択と統一コマンド
 
 | モジュール | 配布先 (Windows) | 配布先 (Linux / macOS) | 詳細 |
 | --- | --- | --- | --- |
-| `dotagents` | `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` | 左記同 | [dotagents/README.md](dotagents/README.md) |
+| `dotagents` | `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc`, `~/.gemini/GEMINI.md` の管理ブロック (既存時のみ) | 左記同 | [dotagents/README.md](dotagents/README.md) |
 | `nvim` | `${XDG_CONFIG_HOME:-%LOCALAPPDATA%}/nvim` (Junction) | `${XDG_CONFIG_HOME:-~/.config}/nvim` (Symlink) | [nvim/README.md](nvim/README.md) |
 
 ```bash
@@ -43,6 +43,7 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup --modules dotagents,nvim # カンマ区切り指定 (-m)
 ./setup --check                  # 変更なしの状態確認 (未反映・エラー時は非0終了)
 ./setup --update                 # git pull --ff-only + 保存済みモジュールを再同期 (-u)
+./setup --sync-saved             # 保存済みモジュール選択を再適用 (対話なし)
 ./setup --validate               # 静的・環境リンクの一括検証 (--skip-global でローカルのみ)
 ./setup --test                   # 単体テストの実行 (tests/)
 ./setup --skip-claude            # ~/.claude/skills リンクを省略 (--no-skip-claude で解除)
@@ -55,4 +56,4 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ## 更新とモジュールの追加
 
 - **編集の即時反映 / 自動同期 / フック検証**: リンク先はクローン先を直接参照します。セットアップ時に `core.hooksPath = .githooks` と `.dotfiles-state.json` が設定されるため、`git pull`（または `./setup --update`）では `post-merge` が保存済みモジュールを自動再同期し、コミット時の `pre-commit` は `--validate --skip-global`、プッシュ時の `pre-push` は `--test` を実行します（`DOTFILES_SKIP_HOOK=1` で一時スキップ可）。
-- **モジュールの追加**: 直下にディレクトリを追加し、`<name>/README.md` と `<name>/AGENTS.md` を作成したうえで、`setup.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。配布先の解決には `link_resolver`（例: `lambda home: home / ".config" / name`）を定義します。`.sh` / `.githooks/*` の Git 実行モード `100755` は検証で自動チェックされます。
+- **モジュールの追加**: 直下にディレクトリを追加し、`<name>/README.md` と `<name>/AGENTS.md` を作成したうえで、`setup.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。
