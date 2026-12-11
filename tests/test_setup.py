@@ -1456,16 +1456,22 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
 
     def test_local_models_allow_legacy_keys_but_reject_unknown(self):
         root, home = self._workspace()
-        local = SETUP.get_dotagents_local_models_path(home)
-        local.parent.mkdir(parents=True)
         with self.xdg_env(home):
+            local = SETUP.get_dotagents_local_models_path(home)
+            local.parent.mkdir(parents=True)
             local.write_text(
-                json.dumps({"active": "default", "description": "legacy"}),
+                json.dumps(
+                    {
+                        "active": "default",
+                        "description": "legacy",
+                        "review": {"variant": "medium"},
+                    }
+                ),
                 encoding="utf-8",
             )
             models, err = SETUP.load_dotagents_models(root / "dotagents", home)
             self.assertEqual("", err)
-            self.assertIsNotNone(models)
+            self.assertEqual("medium", models["review"]["variant"])
 
             local.write_text(json.dumps({"bogus": 1}), encoding="utf-8")
             models, err = SETUP.load_dotagents_models(root / "dotagents", home)
