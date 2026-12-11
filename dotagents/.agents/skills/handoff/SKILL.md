@@ -3,6 +3,5 @@ name: handoff
 description: Thread/editor handoff via root HANDOFF.md. Don't use for README or API docs.
 ---
 
-- **Resume**: read root `HANDOFF.md` at start unless already injected. If it is missing or its `branch`/`HEAD` mismatches git, rebuild it from the current workspace state before editing code.
-- **Write**: overwrite stale sections (no append-only log). Keep `branch`, `HEAD`, current status, dirty files, workspace-relative artifact/image paths, and exact next commands at the top; compact older milestones.
-- **Budget**: stay within 150 lines and 6,000 characters, and never write machine-local paths.
+- **Sync**: at start (unless injected), verify root `HANDOFF.md` `branch`/`HEAD` against git; if missing or stale, rebuild from workspace state before editing.
+- **Format**: overwrite in place (no append log) within 150 lines and 6,000 chars, using workspace-relative paths only. Keep `branch`, `HEAD`, status, dirty files, artifacts, and next commands at top.

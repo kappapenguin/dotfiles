@@ -1,6 +1,5 @@
 {
-  "description": "Balanced flow: Orchestrator core/final gate + cloud worker.",
-  "mode_policy": "Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, visual/UI inspection, final gate (raw outputs/diffs/images), blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
+  "mode_policy": "Orchestrator owns architecture, subtle/security-sensitive edits, trade-offs, visual checks, and final verification; delegate exploration, settled edits/tests/docs, and 1st-pass review to worker/review slots.",
   "worker": {
     "provider": "opencode",
     "model": "opencode-go/deepseek-v4.1-flash",
