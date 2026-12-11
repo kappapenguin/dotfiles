@@ -883,7 +883,8 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertNotIn(b"\r", raw_mode)
         mode_text = raw_mode.decode("utf-8")
         self.assertIn("- **Mode policy**:", mode_text)
-        self.assertIn("## Routing", mode_text)
+        self.assertIn("- **Worker slot**:", mode_text)
+        self.assertNotIn("## Routing", mode_text)
         self.assertNotIn("- **Executor slot**:", mode_text)
         self.assertNotIn("- **Local runtime**:", mode_text)
 

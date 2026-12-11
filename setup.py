@@ -990,11 +990,6 @@ def _build_opencode_mode_text(models) -> str:
         f"- **Fallbacks**: {', '.join(f'`{m}`' for m in fallbacks) if fallbacks else 'none'}",
         f"- **Forbidden**: {', '.join(f'`{p}`' for p in forbidden) if forbidden else 'none'}",
         "",
-        "## Routing",
-        "",
-        "- Parent agents delegate exploration, settled implementation, and 1st-pass review to the worker/review slots.",
-        "- Leaf or child agents must not delegate again; finish only the assigned task.",
-        "",
     ]
     return "\n".join(lines)
 

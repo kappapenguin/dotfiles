@@ -1,10 +1,10 @@
 ---
 trigger: always_on
-description: Delegate along default worker/review slots, batch reviews, and guard config ownership.
+description: Follow configured worker/review slots, batch reviews, leaf guard, and config ownership.
 ---
 
-- **Split**: follow the configured `mode_policy` and `worker` / `review` slots (optional `<workspace>/.agents/models[.local].json` overrides the shared `models.json` when present).
-- **Delegation & review**: parent agents delegate exploration, settled implementation, and 1st-pass review to the `worker` / `review` slots. Review per milestone or feature batch with a fresh reviewer, escalating security/data-loss, architectural, public-API/schema, and visual findings to the orchestrator.
-- **Leaf guard**: a task started by a parent agent does not delegate again; complete only the assigned work.
-- **Ownership**: never create or edit `.agents/models.json`, `.agents/models.local.json`, or shared model config unless the user explicitly asks; if chat and config disagree, stop and ask.
-- **Resources**: serialize shared build directories, serial ports, and GPU memory; stricter project-local rules win.
+- **Slots**: follow `mode_policy` and the configured `worker` / `review` slots (`<workspace>/.agents/models[.local].json` overrides shared `models.json`).
+- **Review**: review per milestone or feature batch with a fresh `review`-slot reviewer; escalate security/data-loss, architecture, public-API/schema, and visual issues to the orchestrator.
+- **Leaf guard**: delegated child tasks never delegate again; finish only the assigned work.
+- **Ownership**: never create or edit `.agents/models[.local].json` or shared model config unless explicitly asked; stop and ask if chat and config disagree.
+- **Resources**: serialize shared build dirs, serial ports, and GPU memory; stricter project-local rules win.
