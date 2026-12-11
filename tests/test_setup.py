@@ -882,8 +882,10 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertFalse(raw_mode.startswith(b"\xef\xbb\xbf"))
         self.assertNotIn(b"\r", raw_mode)
         mode_text = raw_mode.decode("utf-8")
-        self.assertIn("`default`", mode_text)
+        self.assertIn("- **Mode policy**:", mode_text)
         self.assertIn("## Routing", mode_text)
+        self.assertNotIn("- **Executor slot**:", mode_text)
+        self.assertNotIn("- **Local runtime**:", mode_text)
 
         oc_obj = json.loads(ws.oc_path.read_text(encoding="utf-8"))
         self.assertIn("providers", oc_obj)
@@ -1397,142 +1399,26 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIsNone(models)
         self.assertIn("not a valid regex", err)
 
-    def test_profiled_models_switch_persists_local_override_and_validates(self):
-        profiled = {
-            "active": "deepseek-max",
-            "profiles": {
-                "deepseek-max": {
-                    **make_models(
-                        worker_model="opencode-go/deepseek-v4.1-flash",
-                        review_model="opencode-go/deepseek-v4.1-flash",
-                        title_model="opencode/deepseek-v4.1-flash-free",
-                    ),
-                    "mode_policy": "DeepSeek max policy.",
-                },
-                "local-max": {
-                    **make_models(
-                        worker_model="strata/inkling-2-mini-sq-15",
-                        review_model="strata/inkling-2-mini-sq-15",
-                        title_model="strata/inkling-2-mini-sq-15",
-                        forbidden=[],
-                    ),
-                    "mode_policy": "Local autonomous zero-swap policy.",
-                },
-            },
-        }
-        root, home = self._workspace(profiled)
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(
-                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
-            )
-            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            ok, rows = SETUP.sync_dotagents(
-                home,
-                check_only=False,
-                skip_claude=True,
-                profile_override="local-max",
-            )
-            self.assertTrue(ok, msg=rows)
-            failures = []
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            SETUP.validate_global_dotagents(
-                home,
-                lambda cond, msg: failures.append(msg) if not cond else None,
-                {"skip_claude": True},
-            )
-            self.assertEqual([], failures)
+    def test_repo_default_models_and_legacy_active_local_override(self):
+        repo_models, repo_err = SETUP.load_dotagents_models(REPO_ROOT / "dotagents")
+        self.assertEqual("", repo_err)
+        self.assertEqual("opencode-go/deepseek-v4.1-flash", repo_models["worker"]["model"])
+        self.assertEqual("high", repo_models["review"]["variant"])
 
-        local_cfg = json.loads(
-            (home / ".config" / "dotagents" / "models.local.json").read_text(
-                encoding="utf-8"
-            )
+        root, home = self._workspace()
+        local_models = home / ".config" / "dotagents" / "models.local.json"
+        local_models.parent.mkdir(parents=True)
+        local_models.write_text(
+            json.dumps({"active": "default", "review": {"variant": "medium"}}),
+            encoding="utf-8",
         )
-        self.assertEqual("local-max", local_cfg["active"])
-        oc = json.loads(
-            (home / ".config" / "opencode" / "opencode.jsonc").read_text(
-                encoding="utf-8"
-            )
-        )
-        self.assertEqual("strata/inkling-2-mini-sq-15", oc["model"])
-        self.assertEqual("strata/inkling-2-mini-sq-15", oc["agents"]["title"]["model"])
-        mode_text = (home / ".config" / SETUP.GENERATED_MODE_REL).read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("`local-max`", mode_text)
-        self.assertIn("Local autonomous zero-swap policy.", mode_text)
-
-    def test_cli_profile_flag_validation_and_unknown_profile(self):
-        opts, tokens, err = SETUP._parse_cli_args(["--profile", "local-max"])
-        self.assertIsNone(err)
-        self.assertEqual("local-max", opts["profile"])
-        self.assertEqual([], tokens)
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(
-                1,
-                SETUP._validate_cli_flags(
-                    {**opts, "validate": True},
-                    [],
-                ),
-            )
-        models, load_err = SETUP.load_dotagents_models(
-            REPO_ROOT / "dotagents", profile_override="no-such-profile"
-        )
-        self.assertIsNone(models)
-        self.assertIn("Unknown model profile", load_err)
-
-    def test_extends_inheritance_audit_runtime_and_cycle_detection(self):
-        # Real repo worker-max inherits default worker/review/forbidden while setting start-only audit.
-        wm, err = SETUP.load_dotagents_models(
-            REPO_ROOT / "dotagents", profile_override="worker-max"
-        )
+        with mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": str(home / ".config")}
+        ):
+            merged, err = SETUP.load_dotagents_models(root / "dotagents", home)
         self.assertEqual("", err)
-        self.assertEqual("start-only", wm["audit"])
-        self.assertEqual("opencode-go/deepseek-v4.1-flash", wm["worker"]["model"])
-        self.assertTrue(wm["forbidden"])
-
-        # Real repo local-max exposes generic runtime auto-start config.
-        lm, lm_err = SETUP.load_dotagents_models(
-            REPO_ROOT / "dotagents", profile_override="local-max"
-        )
-        self.assertEqual("", lm_err)
-        self.assertEqual("http://127.0.0.1:8080/health", lm["runtime"]["health_url"])
-        self.assertIn("strata runtime start", lm["runtime"]["start_cmd"])
-
-        # Real repo worker-local inherits local-max runtime while exposing Tier-2 executor.
-        wl, wl_err = SETUP.load_dotagents_models(
-            REPO_ROOT / "dotagents", profile_override="worker-local"
-        )
-        self.assertEqual("", wl_err)
-        self.assertEqual("start-only", wl["audit"])
-        self.assertEqual("opencode-go/deepseek-v4.1-flash", wl["worker"]["model"])
-        self.assertEqual("strata/inkling-2-mini-sq-15", wl["executor"]["model"])
-        self.assertEqual("http://127.0.0.1:8080/health", wl["runtime"]["health_url"])
-
-        # Cyclic extends fails cleanly.
-        cyclic = {
-            "active": "a",
-            "profiles": {
-                "a": {"extends": "b"},
-                "b": {"extends": "a"},
-            },
-        }
-        root, home = self._workspace(cyclic)
-        res, c_err = SETUP.load_dotagents_models(root / "dotagents", home)
-        self.assertIsNone(res)
-        self.assertIn("cyclic 'extends'", c_err)
-
-        # Invalid audit value fails cleanly.
-        bad_audit = {
-            "active": "default",
-            "profiles": {
-                "default": {**make_models(), "audit": "invalid-mode"},
-            },
-        }
-        root2, home2 = self._workspace(bad_audit)
-        res2, a_err = SETUP.load_dotagents_models(root2 / "dotagents", home2)
-        self.assertIsNone(res2)
-        self.assertIn("'audit' must be one of", a_err)
+        self.assertEqual("demo/worker", merged["worker"]["model"])
+        self.assertEqual("medium", merged["review"]["variant"])
 
 
 class GitHooksScriptTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):

@@ -9,7 +9,7 @@ dotagents/
 ├─ .agents/
 │  ├─ rules/*.md              # 汎用 always_on ルール (manifest なしで全走査)
 │  ├─ skills/<id>/SKILL.md    # 汎用スキル
-│  ├─ models.json             # モデルプロファイル / 監査 / runtime
+│  ├─ models.json             # 既定モデルスロット / 方針
 │  └─ opencode.defaults.json  # formatter · tool_output · commands
 ├─ AGENTS.md · README.md
 ```
@@ -32,16 +32,10 @@ dotagents/
 
 `./setup --check` で書き込みなしの差分レポート。`opencode.jsonc` の管理キーは同期のたびに上書きされ、JSONC コメントは再書き込み時に保持されません（Linux / macOS では権限も `0600` に制限）。ハーネス固有の指示は `setup.py` が `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md` に自動生成し、手書きしません。
 
-## モデルプロファイル
+## モデル設定
 
-- **プロジェクト別切替 (最優先)**: 各プロジェクト直下の `.agents/models.json`（個人上書きは git 管理外の `.agents/models.local.json`）で `active` / `audit` / `verify` / `runtime` / 個別スロットを組み合わせ可能（未配置時はグローバル既定 `default`）。
-- **グローバル切替**: `./setup --profile default` / `worker-max` / `local-max` / `worker-local` / `auto` で `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` を更新し、生成モードと `opencode.jsonc` に即反映（git を汚しません）。
-- **プロファイル (`dotagents/.agents/models.json`, `extends` 継承・`audit` 独立設定対応)**:
-  - `default` *(既定 / `audit: full`)*: 設計・コア変更・最終ゲートは orchestrator、定型実装・1次レビューは worker。
-  - `worker-max` *(`extends: default`, `audit: start-only`)*: クラウド worker へほぼ全委譲。
-  - `local-max` *(`audit: start-only`)*: SSD スワップゼロのローカル自律ループ（`runtime.health_url` + `runtime.start_cmd` で自動起動）。
-  - `worker-local` *(`extends: local-max`, `audit: start-only`)*: クラウド worker が設計・分割・レビューを担当し、重い実装をローカル `executor` へ 1-hop 委譲。
-  - `auto` *(`audit: full`)*: ハーネスの能力からモデルを動的解決。
+- **構成**: [models.json](.agents/models.json) が既定の `worker` / `review` / `title` スロットと `mode_policy` を定義します。
+- **ローカル上書き**: プロジェクト直下の `.agents/models.json` / `.agents/models.local.json`、または `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` で同じキーを部分上書きできます。
 
 ## ルールとスキル
 

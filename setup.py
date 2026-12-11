@@ -838,52 +838,24 @@ def _is_auto_model(value) -> bool:
     )
 
 
-VALID_AUDIT_MODES = {"full", "start-only", "none"}
-
-
 def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list:
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
     errs = []
-    if "extends" in obj:
-        if not isinstance(obj["extends"], str) or not obj["extends"].strip():
-            errs.append(f"{label} 'extends' must be a non-empty string")
-    if "audit" in obj and obj["audit"] is not None:
-        if (
-            not isinstance(obj["audit"], str)
-            or obj["audit"].strip() not in VALID_AUDIT_MODES
-        ):
-            errs.append(
-                f"{label} 'audit' must be one of {', '.join(sorted(VALID_AUDIT_MODES))}"
-            )
-    for text_key in ("description", "mode_policy", "verify"):
+    for text_key in ("description", "mode_policy"):
         if (
             text_key in obj
             and obj[text_key] is not None
             and not isinstance(obj[text_key], str)
         ):
             errs.append(f"{label} '{text_key}' must be a string")
-    if "runtime" in obj and obj["runtime"] is not None:
-        rt = obj.get("runtime")
-        if not isinstance(rt, dict):
-            errs.append(f"{label} 'runtime' must be an object or null")
-        else:
-            for field in ("health_url", "start_cmd"):
-                if (
-                    field in rt
-                    and rt[field] is not None
-                    and not isinstance(rt[field], str)
-                ):
-                    errs.append(f"{label} 'runtime.{field}' must be a string or null")
-    for slot in ("worker", "review", "title", "executor"):
-        if require_slots and slot != "executor" and slot not in obj:
+    for slot in ("worker", "review", "title"):
+        if require_slots and slot not in obj:
             errs.append(f"{label} missing '{slot}'")
             continue
         if slot not in obj:
             continue
         val = obj.get(slot)
-        if slot == "executor" and val is None:
-            continue
         if not isinstance(val, dict):
             errs.append(f"{label} '{slot}' must be an object")
             continue
@@ -918,162 +890,27 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
     return errs
 
 
-def _resolve_profile_chain(profiles: dict, pname: str, label: str):
-    chain, seen, cur = [], set(), pname
-    while True:
-        if cur in seen:
-            return None, f"{label} profiles.{pname} has cyclic 'extends' ({cur})"
-        seen.add(cur)
-        entry = profiles.get(cur)
-        if not isinstance(entry, dict):
-            return (
-                None,
-                f"{label} profile '{cur}' referenced by 'extends' not found in 'profiles'",
-            )
-        chain.append(entry)
-        parent = entry.get("extends")
-        if not isinstance(parent, str) or not parent.strip():
-            break
-        cur = parent.strip()
-    merged = {}
-    for layer in reversed(chain):
-        merged = _merge_models_config(merged, layer)
-    merged.pop("extends", None)
-    return merged, ""
-
-
-def _validate_models_document(obj, label: str, is_local: bool = False) -> list:
-    if not isinstance(obj, dict):
-        return [f"{label} must be a JSON object"]
-    errs = []
-    if "active" in obj:
-        if not isinstance(obj["active"], str) or not obj["active"].strip():
-            errs.append(f"{label} 'active' must be a non-empty string")
-    if "profiles" in obj:
-        profiles = obj.get("profiles")
-        if not isinstance(profiles, dict) or (not is_local and not profiles):
-            errs.append(f"{label} 'profiles' must be a non-empty object")
-        else:
-            for pname, pval in profiles.items():
-                if not isinstance(pname, str) or not pname.strip():
-                    errs.append(f"{label} profile name must be a non-empty string")
-                    continue
-                has_extends = (
-                    isinstance(pval, dict)
-                    and isinstance(pval.get("extends"), str)
-                    and bool(pval["extends"].strip())
-                )
-                errs.extend(
-                    _validate_models_schema(
-                        pval,
-                        f"{label} profiles.{pname}",
-                        require_slots=(not is_local and not has_extends),
-                    )
-                )
-            if not is_local:
-                for pname in profiles:
-                    resolved, r_err = _resolve_profile_chain(profiles, pname, label)
-                    if r_err:
-                        errs.append(r_err)
-                    elif resolved is not None:
-                        errs.extend(
-                            _validate_models_schema(
-                                resolved,
-                                f"{label} profiles.{pname}",
-                                require_slots=True,
-                            )
-                        )
-                active = str(obj.get("active") or "").strip()
-                if not active:
-                    errs.append(f"{label} missing 'active' profile name")
-                elif active not in profiles:
-                    errs.append(
-                        f"{label} active profile '{active}' not found in 'profiles'"
-                    )
-        if is_local:
-            errs.extend(_validate_models_schema(obj, label, require_slots=False))
-        return errs
-    return errs + _validate_models_schema(obj, label, require_slots=(not is_local))
-
-
 def _merge_models_config(base: dict, override: dict) -> dict:
     merged = copy.deepcopy(base)
-    for text_key in ("description", "mode_policy", "verify", "audit", "extends"):
+    for text_key in ("description", "mode_policy"):
         if text_key in override and override[text_key] is not None:
             merged[text_key] = str(override[text_key])
-    if "runtime" in override:
-        if override["runtime"] is None:
-            merged.pop("runtime", None)
-        elif isinstance(override["runtime"], dict):
-            cur_rt = (
-                copy.deepcopy(merged.get("runtime"))
-                if isinstance(merged.get("runtime"), dict)
+    for slot in ("worker", "review", "title"):
+        if slot in override and isinstance(override[slot], dict):
+            cur = (
+                copy.deepcopy(merged.get(slot))
+                if isinstance(merged.get(slot), dict)
                 else {}
             )
-            cur_rt.update(copy.deepcopy(override["runtime"]))
-            merged["runtime"] = cur_rt
-    for slot in ("worker", "review", "title", "executor"):
-        if slot in override:
-            if slot == "executor" and override[slot] is None:
-                merged.pop("executor", None)
-            elif isinstance(override[slot], dict):
-                cur = (
-                    copy.deepcopy(merged.get(slot))
-                    if isinstance(merged.get(slot), dict)
-                    else {}
-                )
-                cur.update(copy.deepcopy(override[slot]))
-                merged[slot] = cur
+            cur.update(copy.deepcopy(override[slot]))
+            merged[slot] = cur
     for list_key in ("fallbacks", "forbidden"):
         if list_key in override:
             merged[list_key] = copy.deepcopy(override[list_key])
     return merged
 
 
-def _resolve_models_document(
-    base_obj: dict, local_obj: dict = None, profile_override: str = None
-):
-    local_obj = local_obj if isinstance(local_obj, dict) else {}
-    if isinstance(base_obj.get("profiles"), dict):
-        profiles = copy.deepcopy(base_obj["profiles"])
-        local_profiles = local_obj.get("profiles")
-        if isinstance(local_profiles, dict):
-            for pname, pval in local_profiles.items():
-                if pname in profiles and isinstance(pval, dict):
-                    profiles[pname] = _merge_models_config(profiles[pname], pval)
-                elif isinstance(pval, dict):
-                    profiles[pname] = copy.deepcopy(pval)
-        req_profile = (
-            str(profile_override).strip()
-            if profile_override is not None and str(profile_override).strip()
-            else (
-                str(local_obj.get("active") or "").strip()
-                or str(base_obj.get("active") or "").strip()
-            )
-        )
-        if req_profile not in profiles:
-            avail = ", ".join(sorted(profiles.keys()))
-            return None, f"Unknown model profile '{req_profile}' (available: {avail})"
-        resolved_base, chain_err = _resolve_profile_chain(
-            profiles, req_profile, "dotagents/.agents/models.json"
-        )
-        if chain_err:
-            return None, chain_err
-        resolved = _merge_models_config(resolved_base, local_obj)
-        resolved.pop("extends", None)
-        resolved["profile"] = req_profile
-        return resolved, ""
-    if profile_override is not None and str(profile_override).strip():
-        return None, "dotagents/.agents/models.json does not define named 'profiles'"
-    resolved = _merge_models_config(base_obj, local_obj)
-    resolved.pop("extends", None)
-    resolved.setdefault("profile", "default")
-    return resolved, ""
-
-
-def load_dotagents_models(
-    dot_root: Path, home: Path = None, profile_override: str = None
-):
+def load_dotagents_models(dot_root: Path, home: Path = None):
     base_path = dot_root / ".agents" / "models.json"
     if not base_path.is_file():
         return None, f"Missing models manifest: {to_slash(base_path)}"
@@ -1081,13 +918,12 @@ def load_dotagents_models(
         base_obj = json.loads(read_utf8(base_path))
     except Exception as exc:
         return None, f"Invalid JSON in {to_slash(base_path)}: {exc}"
-    errs = _validate_models_document(
-        base_obj, "dotagents/.agents/models.json", is_local=False
+    errs = _validate_models_schema(
+        base_obj, "dotagents/.agents/models.json", require_slots=True
     )
     if errs:
         return None, "; ".join(errs)
 
-    local_obj = None
     if home is not None:
         local_path = get_dotagents_local_models_path(home)
         if local_path.is_file():
@@ -1095,38 +931,13 @@ def load_dotagents_models(
                 local_obj = json.loads(read_utf8(local_path))
             except Exception as exc:
                 return None, f"Invalid JSON in {to_slash(local_path)}: {exc}"
-            local_errs = _validate_models_document(
-                local_obj, to_slash(local_path), is_local=True
+            local_errs = _validate_models_schema(
+                local_obj, to_slash(local_path), require_slots=False
             )
             if local_errs:
                 return None, "; ".join(local_errs)
-    return _resolve_models_document(
-        base_obj, local_obj, profile_override=profile_override
-    )
-
-
-def _save_local_model_profile(home: Path, profile_name: str, check_only: bool):
-    local_path = get_dotagents_local_models_path(home)
-    st = get_json_state(local_path)
-    if st["error"]:
-        return (
-            "Model profile override",
-            str(local_path),
-            "[ERROR]",
-            f"Cannot parse existing JSON: {st['error']}",
-        )
-    desired = copy.deepcopy(st["obj"]) if isinstance(st["obj"], dict) else {}
-    desired["active"] = profile_name
-    return sync_json_object(
-        "Model profile override",
-        local_path,
-        desired,
-        st,
-        check_only,
-        ok_detail=f"active profile already '{profile_name}'",
-        create_detail=f"Set active profile to '{profile_name}'",
-        update_detail=f"Switched active profile to '{profile_name}'",
-    )
+            return _merge_models_config(base_obj, local_obj), ""
+    return copy.deepcopy(base_obj), ""
 
 
 def _format_model_slot_summary(slot, role: str = "worker") -> str:
@@ -1154,8 +965,6 @@ def _format_model_slot_summary(slot, role: str = "worker") -> str:
 
 def _build_opencode_mode_text(models) -> str:
     models = models if isinstance(models, dict) else {}
-    profile = str(models.get("profile") or "default").strip() or "default"
-    audit = str(models.get("audit") or "full").strip() or "full"
     policy = (
         str(models.get("mode_policy") or "").strip()
         or "Balanced delegation between orchestrator and worker."
@@ -1170,34 +979,21 @@ def _build_opencode_mode_text(models) -> str:
         for p in (models.get("forbidden") or [])
         if p is not None and str(p).strip()
     ]
-    rt = models.get("runtime") if isinstance(models.get("runtime"), dict) else {}
-    rt_url = str(rt.get("health_url") or "").strip()
-    rt_cmd = str(rt.get("start_cmd") or "").strip()
-    if rt_url and rt_cmd:
-        runtime = f"if `{rt_url}` is down, run `{rt_cmd}`"
-    elif rt_cmd:
-        runtime = f"run `{rt_cmd}` before local work"
-    else:
-        runtime = "none (cloud or managed provider)"
     lines = [
         "# Generated agent mode (OpenCode / T3 Code)",
         "",
         "<!-- Generated by dotfiles/setup.py from dotagents/.agents/models.json. Do not edit. -->",
         "",
-        f"- **Profile**: `{profile}` (audit: `{audit}`)",
         f"- **Mode policy**: {policy}",
         f"- **Worker slot**: {_format_model_slot_summary(models.get('worker'), 'worker')}",
         f"- **Review slot**: {_format_model_slot_summary(models.get('review'), 'review')}",
-        f"- **Executor slot**: {_format_model_slot_summary(models.get('executor'), 'worker')}",
         f"- **Fallbacks**: {', '.join(f'`{m}`' for m in fallbacks) if fallbacks else 'none'}",
         f"- **Forbidden**: {', '.join(f'`{p}`' for p in forbidden) if forbidden else 'none'}",
-        f"- **Local runtime**: {runtime}",
         "",
         "## Routing",
         "",
-        "- Parent agents delegate exploration, settled implementation, and 1st-pass review to the worker/review slots, and use the executor slot for at most one serialized hop.",
+        "- Parent agents delegate exploration, settled implementation, and 1st-pass review to the worker/review slots.",
         "- Leaf or child agents must not delegate again; finish only the assigned task.",
-        "- When a local runtime is configured, start it before local work if its health URL is down.",
         "",
     ]
     return "\n".join(lines)
@@ -1420,17 +1216,11 @@ def _sync_opencode_target(
         )
 
 
-def sync_dotagents(
-    home: Path, check_only: bool, skip_claude: bool, profile_override: str = None
-):
+def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
     dot_root = REPO_ROOT / "dotagents"
     rows = []
     skills_target = dot_root / ".agents" / "skills"
-    models, models_err = load_dotagents_models(
-        dot_root, home, profile_override=profile_override
-    )
-    if profile_override and not models_err:
-        rows.append(_save_local_model_profile(home, models["profile"], check_only))
+    models, models_err = load_dotagents_models(dot_root, home)
 
     _sync_opencode_target(
         rows,
@@ -1500,8 +1290,8 @@ def _validate_generated_mode(
             "Generated agent mode matches resolved models.json",
         )
         assert_true(
-            f"`{models.get('profile')}`" in text,
-            "Generated agent mode names the active profile",
+            "- **Mode policy**:" in text,
+            "Generated agent mode includes mode policy",
         )
 
 
@@ -1934,8 +1724,8 @@ def _validate_manifests(dot_root: Path, assert_true):
             assert_true("{{" not in text, "Generated mode has no placeholders")
             assert_true(text.endswith("\n"), "Generated mode ends with LF")
             assert_true(
-                f"`{models_obj.get('profile')}`" in text,
-                "Generated mode names the active profile",
+                "- **Mode policy**:" in text,
+                "Generated mode includes mode policy",
             )
 
     defaults_path = agents_dir / "opencode.defaults.json"
@@ -2127,7 +1917,7 @@ def _validate_repo_docs_and_structure(assert_true):
         REPO_ROOT / "README.md", "README.md", 80, assert_true
     )
     if readme_text is not None:
-        known_flags = set(BOOL_FLAGS) | {"--modules", "--profile"}
+        known_flags = set(BOOL_FLAGS) | {"--modules"}
         for flag in dict.fromkeys(
             fm.group(1) for fm in re.finditer(r"\./setup\s+(--[a-z0-9-]+)", readme_text)
         ):
@@ -2578,7 +2368,6 @@ def show_help():
         "  ./setup nvim                     Apply specific module(s) by name",
         "  ./setup dotagents nvim           Apply multiple modules",
         "  ./setup --modules dotagents,nvim Apply comma-separated modules (-m)",
-        "  ./setup --profile <name>         Switch dotagents model profile (default, worker-max, local-max, worker-local, auto)",
         "  ./setup --check                  Check status without making changes (non-zero on pending/error)",
         "  ./setup --sync-saved             Re-apply the saved module selection without prompts",
         "  ./setup --update                 git pull --ff-only and sync saved modules (-u)",
@@ -2610,7 +2399,6 @@ def print_table(title: str, rows: list):
 
 def _parse_cli_args(argv: list):
     opts = {v: False for v in set(BOOL_FLAGS.values())}
-    opts["profile"] = ""
     raw_tokens, pos_only, i = [], False, 0
     while i < len(argv):
         arg = argv[i]
@@ -2628,18 +2416,6 @@ def _parse_cli_args(argv: list):
             raw_tokens.append(argv[i])
         elif re.match(r"^(--modules|-m|-Modules)=", arg):
             raw_tokens.append(arg.split("=", 1)[1])
-        elif arg in ("--profile", "-Profile"):
-            if i + 1 >= len(argv) or not argv[i + 1].strip():
-                print(f"Missing value for {arg}", file=sys.stderr)
-                return None, None, 1
-            i += 1
-            opts["profile"] = argv[i].strip()
-        elif re.match(r"^(--profile|-Profile)=", arg):
-            val = arg.split("=", 1)[1].strip()
-            if not val:
-                print(f"Missing value for {arg.split('=', 1)[0]}", file=sys.stderr)
-                return None, None, 1
-            opts["profile"] = val
         elif arg.startswith("-"):
             print(f"Unknown option: {arg}", file=sys.stderr)
             show_help()
@@ -2675,7 +2451,6 @@ def _validate_cli_flags(opts: dict, raw_tokens: list):
             or opts["skip_hook"]
             or opts["no_skip_hook"]
             or opts["allow_worktree"]
-            or bool(opts.get("profile"))
         ):
             print(
                 "Cannot combine --validate with setup/update/check/skip flags or module arguments.",
@@ -2723,8 +2498,6 @@ def _run_update_mode(opts: dict, explicit, raw_tokens: list) -> int:
         )
         if opts[key]
     ]
-    if opts.get("profile"):
-        child_args.extend(["--profile", opts["profile"]])
     if opts["all"]:
         child_args.append("--all")
     elif explicit:
@@ -2844,8 +2617,6 @@ def main(argv: list) -> int:
             for key, flag in CANONICAL_FLAGS.items()
             if key not in {"help", "test"} and opts[key]
         ]
-        if opts.get("profile"):
-            test_conflicts.append("--profile")
         if test_conflicts or raw_tokens:
             print(
                 f"Cannot combine --test with setup flags or module arguments ({', '.join(test_conflicts) or 'module names'}).",
@@ -2914,9 +2685,6 @@ def main(argv: list) -> int:
         else (False if opts["no_skip_hook"] else saved_opts["skip_hook"])
     )
 
-    if opts.get("profile") and explicit is None and not opts["sync_saved"]:
-        explicit = ["dotagents"]
-
     is_full_selection = opts["all"] or (
         explicit is None and not opts["sync_saved"] and not opts["check"]
     )
@@ -2931,17 +2699,9 @@ def main(argv: list) -> int:
     home, all_rows, all_ok, succeeded_modules = get_home_dir(), [], True, []
 
     for mod in selected_modules:
-        if mod == "dotagents" and opts.get("profile"):
-            ok, rows = sync_dotagents(
-                home,
-                opts["check"],
-                effective_skip_claude,
-                profile_override=opts["profile"],
-            )
-        else:
-            ok, rows = MODULE_MAP[mod]["sync"](
-                home, opts["check"], effective_skip_claude
-            )
+        ok, rows = MODULE_MAP[mod]["sync"](
+            home, opts["check"], effective_skip_claude
+        )
         all_rows.extend(rows)
         all_ok = all_ok and ok
         if ok:

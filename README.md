@@ -10,7 +10,7 @@ dotfiles/
 ├─ setup.py     # 統一セットアップ / 同期 / 更新 / 検証本体 (単一ファイル)
 ├─ setup        # POSIX (Linux/macOS/WSL/Git Bash) 用ランチャー
 ├─ setup.cmd    # Windows (PowerShell/cmd) から ./setup (.\setup) で呼ぶランチャー
-├─ dotagents/   # AI エージェント共通ルール・スキル・モデルプロファイル
+├─ dotagents/   # AI エージェント共通ルール・スキル・モデル設定
 ├─ nvim/        # LazyVim ベースの Neovim 設定
 ├─ tests/       # setup.py 単体・E2E テスト
 ├─ .githooks/   # 自動検証 (pre-commit / pre-push) と pull 後自動再同期
@@ -41,7 +41,6 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ./setup --all                    # 全モジュール一括適用 (-a)
 ./setup nvim                     # 指定モジュールのみ適用 (複数可: ./setup dotagents nvim)
 ./setup --modules dotagents,nvim # カンマ区切り指定 (-m)
-./setup --profile <name>         # dotagents モデルプロファイル切替 (default / worker-max / local-max / worker-local / auto)
 ./setup --check                  # 変更なしの状態確認 (未反映・エラー時は非0終了)
 ./setup --update                 # git pull --ff-only + 保存済みモジュールを再同期 (-u)
 ./setup --validate               # 静的・環境リンクの一括検証 (--skip-global でローカルのみ)

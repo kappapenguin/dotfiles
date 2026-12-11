@@ -1,112 +1,25 @@
 {
-  "active": "default",
-  "profiles": {
-    "default": {
-      "description": "Balanced flow: Orchestrator core/final gate + cloud worker.",
-      "audit": "full",
-      "mode_policy": "Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, visual/UI inspection, final gate (raw outputs/diffs/images), blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
-      "worker": {
-        "provider": "opencode",
-        "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "t3:default"
-      },
-      "review": {
-        "provider": "opencode",
-        "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "high"
-      },
-      "title": {
-        "model": "opencode/deepseek-v4.1-flash-free"
-      },
-      "fallbacks": [
-        "opencode/deepseek-v4.1-flash-free",
-        "ollama/hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS",
-        "ollama/gemma4:12b"
-      ],
-      "forbidden": [
-        "deepseek-v4(\\.[0-9]+)*-pro"
-      ]
-    },
-    "worker-max": {
-      "extends": "default",
-      "description": "Cloud worker autonomous mode (start-only audit).",
-      "audit": "start-only",
-      "mode_policy": "Delegate exploration, planning details, implementation, debugging, test loops, docs, and 1st-pass review (`high` variant for hard/review) to cloud worker; isolate loop runs on dedicated branches."
-    },
-    "local-max": {
-      "description": "Zero-SSD-swap local autonomous mode (start-only audit).",
-      "audit": "start-only",
-      "mode_policy": "1 GPU task at a time; reuse loaded model for titles; fresh per-iteration context (zero SSD swap); isolated branch/worktree; green checkpoints; `HANDOFF.md`. Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, visual/UI inspection, final gate, blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, docs, 1st-pass review.",
-      "worker": {
-        "provider": "opencode",
-        "model": "strata/inkling-2-mini-sq-15",
-        "variant": ""
-      },
-      "review": {
-        "provider": "opencode",
-        "model": "strata/inkling-2-mini-sq-15",
-        "variant": ""
-      },
-      "title": {
-        "model": "strata/inkling-2-mini-sq-15"
-      },
-      "runtime": {
-        "health_url": "http://127.0.0.1:8080/health",
-        "start_cmd": "strata runtime start --profile inkling-2-mini-sq-15 --wait 180"
-      },
-      "fallbacks": [
-        "strata/qwen4-35b-a3b-compact",
-        "ollama/hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS",
-        "ollama/gemma4:12b"
-      ],
-      "forbidden": []
-    },
-    "worker-local": {
-      "extends": "local-max",
-      "description": "2-tier flow: cloud worker orchestrates local executor (1-hop max).",
-      "audit": "start-only",
-      "mode_policy": "Tier-1 cloud `worker` plans, splits tasks, delegates heavy coding 1-hop serially to Tier-2 local `executor`, verifies raw tests/diffs, fixes subtle issues after 2 Tier-2 retries, and escalates only fatal/arch/security/ambiguity blockers.",
-      "worker": {
-        "provider": "opencode",
-        "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "high"
-      },
-      "review": {
-        "provider": "opencode",
-        "model": "opencode-go/deepseek-v4.1-flash",
-        "variant": "high"
-      },
-      "executor": {
-        "provider": "opencode",
-        "model": "strata/inkling-2-mini-sq-15",
-        "variant": ""
-      },
-      "title": {
-        "model": "opencode/deepseek-v4.1-flash-free"
-      },
-      "forbidden": [
-        "deepseek-v4(\\.[0-9]+)*-pro"
-      ]
-    },
-    "auto": {
-      "description": "Balanced flow with dynamic runtime model selection.",
-      "audit": "full",
-      "mode_policy": "Same balanced split as `default`, resolving models dynamically through the harness capabilities.",
-      "worker": {
-        "provider": "opencode",
-        "model": "auto",
-        "variant": "t3:default"
-      },
-      "review": {
-        "provider": "opencode",
-        "model": "auto",
-        "variant": "high"
-      },
-      "title": {
-        "model": "auto"
-      },
-      "fallbacks": [],
-      "forbidden": []
-    }
-  }
+  "description": "Balanced flow: Orchestrator core/final gate + cloud worker.",
+  "mode_policy": "Orchestrator: architecture, security/subtle core edits, ambiguous trade-offs, visual/UI inspection, final gate (raw outputs/diffs/images), blocker resolution. Worker: exploration, settled plans, multi-file edits/refactors, build/test/CLI, `HANDOFF.md`/`README.md`, 1st-pass review.",
+  "worker": {
+    "provider": "opencode",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "variant": "t3:default"
+  },
+  "review": {
+    "provider": "opencode",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "variant": "high"
+  },
+  "title": {
+    "model": "opencode/deepseek-v4.1-flash-free"
+  },
+  "fallbacks": [
+    "opencode/deepseek-v4.1-flash-free",
+    "ollama/hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS",
+    "ollama/gemma4:12b"
+  ],
+  "forbidden": [
+    "deepseek-v4(\\.[0-9]+)*-pro"
+  ]
 }
