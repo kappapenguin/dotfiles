@@ -1,6 +1,6 @@
 # dotagents
 
-エージェント用ルールとスキルの **Single Source of Truth**。`.agents/` を編集し、リポジトリルートの `./setup dotagents` で各環境へ配布します。
+エージェント用ルール・スキル・MCP サーバーの **Single Source of Truth**。`.agents/` を編集し、リポジトリルートの `./setup dotagents` で各環境へ配布します。
 
 ## 構成
 
@@ -9,7 +9,8 @@ dotagents/
 ├─ .agents/
 │  ├─ rules/*.md              # 汎用 always_on ルール (manifest なしで全走査)
 │  ├─ skills/<id>/SKILL.md    # 汎用スキル
-│  ├─ models.json             # 既定モデルスロット / 方針
+│  ├─ models.json             # 既定モデルスロット / 方針 (既定のみ)
+│  ├─ mcp.json                # 既定 MCP サーバー (stdio / remote)
 │  └─ opencode.defaults.json  # formatter · tool_output · commands
 ├─ AGENTS.md · README.md
 ```
@@ -28,21 +29,23 @@ dotagents/
 | --- | --- |
 | 共通 | `~/.agents/skills` に `<REPO>/dotagents/.agents/skills` へのリンクを作成 |
 | Claude | `~/.claude/skills` にリンクを作成 (`--skip-claude` で省略) |
-| Gemini | `~/.gemini/` が存在する場合、`~/.gemini/GEMINI.md` のマーカー区間へ `always_on` ルールと生成モードを同期 |
-| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` に `rules/*.md` の `always_on` ルールと生成モードへの `instructions`、`models.json` 由来の `model` / `agents.title.model`、`opencode.defaults.json` の `formatter` / `tool_output` / `commands` をマージ |
+| Gemini | `~/.gemini/` が存在する場合、`GEMINI.md` のマーカー区間へ `always_on` ルールと生成モードを同期し、`settings.json` の `mcpServers` (remote は `httpUrl`) を更新。`~/.gemini/config/` が存在する場合は `mcp_config.json` の `mcpServers` も同期 (ヘッダー付き remote は除外) |
+| OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` へ `instructions`、`model` / `agents.title.model`、`formatter` / `tool_output` / `commands`、`mcp` (`{env:VAR}` 構文) をマージ |
 
-`./setup --check` で書き込みなしの差分レポート。`opencode.jsonc` の管理キーは同期のたびに上書きされ、JSONC コメントは再書き込み時に保持されません（Linux / macOS では権限も `0600` に制限）。`opencode.jsonc` / `GEMINI.md` のバックアップは最新 5 件まで保持し、生成物 `opencode-mode.md` はバックアップなしで上書きします。ハーネス固有の指示は `setup.py` が `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md` に自動生成し、手書きしません。
+`./setup --check` で書き込みなしの差分レポート。管理キーは同期のたびに上書きされ、JSONC コメントは再書き込み時に保持されません（Linux / macOS では `opencode.jsonc` / `settings.json` / `mcp_config.json` の権限を `0600` に制限）。バックアップは最新 5 件まで保持し、生成物 `opencode-mode.md` はバックアップなしで上書きします。ハーネス固有の指示は `setup.py` が `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md` に自動生成し、手書きしません。
 
-## モデル設定
+## モデルと MCP
 
-- **構成**: [models.json](.agents/models.json) が既定の `worker` / `review` / `title` スロットと `mode_policy` を定義します。
-- **ローカル上書き**: `${XDG_CONFIG_HOME:-~/.config}/dotagents/models.local.json` が `models.json` の同じキーを部分上書きします。
+- **モデル**: [models.json](.agents/models.json) が既定の `worker` / `review` / `title` スロットと `mode_policy` を定義します。プロジェクト固有の上書きは行わず、この既定のみを使います。
+- **MCP**: [mcp.json](.agents/mcp.json) が既定サーバーを定義します。`command` (stdio) または `url` (remote) のいずれか一方を必須とし、`enabled: false` と `requires_env` 未設定のサーバーは各配布先から除去されます。
 
 ## ルールとスキル
 
 | パス / スキル | 役割 |
 | --- | --- |
 | `rules/env-and-safety.md` | 日本語応答、エンコーディング、CI/エスカレーション、計測スコープ、命名・設定衛生 |
-| `rules/agent-mode.md` | スロット委譲、マイルストーンレビュー、モデル設定所有権 |
+| `rules/agent-mode.md` | 既定スロット委譲、マイルストーンレビュー、モデル設定所有権 |
 | `handoff` | `HANDOFF.md` によるスレッド/エディター間の引継ぎ |
 | `learn` | 既知事項を除外し、非自明な制約のみ最小差分で提案・承認後に反映 |
+| `adversarial-audit` | ローカル反復によるセキュリティ・速度・電力・信頼性の敵対監査 |
+| `remote-audit` | 非同期リモート MCP ブリッジ経由の読取専用スナップショット監査 |

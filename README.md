@@ -10,7 +10,7 @@ dotfiles/
 ├─ setup.py     # 統一セットアップ / 同期 / 更新 / 検証本体 (単一ファイル)
 ├─ setup        # POSIX (Linux/macOS/WSL/Git Bash) 用ランチャー
 ├─ setup.cmd    # Windows (PowerShell/cmd) から ./setup (.\setup) で呼ぶランチャー
-├─ dotagents/   # AI エージェント共通ルール・スキル・モデル設定
+├─ dotagents/   # AI エージェント共通ルール・スキル・モデル/MCP 設定
 ├─ nvim/        # LazyVim ベースの Neovim 設定
 ├─ tests/       # setup.py 単体・E2E テスト
 ├─ .githooks/   # 自動検証 (pre-commit / pre-push) と pull 後自動再同期
@@ -33,7 +33,7 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 
 | モジュール | 配布先 (Windows) | 配布先 (Linux / macOS) | 詳細 |
 | --- | --- | --- | --- |
-| `dotagents` | `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc`, `~/.gemini/GEMINI.md` の管理ブロック (既存時のみ) | 左記同 | [dotagents/README.md](dotagents/README.md) |
+| `dotagents` | `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc`, `~/.gemini/` 配下の `GEMINI.md` 管理ブロックと `settings.json` / `config/mcp_config.json` の `mcpServers` (ディレクトリ既存時のみ) | 左記同 | [dotagents/README.md](dotagents/README.md) |
 | `nvim` | `${XDG_CONFIG_HOME:-%LOCALAPPDATA%}/nvim` (Junction) | `${XDG_CONFIG_HOME:-~/.config}/nvim` (Symlink) | [nvim/README.md](nvim/README.md) |
 
 ```bash

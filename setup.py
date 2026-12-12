@@ -43,6 +43,7 @@ JSONC_COMMENT_RE = re.compile(
 JSONC_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])', re.DOTALL)
 FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", re.DOTALL)
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+MCP_ENV_VAR_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 NEG_TRIGGER_RE = re.compile(r"(?i)\b(don't|do not|never)\s+use\b")
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 README_SKILL_ROW_RE = re.compile(r"(?m)^\|\s*`([a-z0-9]+(?:-[a-z0-9]+)*)`\s*\|")
@@ -132,8 +133,12 @@ def get_gemini_instructions_path(home: Path) -> Path:
     return home / ".gemini" / "GEMINI.md"
 
 
-def get_dotagents_local_models_path(home: Path) -> Path:
-    return get_xdg_config_dir(home) / "dotagents" / "models.local.json"
+def get_gemini_settings_path(home: Path) -> Path:
+    return home / ".gemini" / "settings.json"
+
+
+def get_gemini_mcp_config_path(home: Path) -> Path:
+    return home / ".gemini" / "config" / "mcp_config.json"
 
 
 def to_slash(path) -> str:
@@ -296,7 +301,7 @@ def get_repo_files() -> list:
         if (Path(root) / fn) != STATE_FILE
         and not re.search(r"\.bak($|\.)", fn)
         and not fn.endswith((".pyc", ".tmp"))
-        and fn not in {".DS_Store", "Thumbs.db", "HANDOFF.md", "models.local.json"}
+        and fn not in {".DS_Store", "Thumbs.db", "HANDOFF.md"}
     )
 
 
@@ -327,7 +332,10 @@ def read_utf8(path: Path) -> str:
 
 
 def _target_file_mode(path: Path, existing_mode):
-    if path.name.startswith("opencode."):
+    if path.name.startswith("opencode.") or path.name in (
+        "settings.json",
+        "mcp_config.json",
+    ):
         return (
             ((existing_mode & 0o600) or 0o600) if existing_mode is not None else 0o600
         )
@@ -876,7 +884,7 @@ def _is_auto_model(value) -> bool:
     )
 
 
-def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list:
+def _validate_models_schema(obj, label: str) -> list:
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
     errs = []
@@ -888,8 +896,6 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
         "fallbacks",
         "forbidden",
     }
-    if not require_slots:
-        allowed_keys |= {"active", "description"}
     unknown_keys = set(obj) - allowed_keys
     if unknown_keys:
         errs.append(f"{label} has unknown key(s): {', '.join(sorted(unknown_keys))}")
@@ -900,10 +906,8 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
     ):
         errs.append(f"{label} 'mode_policy' must be a string")
     for slot in ("worker", "review", "title"):
-        if require_slots and slot not in obj:
-            errs.append(f"{label} missing '{slot}'")
-            continue
         if slot not in obj:
+            errs.append(f"{label} missing '{slot}'")
             continue
         val = obj.get(slot)
         if not isinstance(val, dict):
@@ -922,10 +926,8 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
             ):
                 errs.append(f"{label} '{slot}.{field}' must be a string or null")
     for list_key in ("fallbacks", "forbidden"):
-        if require_slots and list_key not in obj:
-            errs.append(f"{label} missing '{list_key}'")
-            continue
         if list_key not in obj:
+            errs.append(f"{label} missing '{list_key}'")
             continue
         items = obj.get(list_key)
         if not isinstance(items, list):
@@ -945,26 +947,7 @@ def _validate_models_schema(obj, label: str, require_slots: bool = True) -> list
     return errs
 
 
-def _merge_models_config(base: dict, override: dict) -> dict:
-    merged = copy.deepcopy(base)
-    if "mode_policy" in override and override["mode_policy"] is not None:
-        merged["mode_policy"] = str(override["mode_policy"])
-    for slot in ("worker", "review", "title"):
-        if slot in override and isinstance(override[slot], dict):
-            cur = (
-                copy.deepcopy(merged.get(slot))
-                if isinstance(merged.get(slot), dict)
-                else {}
-            )
-            cur.update(copy.deepcopy(override[slot]))
-            merged[slot] = cur
-    for list_key in ("fallbacks", "forbidden"):
-        if list_key in override:
-            merged[list_key] = copy.deepcopy(override[list_key])
-    return merged
-
-
-def load_dotagents_models(dot_root: Path, home: Path = None):
+def load_dotagents_models(dot_root: Path):
     base_path = dot_root / ".agents" / "models.json"
     if not base_path.is_file():
         return None, f"Missing models manifest: {to_slash(base_path)}"
@@ -972,26 +955,163 @@ def load_dotagents_models(dot_root: Path, home: Path = None):
         base_obj = json.loads(read_utf8(base_path))
     except Exception as exc:
         return None, f"Invalid JSON in {to_slash(base_path)}: {exc}"
-    errs = _validate_models_schema(
-        base_obj, "dotagents/.agents/models.json", require_slots=True
-    )
+    errs = _validate_models_schema(base_obj, "dotagents/.agents/models.json")
     if errs:
         return None, "; ".join(errs)
-
-    if home is not None:
-        local_path = get_dotagents_local_models_path(home)
-        if local_path.is_file():
-            try:
-                local_obj = json.loads(read_utf8(local_path))
-            except Exception as exc:
-                return None, f"Invalid JSON in {to_slash(local_path)}: {exc}"
-            local_errs = _validate_models_schema(
-                local_obj, to_slash(local_path), require_slots=False
-            )
-            if local_errs:
-                return None, "; ".join(local_errs)
-            return _merge_models_config(base_obj, local_obj), ""
     return copy.deepcopy(base_obj), ""
+
+
+def _validate_str_map(value, label: str) -> list:
+    if not isinstance(value, dict):
+        return [f"{label} must be an object"]
+    errs = []
+    for key, item in value.items():
+        if not isinstance(key, str) or not key.strip():
+            errs.append(f"{label} has an empty key")
+            continue
+        if not isinstance(item, str) or not item.strip():
+            errs.append(f"{label}.{key} must be a non-empty string")
+    return errs
+
+
+def _validate_mcp_schema(obj, label: str) -> list:
+    if not isinstance(obj, dict):
+        return [f"{label} must be a JSON object"]
+    errs = []
+    for name, spec in obj.items():
+        sp = f"{label} '{name}'"
+        if not isinstance(name, str) or not name.strip():
+            errs.append(f"{label} has an empty server name")
+            continue
+        if not isinstance(spec, dict):
+            errs.append(f"{sp} must be a JSON object")
+            continue
+        unknown = set(spec) - {
+            "enabled",
+            "requires_env",
+            "command",
+            "args",
+            "env",
+            "url",
+            "headers",
+        }
+        if unknown:
+            errs.append(f"{sp} has unknown key(s): {', '.join(sorted(unknown))}")
+        if "enabled" in spec and not isinstance(spec["enabled"], bool):
+            errs.append(f"{sp} 'enabled' must be a boolean")
+        if "requires_env" in spec:
+            req = spec["requires_env"]
+            if not isinstance(req, list):
+                errs.append(f"{sp} 'requires_env' must be a list")
+            else:
+                for idx, var in enumerate(req):
+                    if not isinstance(var, str) or not var.strip():
+                        errs.append(
+                            f"{sp} 'requires_env[{idx}]' must be a non-empty string"
+                        )
+                    elif not MCP_ENV_VAR_RE.match(var):
+                        errs.append(
+                            f"{sp} 'requires_env[{idx}]' must be an environment variable name"
+                        )
+        has_cmd, has_url = "command" in spec, "url" in spec
+        if has_cmd == has_url:
+            errs.append(f"{sp} must define exactly one of 'command' or 'url'")
+            continue
+        if has_cmd:
+            cmd = spec.get("command")
+            if not isinstance(cmd, str) or not cmd.strip():
+                errs.append(f"{sp} 'command' must be a non-empty string")
+            if "headers" in spec:
+                errs.append(f"{sp} stdio server must not define 'headers'")
+            if "args" in spec:
+                args = spec["args"]
+                if not isinstance(args, list) or any(
+                    not isinstance(a, str) for a in args
+                ):
+                    errs.append(f"{sp} 'args' must be a list of strings")
+            if "env" in spec:
+                errs.extend(_validate_str_map(spec["env"], f"{sp} 'env'"))
+        else:
+            url = spec.get("url")
+            if not isinstance(url, str) or not url.strip():
+                errs.append(f"{sp} 'url' must be a non-empty string")
+            for banned in ("args", "env"):
+                if banned in spec:
+                    errs.append(f"{sp} remote server must not define '{banned}'")
+            if "headers" in spec:
+                errs.extend(_validate_str_map(spec["headers"], f"{sp} 'headers'"))
+    return errs
+
+
+def load_dotagents_mcp(dot_root: Path):
+    path = dot_root / ".agents" / "mcp.json"
+    if not path.is_file():
+        return None, f"Missing MCP manifest: {to_slash(path)}"
+    try:
+        obj = json.loads(read_utf8(path))
+    except Exception as exc:
+        return None, f"Invalid JSON in {to_slash(path)}: {exc}"
+    errs = _validate_mcp_schema(obj, "dotagents/.agents/mcp.json")
+    if errs:
+        return None, "; ".join(errs)
+    return obj, ""
+
+
+def _read_windows_user_env() -> dict:
+    if not IS_WINDOWS:
+        return {}
+    out = {}
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            idx = 0
+            while True:
+                try:
+                    name, val, _ = winreg.EnumValue(key, idx)
+                    idx += 1
+                    if isinstance(name, str) and isinstance(val, str):
+                        out[name] = val
+                except OSError:
+                    break
+    except OSError:
+        pass
+    return out
+
+
+def _resolve_active_mcp_servers(mcp_obj: dict, environ: dict = None) -> tuple:
+    if environ is None:
+        win_env = _read_windows_user_env()
+        lookup = lambda var: (
+            os.environ.get(var, "") if var in os.environ else win_env.get(var, "")
+        )
+    else:
+        lookup = lambda var: environ.get(var, "")
+    active, managed = {}, []
+    for name, spec in (mcp_obj or {}).items():
+        managed.append(name)
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("enabled") is False:
+            continue
+        required = spec.get("requires_env")
+        if isinstance(required, list) and any(
+            not str(lookup(var) or "").strip() for var in required
+        ):
+            continue
+        active[name] = spec
+    return active, managed
+
+
+def _resolve_stdio_command(cmd: str, args: list):
+    resolved_args = list(args or [])
+    if IS_WINDOWS and cmd.lower() in ("npx", "npm", "pnpm"):
+        return ("cmd.exe", ["/c", cmd] + resolved_args)
+    return (cmd, resolved_args)
+
+
+def _to_opencode_env_syntax(val: str) -> str:
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", r"{env:\1}", val)
 
 
 def _format_model_slot_summary(slot, role: str = "worker") -> str:
@@ -1078,6 +1198,7 @@ def _merge_opencode_config(
     managed_roots: list,
     home: Path = None,
     models: dict = None,
+    mcp: dict = None,
 ) -> dict:
     oc_desired = copy.deepcopy(oc_desired)
     key_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
@@ -1171,7 +1292,96 @@ def _merge_opencode_config(
         for k, v in defaults_commands.items():
             commands[k] = copy.deepcopy(v)
         oc_desired["commands"] = commands
+
+    if isinstance(mcp, dict):
+        active, managed = _resolve_active_mcp_servers(mcp)
+        oc_mcp = (
+            copy.deepcopy(oc_desired.get("mcp"))
+            if isinstance(oc_desired.get("mcp"), dict)
+            else {}
+        )
+        for name in managed:
+            oc_mcp.pop(name, None)
+        for name, spec in active.items():
+            command = spec.get("command")
+            if command is not None:
+                exe, full_args = _resolve_stdio_command(
+                    str(command), spec.get("args") or []
+                )
+                entry = {"type": "local", "command": [exe] + full_args, "enabled": True}
+                env = spec.get("env")
+                if isinstance(env, dict) and env:
+                    entry["environment"] = {
+                        k: _to_opencode_env_syntax(str(v)) for k, v in env.items()
+                    }
+            else:
+                entry = {
+                    "type": "remote",
+                    "url": _to_opencode_env_syntax(str(spec.get("url") or "")),
+                    "enabled": True,
+                }
+                headers = spec.get("headers")
+                if isinstance(headers, dict) and headers:
+                    entry["headers"] = {
+                        k: _to_opencode_env_syntax(str(v)) for k, v in headers.items()
+                    }
+            oc_mcp[name] = entry
+        if oc_mcp:
+            oc_desired["mcp"] = oc_mcp
+        else:
+            oc_desired.pop("mcp", None)
     return oc_desired
+
+
+def _merge_gemini_mcp_base(
+    base: dict, mcp_obj: dict, remote_url_key: str, allow_headers: bool
+) -> dict:
+    merged = copy.deepcopy(base)
+    active, managed = _resolve_active_mcp_servers(mcp_obj)
+    servers = (
+        copy.deepcopy(merged.get("mcpServers"))
+        if isinstance(merged.get("mcpServers"), dict)
+        else {}
+    )
+    for name in managed:
+        servers.pop(name, None)
+    for name, spec in active.items():
+        command = spec.get("command")
+        if command is not None:
+            exe, full_args = _resolve_stdio_command(
+                str(command), spec.get("args") or []
+            )
+            entry = {"command": exe, "args": full_args}
+            env = spec.get("env")
+            if isinstance(env, dict) and env:
+                entry["env"] = copy.deepcopy(env)
+            servers[name] = entry
+            continue
+        headers = spec.get("headers")
+        has_headers = isinstance(headers, dict) and bool(headers)
+        if has_headers and not allow_headers:
+            continue
+        entry = {remote_url_key: str(spec.get("url") or "")}
+        if has_headers:
+            entry["headers"] = copy.deepcopy(headers)
+        servers[name] = entry
+    if servers:
+        merged["mcpServers"] = servers
+    else:
+        merged.pop("mcpServers", None)
+    return merged
+
+
+def _merge_gemini_settings_mcp(base: dict, mcp_obj: dict) -> dict:
+    return _merge_gemini_mcp_base(
+        base, mcp_obj, remote_url_key="httpUrl", allow_headers=True
+    )
+
+
+def _merge_gemini_mcp_config(base: dict, mcp_obj: dict) -> dict:
+    return _merge_gemini_mcp_base(
+        base, mcp_obj, remote_url_key="url", allow_headers=False
+    )
 
 
 # --- Module handlers & declarative registry ---
@@ -1184,12 +1394,18 @@ def _sync_opencode_target(
     check_only: bool,
     models: dict = None,
     models_err: str = "",
+    mcp: dict = None,
+    mcp_err: str = "",
 ):
     oc_path = get_opencode_config_path(home)
     mode_path = get_generated_mode_path(home)
     if models_err or not isinstance(models, dict):
         detail = models_err or "Model configuration is missing"
         rows.append(("Generated agent mode", str(mode_path), "[ERROR]", detail))
+        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", detail))
+        return
+    if mcp_err or not isinstance(mcp, dict):
+        detail = mcp_err or "MCP configuration is missing"
         rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", detail))
         return
 
@@ -1265,6 +1481,7 @@ def _sync_opencode_target(
             [dot_root / ".agents", mode_path.parent],
             home,
             models=models,
+            mcp=mcp,
         )
         rows.append(
             sync_json_object(
@@ -1289,11 +1506,76 @@ def _sync_opencode_target(
         )
 
 
+def _sync_gemini_mcp_targets(
+    rows: list,
+    home: Path,
+    check_only: bool,
+    mcp: dict = None,
+    mcp_err: str = "",
+):
+    gemini_dir = home / ".gemini"
+    settings_path = get_gemini_settings_path(home)
+    if gemini_dir.is_dir() or settings_path.is_file():
+        if mcp_err or not isinstance(mcp, dict):
+            rows.append(
+                (
+                    "Gemini MCP settings",
+                    str(settings_path),
+                    "[ERROR]",
+                    mcp_err or "MCP configuration is missing",
+                )
+            )
+        else:
+            # get_json_state maps an empty/whitespace-only file to {} so 0-byte
+            # Gemini configs stay valid instead of raising a parse error.
+            state = get_json_state(settings_path)
+            base = copy.deepcopy(state["obj"]) if isinstance(state["obj"], dict) else {}
+            rows.append(
+                sync_json_object(
+                    "Gemini MCP settings",
+                    settings_path,
+                    _merge_gemini_settings_mcp(base, mcp),
+                    state,
+                    check_only,
+                    ok_detail="MCP servers are current",
+                    create_detail="Created with MCP servers",
+                    update_detail="Updated MCP servers",
+                )
+            )
+    config_path = get_gemini_mcp_config_path(home)
+    if (gemini_dir / "config").is_dir() or config_path.is_file():
+        if mcp_err or not isinstance(mcp, dict):
+            rows.append(
+                (
+                    "Gemini global MCP config",
+                    str(config_path),
+                    "[ERROR]",
+                    mcp_err or "MCP configuration is missing",
+                )
+            )
+        else:
+            state = get_json_state(config_path)
+            base = copy.deepcopy(state["obj"]) if isinstance(state["obj"], dict) else {}
+            rows.append(
+                sync_json_object(
+                    "Gemini global MCP config",
+                    config_path,
+                    _merge_gemini_mcp_config(base, mcp),
+                    state,
+                    check_only,
+                    ok_detail="MCP servers are current",
+                    create_detail="Created with MCP servers",
+                    update_detail="Updated MCP servers",
+                )
+            )
+
+
 def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
     dot_root = REPO_ROOT / "dotagents"
     rows = []
     skills_target = dot_root / ".agents" / "skills"
-    models, models_err = load_dotagents_models(dot_root, home)
+    models, models_err = load_dotagents_models(dot_root)
+    mcp, mcp_err = load_dotagents_mcp(dot_root)
 
     _sync_opencode_target(
         rows,
@@ -1302,6 +1584,8 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
         check_only,
         models=models,
         models_err=models_err,
+        mcp=mcp,
+        mcp_err=mcp_err,
     )
 
     gemini_path = get_gemini_instructions_path(home)
@@ -1357,6 +1641,8 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
                             backup=True,
                         )
                     )
+
+    _sync_gemini_mcp_targets(rows, home, check_only, mcp=mcp, mcp_err=mcp_err)
 
     rows.append(
         sync_link(
@@ -1441,6 +1727,7 @@ def _validate_global_opencode(
     dot_root: Path,
     models: dict = None,
     models_err: str = "",
+    mcp: dict = None,
 ):
     cmp_fn = (lambda s: s.lower()) if IS_WINDOWS else (lambda s: s)
     oc_path = get_opencode_config_path(home)
@@ -1541,6 +1828,7 @@ def _validate_global_opencode(
         [dot_root / ".agents", mode_path.parent],
         home,
         models=models if models_active else None,
+        mcp=mcp,
     )
 
     if models_active:
@@ -1621,17 +1909,59 @@ def _validate_global_opencode(
                 and _json_equal(oc_commands.get(k), expected_commands.get(k)),
                 f"Global opencode.jsonc 'commands.{k}' matches defaults",
             )
+    if isinstance(mcp, dict):
+        assert_true(
+            _json_equal(oc.get("mcp"), expected.get("mcp")),
+            "Global opencode.jsonc 'mcp' matches dotagents/.agents/mcp.json",
+        )
+
+
+def _validate_gemini_mcp(home: Path, assert_true, mcp: dict = None, mcp_err: str = ""):
+    if mcp_err or not isinstance(mcp, dict):
+        return
+    gemini_dir = home / ".gemini"
+    settings_path = get_gemini_settings_path(home)
+    if gemini_dir.is_dir() or settings_path.is_file():
+        # Empty Gemini files parse as {} via get_json_state and are compared
+        # against the merged expectation like any other JSON object.
+        obj = _validate_global_json_file(
+            assert_true, "Gemini MCP settings", settings_path
+        )
+        if obj is not None:
+            expected = _merge_gemini_settings_mcp(obj, mcp)
+            assert_true(
+                _json_equal(obj.get("mcpServers"), expected.get("mcpServers")),
+                "Gemini MCP settings 'mcpServers' matches dotagents/.agents/mcp.json",
+            )
+    config_path = get_gemini_mcp_config_path(home)
+    if (gemini_dir / "config").is_dir() or config_path.is_file():
+        obj = _validate_global_json_file(
+            assert_true, "Gemini global MCP config", config_path
+        )
+        if obj is not None:
+            expected = _merge_gemini_mcp_config(obj, mcp)
+            assert_true(
+                _json_equal(obj.get("mcpServers"), expected.get("mcpServers")),
+                "Gemini global MCP config 'mcpServers' matches dotagents/.agents/mcp.json",
+            )
 
 
 def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
     saved_opts = saved_opts or {}
     dot_root = REPO_ROOT / "dotagents"
-    models, models_err = load_dotagents_models(dot_root, home)
+    models, models_err = load_dotagents_models(dot_root)
     assert_true(
         not models_err,
         f"Model configuration resolves cleanly ({models_err})"
         if models_err
         else "Model configuration resolves cleanly",
+    )
+    mcp, mcp_err = load_dotagents_mcp(dot_root)
+    assert_true(
+        not mcp_err,
+        f"MCP configuration resolves cleanly ({mcp_err})"
+        if mcp_err
+        else "MCP configuration resolves cleanly",
     )
 
     _validate_global_links(home, assert_true, saved_opts)
@@ -1664,12 +1994,15 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
                         "Gemini global instructions managed block matches SSOT",
                     )
 
+    _validate_gemini_mcp(home, assert_true, mcp=mcp, mcp_err=mcp_err)
+
     _validate_global_opencode(
         home,
         assert_true,
         dot_root,
         models=models,
         models_err=models_err,
+        mcp=mcp,
     )
 
 
@@ -1884,6 +2217,20 @@ def _validate_manifests(dot_root: Path, assert_true):
                 "- **Mode policy**:" in text,
                 "Generated mode includes mode policy",
             )
+
+    mcp_path = agents_dir / "mcp.json"
+    assert_true(
+        mcp_path.is_file(),
+        "Local MCP manifest exists: dotagents/.agents/mcp.json",
+    )
+    if mcp_path.is_file():
+        _mcp_obj, mcp_err = load_dotagents_mcp(dot_root)
+        assert_true(
+            not mcp_err,
+            f"dotagents/.agents/mcp.json is valid ({mcp_err})"
+            if mcp_err
+            else "dotagents/.agents/mcp.json is valid",
+        )
 
     defaults_path = agents_dir / "opencode.defaults.json"
     assert_true(

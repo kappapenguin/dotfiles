@@ -12,4 +12,3 @@ HANDOFF.md
 .venv/
 venv/
 .ruff_cache/
-models.local.json

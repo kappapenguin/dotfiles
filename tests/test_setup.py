@@ -55,7 +55,6 @@ def make_models(
         "worker": {
             "provider": "opencode",
             "model": worker_model,
-            "variant": "t3:default",
         },
         "review": {
             "provider": "opencode",
@@ -65,6 +64,22 @@ def make_models(
         "title": {"model": title_model},
         "fallbacks": list(fallbacks if fallbacks is not None else ["demo/free"]),
         "forbidden": list(forbidden if forbidden is not None else [r"forbidden-pro"]),
+    }
+
+
+def make_mcp():
+    return {
+        "demo-local": {
+            "command": "npx",
+            "args": ["-y", "demo-mcp@latest"],
+            "env": {"DEMO_MCP_MODE": "read-only"},
+            "requires_env": ["TEST_DEMO_MCP_TOKEN"],
+        },
+        "demo-remote": {
+            "url": "${TEST_DEMO_MCP_URL}/mcp",
+            "headers": {"Authorization": "Bearer ${TEST_DEMO_MCP_TOKEN}"},
+            "requires_env": ["TEST_DEMO_MCP_URL", "TEST_DEMO_MCP_TOKEN"],
+        },
     }
 
 
@@ -92,6 +107,9 @@ class _TempWorkspaceMixin:
         self.addCleanup(env.stop)
         os.environ.pop("XDG_CONFIG_HOME", None)
         os.environ.pop("XDG_DATA_HOME", None)
+        reg_patch = mock.patch.object(SETUP, "_read_windows_user_env", return_value={})
+        reg_patch.start()
+        self.addCleanup(reg_patch.stop)
 
     def make_temp_dir(self) -> Path:
         tmp = tempfile.TemporaryDirectory()
@@ -101,7 +119,7 @@ class _TempWorkspaceMixin:
     def xdg_env(self, home):
         return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
 
-    def make_dotagents_workspace(self, models_obj=None):
+    def make_dotagents_workspace(self, models_obj=None, mcp_obj=None):
         base = self.make_temp_dir()
         root = base / "repo"
         home = base / "home"
@@ -116,6 +134,10 @@ class _TempWorkspaceMixin:
         (agents / "skills" / "existing-skill").mkdir(parents=True)
         (agents / "models.json").write_text(
             json.dumps(models_obj if models_obj is not None else make_models()),
+            encoding="utf-8",
+        )
+        (agents / "mcp.json").write_text(
+            json.dumps(mcp_obj if mcp_obj is not None else make_mcp()),
             encoding="utf-8",
         )
         (agents / "opencode.defaults.json").write_text(
@@ -480,6 +502,7 @@ class PlatformPathAndFileTests(_TempWorkspaceMixin, unittest.TestCase):
             {"XDG_CONFIG_HOME": config_home, "XDG_DATA_HOME": data_home},
             clear=False,
         ):
+
             class _Probe(_TempWorkspaceMixin, unittest.TestCase):
                 def test_cleared(self):
                     home = self.make_temp_dir()
@@ -1247,6 +1270,14 @@ class ManifestStructureTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(any("no skill deny policies" in m for m in failures), failures)
         self.assertTrue(any("No hooks directory" in m for m in failures), failures)
 
+    def test_missing_mcp_manifest_is_rejected(self):
+        root, dot = self._root()
+        (dot / ".agents" / "mcp.json").unlink()
+        failures = self._failures(root, dot)
+        self.assertTrue(
+            any("Local MCP manifest exists" in m for m in failures), failures
+        )
+
 
 class RuleLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
     def _write_rule(self, path, trigger, body="- body"):
@@ -1389,67 +1420,45 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
 
 
 class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
-    def _workspace(self, models_obj=None):
-        return self.make_dotagents_workspace(models_obj)
+    def _workspace(self, models_obj=None, mcp_obj=None):
+        return self.make_dotagents_workspace(models_obj, mcp_obj)
 
-    def test_local_models_override_and_auto_mode_sync_and_validate(self):
-        root, home = self._workspace()
-        local_models = home / ".config" / "dotagents" / "models.local.json"
-        local_models.parent.mkdir(parents=True)
-        local_models.write_text(
-            json.dumps(
-                {
-                    "worker": {"model": "auto"},
-                    "review": {"model": "anthropic/claude-sonnet-5-5"},
-                    "title": {"model": "auto"},
-                    "fallbacks": [],
-                    "forbidden": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            stack.enter_context(self.xdg_env(home))
+    def _sync(self, root, home):
+        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
             with contextlib.redirect_stderr(io.StringIO()):
                 ok, rows = SETUP.sync_dotagents(
                     home, check_only=False, skip_claude=True
                 )
-            self.assertTrue(ok, msg=rows)
-            failures = []
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
-            SETUP.validate_global_dotagents(
-                home,
-                lambda cond, msg: failures.append(msg) if not cond else None,
-                {"skip_claude": True},
-            )
-            self.assertEqual([], failures)
+        self.assertTrue(ok, msg=rows)
+        return rows
 
-        oc = json.loads(
-            (home / ".config" / "opencode" / "opencode.jsonc").read_text(
-                encoding="utf-8"
-            )
-        )
-        self.assertNotIn("model", oc)
-        self.assertNotIn("agents", oc)
+    def _validate(self, root, home):
+        failures = []
+        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
+            with contextlib.redirect_stdout(io.StringIO()):
+                SETUP.validate_global_dotagents(
+                    home,
+                    lambda cond, msg: failures.append(msg) if not cond else None,
+                    {"skip_claude": True},
+                )
+        return failures
 
-        mode_text = (home / ".config" / SETUP.GENERATED_MODE_REL).read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("{{", mode_text)
-        self.assertIn("auto (resolve the best available coding model", mode_text)
-        self.assertIn("`anthropic/claude-sonnet-5-5`", mode_text)
-        self.assertIn("variant `high`", mode_text)
-        self.assertIn("- **Forbidden**: none", mode_text)
+    def _oc_path(self, home):
+        return home / ".config" / "opencode" / "opencode.jsonc"
 
-    def test_invalid_forbidden_regex_fails_models_load(self):
-        root, home = self._workspace(make_models(forbidden=["[unclosed"]))
-        models, err = SETUP.load_dotagents_models(root / "dotagents", home)
-        self.assertIsNone(models)
-        self.assertIn("not a valid regex", err)
+    def _read_json(self, path):
+        return json.loads(path.read_text(encoding="utf-8"))
 
-    def test_repo_default_models_and_partial_local_override(self):
+    def _write_json(self, path, obj):
+        path.write_text(json.dumps(obj), encoding="utf-8")
+
+    def _mcp_env(self):
+        return {
+            "TEST_DEMO_MCP_TOKEN": "token",
+            "TEST_DEMO_MCP_URL": "https://example.test",
+        }
+
+    def test_default_models_only_ignore_local_models_file(self):
         repo_models, repo_err = SETUP.load_dotagents_models(REPO_ROOT / "dotagents")
         self.assertEqual("", repo_err)
         self.assertEqual(
@@ -1458,56 +1467,233 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("high", repo_models["review"]["variant"])
 
         root, home = self._workspace()
-        local_models = home / ".config" / "dotagents" / "models.local.json"
-        local_models.parent.mkdir(parents=True)
-        local_models.write_text(
-            json.dumps({"review": {"variant": "medium"}}),
-            encoding="utf-8",
+        legacy = home / ".config" / "dotagents" / "models.local.json"
+        legacy.parent.mkdir(parents=True)
+        self._write_json(legacy, {"review": {"variant": "medium"}})
+        self._sync(root, home)
+        mode_text = (home / ".config" / SETUP.GENERATED_MODE_REL).read_text(
+            encoding="utf-8"
         )
-        with self.xdg_env(home):
-            merged, err = SETUP.load_dotagents_models(root / "dotagents", home)
-        self.assertEqual("", err)
-        self.assertEqual("demo/worker", merged["worker"]["model"])
-        self.assertEqual("medium", merged["review"]["variant"])
+        self.assertIn("variant `high`", mode_text)
+        self.assertNotIn("medium", mode_text)
 
-    def test_models_schema_rejects_unknown_top_level_and_slot_fields(self):
+    def test_models_schema_requires_all_slots_and_rejects_legacy_keys(self):
         models_obj = make_models()
-        models_obj["bogus"] = True
-        root, home = self._workspace(models_obj)
-        models, err = SETUP.load_dotagents_models(root / "dotagents", home)
+        models_obj.pop("worker")
+        models_obj.pop("fallbacks")
+        root, _home = self._workspace(models_obj)
+        models, err = SETUP.load_dotagents_models(root / "dotagents")
         self.assertIsNone(models)
-        self.assertIn("unknown key(s): bogus", err)
+        self.assertIn("missing 'worker'", err)
+        self.assertIn("missing 'fallbacks'", err)
+
+        models_obj = make_models()
+        models_obj["active"] = "default"
+        root, _home = self._workspace(models_obj)
+        models, err = SETUP.load_dotagents_models(root / "dotagents")
+        self.assertIsNone(models)
+        self.assertIn("unknown key(s): active", err)
 
         models_obj = make_models()
         models_obj["worker"]["unknown"] = True
-        root, home = self._workspace(models_obj)
-        models, err = SETUP.load_dotagents_models(root / "dotagents", home)
+        root, _home = self._workspace(models_obj)
+        models, err = SETUP.load_dotagents_models(root / "dotagents")
         self.assertIsNone(models)
         self.assertIn("'worker' has unknown field(s): unknown", err)
 
-    def test_local_models_allow_legacy_keys_but_reject_unknown(self):
-        root, home = self._workspace()
-        with self.xdg_env(home):
-            local = SETUP.get_dotagents_local_models_path(home)
-            local.parent.mkdir(parents=True)
-            local.write_text(
-                json.dumps(
-                    {
-                        "active": "default",
-                        "description": "legacy",
-                        "review": {"variant": "medium"},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            models, err = SETUP.load_dotagents_models(root / "dotagents", home)
-            self.assertEqual("", err)
-            self.assertEqual("medium", models["review"]["variant"])
+    def test_invalid_forbidden_regex_fails_models_load(self):
+        root, _home = self._workspace(make_models(forbidden=["[unclosed"]))
+        models, err = SETUP.load_dotagents_models(root / "dotagents")
+        self.assertIsNone(models)
+        self.assertIn("not a valid regex", err)
 
-            local.write_text(json.dumps({"bogus": 1}), encoding="utf-8")
-            models, err = SETUP.load_dotagents_models(root / "dotagents", home)
-            self.assertIsNone(models)
-            self.assertIn("unknown key(s): bogus", err)
+    def test_repo_mcp_manifest_loads_and_validates(self):
+        mcp, err = SETUP.load_dotagents_mcp(REPO_ROOT / "dotagents")
+        self.assertEqual("", err)
+        self.assertIn("chrome-devtools", mcp)
+
+    def test_mcp_manifest_rejects_non_object_and_malformed_servers(self):
+        root, _home = self._workspace()
+        mcp_path = root / "dotagents" / ".agents" / "mcp.json"
+        mcp_path.write_text("[]", encoding="utf-8")
+        mcp, err = SETUP.load_dotagents_mcp(root / "dotagents")
+        self.assertIsNone(mcp)
+        self.assertIn("must be a JSON object", err)
+
+        cases = {
+            "both-transports": {"command": "npx", "url": "https://example.test/mcp"},
+            "no-transport": {"args": ["-y"]},
+            "bad-requires-env": {"command": "npx", "requires_env": ["1BAD"]},
+            "empty-requires-env": {"command": "npx", "requires_env": [""]},
+            "stdio-headers": {
+                "command": "npx",
+                "headers": {"Authorization": "Bearer x"},
+            },
+            "remote-env": {"url": "https://example.test/mcp", "env": {"A": "b"}},
+            "remote-args": {"url": "https://example.test/mcp", "args": ["-y"]},
+            "enabled-not-bool": {"command": "npx", "enabled": "yes"},
+            "unknown-key": {"command": "npx", "bogus": True},
+            "empty-command": {"command": ""},
+            "empty-url": {"url": "  "},
+            "args-not-strings": {"command": "npx", "args": [1]},
+            "bad-headers": {"url": "https://example.test/mcp", "headers": {"A": 1}},
+        }
+        for name, spec in cases.items():
+            with self.subTest(case=name):
+                root, _home = self._workspace(mcp_obj={"demo": spec})
+                mcp, err = SETUP.load_dotagents_mcp(root / "dotagents")
+                self.assertIsNone(mcp)
+                self.assertIn("'demo'", err)
+
+    def test_requires_env_gating_selects_active_servers(self):
+        token = {"TEST_DEMO_MCP_TOKEN": "token"}
+        active, managed = SETUP._resolve_active_mcp_servers(make_mcp(), token)
+        self.assertEqual(["demo-local"], list(active))
+        self.assertEqual(["demo-local", "demo-remote"], managed)
+
+        both = dict(token, TEST_DEMO_MCP_URL="https://example.test")
+        active, _managed = SETUP._resolve_active_mcp_servers(make_mcp(), both)
+        self.assertEqual({"demo-local", "demo-remote"}, set(active))
+
+        blank = {
+            "TEST_DEMO_MCP_TOKEN": "  ",
+            "TEST_DEMO_MCP_URL": "https://example.test",
+        }
+        active, _managed = SETUP._resolve_active_mcp_servers(make_mcp(), blank)
+        self.assertEqual(set(), set(active))
+
+        disabled = make_mcp()
+        disabled["demo-local"]["enabled"] = False
+        active, managed = SETUP._resolve_active_mcp_servers(disabled, token)
+        self.assertNotIn("demo-local", active)
+        self.assertIn("demo-local", managed)
+
+    def test_opencode_mcp_sync_converts_env_syntax(self):
+        base = {
+            "mcp": {
+                "demo-local": {"type": "local", "command": ["stale"], "enabled": True},
+                "demo-remote": {"type": "remote", "url": "stale", "enabled": True},
+                "user-server": {
+                    "type": "local",
+                    "command": ["keep"],
+                    "enabled": True,
+                },
+            }
+        }
+        with mock.patch.dict(os.environ, self._mcp_env()):
+            merged = SETUP._merge_opencode_config(
+                base, {}, [], [], None, mcp=make_mcp()
+            )
+        servers = merged["mcp"]
+        self.assertEqual(["keep"], servers["user-server"]["command"])
+        local = servers["demo-local"]
+        self.assertEqual("local", local["type"])
+        self.assertIs(True, local["enabled"])
+        exe, args = SETUP._resolve_stdio_command("npx", ["-y", "demo-mcp@latest"])
+        self.assertEqual([exe] + args, local["command"])
+        self.assertEqual({"DEMO_MCP_MODE": "read-only"}, local["environment"])
+        remote = servers["demo-remote"]
+        self.assertEqual("remote", remote["type"])
+        self.assertEqual("{env:TEST_DEMO_MCP_URL}/mcp", remote["url"])
+        self.assertEqual(
+            {"Authorization": "Bearer {env:TEST_DEMO_MCP_TOKEN}"},
+            remote["headers"],
+        )
+
+    def test_opencode_mcp_sync_removes_inactive_managed_servers(self):
+        base = {
+            "mcp": {
+                "demo-local": {"type": "local", "command": ["stale"], "enabled": True},
+                "demo-remote": {"type": "remote", "url": "stale", "enabled": True},
+            }
+        }
+        with mock.patch.dict(os.environ, {}, clear=True):
+            merged = SETUP._merge_opencode_config(
+                base, {}, [], [], None, mcp=make_mcp()
+            )
+        self.assertNotIn("mcp", merged)
+
+    def test_gemini_settings_merge_preserves_security_and_env_syntax(self):
+        base = {
+            "security": {"auth": "selected"},
+            "mcpServers": {"user": {"command": "keep"}, "demo-local": {"x": 1}},
+        }
+        with mock.patch.dict(os.environ, self._mcp_env()):
+            merged = SETUP._merge_gemini_settings_mcp(base, make_mcp())
+        self.assertEqual({"auth": "selected"}, merged["security"])
+        servers = merged["mcpServers"]
+        self.assertEqual({"command": "keep"}, servers["user"])
+        exe, args = SETUP._resolve_stdio_command("npx", ["-y", "demo-mcp@latest"])
+        self.assertEqual(
+            {"command": exe, "args": args, "env": {"DEMO_MCP_MODE": "read-only"}},
+            servers["demo-local"],
+        )
+        self.assertEqual(
+            {
+                "httpUrl": "${TEST_DEMO_MCP_URL}/mcp",
+                "headers": {"Authorization": "Bearer ${TEST_DEMO_MCP_TOKEN}"},
+            },
+            servers["demo-remote"],
+        )
+
+    def test_gemini_mcp_config_skips_header_remote_and_keeps_stdio(self):
+        base = {"mcpServers": {"user": {"url": "https://keep.test/mcp"}}}
+        with mock.patch.dict(os.environ, self._mcp_env()):
+            merged = SETUP._merge_gemini_mcp_config(base, make_mcp())
+        servers = merged["mcpServers"]
+        self.assertEqual({"url": "https://keep.test/mcp"}, servers["user"])
+        self.assertNotIn("demo-remote", servers)
+        exe, args = SETUP._resolve_stdio_command("npx", ["-y", "demo-mcp@latest"])
+        self.assertEqual(
+            {"command": exe, "args": args, "env": {"DEMO_MCP_MODE": "read-only"}},
+            servers["demo-local"],
+        )
+
+    def test_gemini_mcp_sync_handles_empty_config_file_and_validates(self):
+        root, home = self._workspace()
+        (home / ".gemini" / "config").mkdir(parents=True)
+        settings = SETUP.get_gemini_settings_path(home)
+        self._write_json(settings, {"security": {"auth": "selected"}})
+        config = SETUP.get_gemini_mcp_config_path(home)
+        config.write_bytes(b"")
+        with mock.patch.dict(os.environ, self._mcp_env()):
+            self._sync(root, home)
+            self.assertEqual([], self._validate(root, home))
+        settings_obj = self._read_json(settings)
+        self.assertEqual({"auth": "selected"}, settings_obj["security"])
+        self.assertIn("demo-local", settings_obj["mcpServers"])
+        self.assertIn("demo-remote", settings_obj["mcpServers"])
+        config_obj = self._read_json(config)
+        self.assertIn("demo-local", config_obj["mcpServers"])
+        self.assertNotIn("demo-remote", config_obj["mcpServers"])
+
+    def test_validate_detects_opencode_mcp_drift(self):
+        root, home = self._workspace()
+        with mock.patch.dict(os.environ, self._mcp_env()):
+            self._sync(root, home)
+            self.assertEqual([], self._validate(root, home))
+            oc_path = self._oc_path(home)
+            oc = self._read_json(oc_path)
+            oc["mcp"]["demo-local"]["command"] = ["stale"]
+            self._write_json(oc_path, oc)
+            failures = self._validate(root, home)
+        self.assertTrue(any("'mcp' matches" in m for m in failures), failures)
+
+    def test_validate_detects_gemini_mcp_drift(self):
+        root, home = self._workspace()
+        (home / ".gemini" / "config").mkdir(parents=True)
+        with mock.patch.dict(os.environ, self._mcp_env()):
+            self._sync(root, home)
+            self.assertEqual([], self._validate(root, home))
+            settings = SETUP.get_gemini_settings_path(home)
+            obj = self._read_json(settings)
+            obj["mcpServers"].pop("demo-local")
+            self._write_json(settings, obj)
+            failures = self._validate(root, home)
+        self.assertTrue(
+            any("Gemini MCP settings 'mcpServers' matches" in m for m in failures),
+            failures,
+        )
 
 
 class GitHooksScriptTests(_TempWorkspaceMixin, _ToolchainMixin, unittest.TestCase):
@@ -1933,6 +2119,46 @@ class GitExecModeAndCliParseTests(unittest.TestCase):
         self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0))
         self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0o644))
         self.assertEqual(0o644, SETUP._target_file_mode(Path("other.json"), 0o644))
+        self.assertEqual(0o600, SETUP._target_file_mode(Path("settings.json"), 0o644))
+        self.assertEqual(0o600, SETUP._target_file_mode(Path("mcp_config.json"), 0))
+        self.assertEqual(0o600, SETUP._target_file_mode(Path("mcp_config.json"), 0o640))
+
+    def test_resolve_stdio_command_wraps_npx_only_on_windows(self):
+        with mock.patch.object(SETUP, "IS_WINDOWS", True):
+            self.assertEqual(
+                ("cmd.exe", ["/c", "npx", "-y", "pkg"]),
+                SETUP._resolve_stdio_command("npx", ["-y", "pkg"]),
+            )
+            self.assertEqual(
+                ("python", ["-m", "srv"]),
+                SETUP._resolve_stdio_command("python", ["-m", "srv"]),
+            )
+        with mock.patch.object(SETUP, "IS_WINDOWS", False):
+            self.assertEqual(
+                ("npx", ["-y", "pkg"]),
+                SETUP._resolve_stdio_command("npx", ["-y", "pkg"]),
+            )
+
+
+class McpSyncErrorPropagationTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_invalid_mcp_json_fails_sync_dotagents_without_gemini_dir(self):
+        root, home = self.make_dotagents_workspace()
+        (root / "dotagents" / ".agents" / "mcp.json").write_text("[]\n", encoding="utf-8")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
+            stack.enter_context(self.xdg_env(home))
+            ok, rows = SETUP.sync_dotagents(home, check_only=False, skip_claude=True)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any(r[0] == "OpenCode instructions" and r[2] == "[ERROR]" for r in rows),
+            rows,
+        )
+        self.assertEqual(
+            ["mcp.json 's' 'requires_env[0]' must be an environment variable name"],
+            SETUP._validate_mcp_schema(
+                {"s": {"command": "node", "requires_env": ["BAD\n"]}}, "mcp.json"
+            ),
+        )
 
 
 if __name__ == "__main__":

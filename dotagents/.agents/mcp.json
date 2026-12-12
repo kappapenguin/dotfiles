@@ -1,0 +1,20 @@
+{
+  "chrome-devtools": {
+    "command": "npx",
+    "args": [
+      "-y",
+      "chrome-devtools-mcp@latest",
+      "--autoConnect"
+    ]
+  },
+  "geminiapp_bridge": {
+    "url": "${GAB_INTERNAL_URL}/mcp",
+    "headers": {
+      "Authorization": "Bearer ${GAB_API_TOKEN}"
+    },
+    "requires_env": [
+      "GAB_INTERNAL_URL",
+      "GAB_API_TOKEN"
+    ]
+  }
+}
