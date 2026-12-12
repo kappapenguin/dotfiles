@@ -8,10 +8,10 @@
     ]
   },
   "geminiapp_bridge": {
-    "url": "${GAB_INTERNAL_URL}/mcp",
-    "headers": {
-      "Authorization": "Bearer ${GAB_API_TOKEN}"
-    },
+    "command": "gab",
+    "args": [
+      "mcp"
+    ],
     "requires_env": [
       "GAB_INTERNAL_URL",
       "GAB_API_TOKEN"
