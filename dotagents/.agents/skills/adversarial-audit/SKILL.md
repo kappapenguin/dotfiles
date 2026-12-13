@@ -1,6 +1,6 @@
 ---
 name: adversarial-audit
-description: Iterative multi-round audit loop (security, latency, power, reliability) until zero issues remain; pair with remote-audit for web/app Gemini reviews. Don't use for routine single-pass reviews.
+description: Iterative multi-round audit loop (security, latency, power, reliability) until zero issues remain; pair with remote-audit for remote/web-app reviews. Don't use for routine single-pass reviews.
 ---
 
 1. **Freeze & Dual Audit**: pass the full test suite, freeze the working tree, and run two independent read-only audits in parallel against the identical snapshot requiring file/line proof (pair with `remote-audit` when an external/web-app reviewer is requested).

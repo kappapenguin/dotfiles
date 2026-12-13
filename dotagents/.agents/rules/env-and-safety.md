@@ -4,7 +4,7 @@ description: Language, encoding, workflow escalation, benchmark floor, naming, a
 ---
 
 - Reply in Japanese.
-- **Encoding & remote I/O**: `.ps1` = UTF-8 with BOM (CRLF); all other text/code/config = UTF-8 without BOM (LF). Write raw UTF-8 bytes explicitly, and pass remote scripts via `-c` or attach `< /dev/null` to stdin-reading commands.
+- **Encoding & remote I/O**: `.ps1` = UTF-8 with BOM (CRLF); all other text/code/config = UTF-8 without BOM (LF). Write files as raw bytes; pipe remote payloads in binary LF (or base64), and run remote scripts via `-c` or temp file with `< /dev/null` only on non-piped stdin readers (never a pipe-reading `ssh`/shell).
 - **Workflow**: after `git push`, verify CI passes before reporting done; stop after 2 failed attempts or high-impact ambiguity with logs and 2-3 options; leave browser launch, login, MCP connection, and remote web/app AI triggering to the user—never use browser/DevTools automation to launch or drive third-party web/app AI UIs.
 - **Benchmarks**: measure a minimal platform floor before large rewrites for extreme targets.
 - **Naming & docs**: do not use third-party product or trademark names in repo names, descriptions, README, comments, or commit messages unless requested; keep README to overview, features, build, and license.
