@@ -2776,9 +2776,10 @@ def read_saved_state():
         if not isinstance(data, dict) or "modules" not in data:
             return False, [], dict(default_opts)
         raw = data["modules"]
-        raw_list = raw if isinstance(raw, list) else [raw]
+        if not isinstance(raw, list):
+            return False, [], dict(default_opts)
         mods = []
-        for item in raw_list:
+        for item in raw:
             for tok in (p.strip() for p in str(item).split(",") if p.strip()):
                 try:
                     for canon in resolve_modules([tok]):

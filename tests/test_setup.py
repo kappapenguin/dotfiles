@@ -528,6 +528,15 @@ class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
                 SETUP.read_saved_state(),
             )
 
+    def test_legacy_string_modules_state_is_rejected(self):
+        sf = self.make_temp_dir() / "state.json"
+        sf.write_text(json.dumps({"modules": "nvim,dotagents"}), encoding="utf-8")
+        with mock.patch.object(SETUP, "STATE_FILE", sf):
+            self.assertEqual(
+                (False, [], {"skip_claude": False, "skip_hook": False}),
+                SETUP.read_saved_state(),
+            )
+
     def test_missing_or_invalid_state_is_reported_as_not_found(self):
         sf = self.make_temp_dir() / "state.json"
         with mock.patch.object(SETUP, "STATE_FILE", sf):
