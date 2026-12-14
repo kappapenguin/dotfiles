@@ -1,5 +1,32 @@
+local dioxus_cache = {}
+local uv = vim.uv or vim.loop
+local home_stop = uv and uv.os_homedir and vim.fs.normalize(uv.os_homedir()) or nil
+
+local dioxus_cache_group = vim.api.nvim_create_augroup("dotfiles_dioxus_cache", { clear = true })
+vim.api.nvim_create_autocmd({ "BufWritePost", "DirChanged" }, {
+  group = dioxus_cache_group,
+  pattern = { "Dioxus.toml", "*" },
+  callback = function(ev)
+    if ev.event == "DirChanged" or vim.fs.basename(ev.file) == "Dioxus.toml" then
+      dioxus_cache = {}
+    end
+  end,
+})
+
 local function is_dioxus_project(_, ctx)
-  return vim.fs.find("Dioxus.toml", { upward = true, path = ctx.filename })[1] ~= nil
+  local dir = ctx.dirname
+  if dir and dioxus_cache[dir] ~= nil then
+    return dioxus_cache[dir]
+  end
+  local found = vim.fs.find("Dioxus.toml", {
+    upward = true,
+    path = ctx.filename,
+    stop = home_stop,
+  })[1] ~= nil
+  if dir then
+    dioxus_cache[dir] = found
+  end
+  return found
 end
 
 return {

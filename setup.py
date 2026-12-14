@@ -26,6 +26,10 @@ for _stream in (sys.stdout, sys.stderr):
 IS_WINDOWS = sys.platform == "win32"
 REPO_ROOT = Path(__file__).resolve().parent
 STATE_FILE = REPO_ROOT / ".dotfiles-state.json"
+_UNSET = object()
+# Per-validation-run cache shared by local and global validators. Caching is
+# inactive outside run_validate so sync/apply code and tests always see fresh I/O.
+_VALIDATION_CACHE = None
 
 VALID_TRIGGERS = {"always_on", "glob", "model_decision", "manual"}
 GENERATED_MODE_REL = Path("dotagents") / "generated" / "opencode-mode.md"
@@ -48,7 +52,7 @@ FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", re.DOTA
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 MCP_ENV_VAR_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 NEG_TRIGGER_RE = re.compile(r"(?i)\b(don't|do not|never)\s+use\b")
-MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+MD_LINK_RE = re.compile(r"\[[^\[\]]*\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
 README_SKILL_ROW_RE = re.compile(r"(?m)^\|\s*`([a-z0-9]+(?:-[a-z0-9]+)*)`\s*\|")
 GENERIC_FORBIDDEN_RE = re.compile(
     r"(?i)(T3 Code|Antigravity|OpenCode|delegate_task|orchestrator_capabilities"
@@ -191,11 +195,20 @@ def is_linked_git_worktree(repo_root: Path = None) -> bool:
     return bool(re.search(r"(?:^|/)worktrees/[^/]+$", gitdir))
 
 
+def _which_git():
+    cache = _VALIDATION_CACHE
+    if cache is None:
+        return shutil.which("git")
+    if "git" not in cache["which"]:
+        cache["which"]["git"] = shutil.which("git")
+    return cache["which"]["git"]
+
+
 def _find_git_shell(name: str):
     if not IS_WINDOWS:
         return shutil.which(name)
     candidates = []
-    git_exe = shutil.which("git")
+    git_exe = _which_git()
     if git_exe:
         git_root = Path(git_exe).resolve().parent.parent
         candidates.extend(
@@ -254,7 +267,7 @@ def find_posix_sh():
 
 
 def _run_git(args: list, **kwargs):
-    git_exe = shutil.which("git")
+    git_exe = _which_git()
     if not (REPO_ROOT / ".git").exists() or not git_exe:
         return None
     if kwargs.get("text") and "encoding" not in kwargs:
@@ -338,8 +351,20 @@ def _is_crlf(raw: bytes) -> bool:
 
 
 def read_utf8(path: Path) -> str:
-    with open(path, "r", encoding="utf-8-sig") as f:
-        return f.read()
+    cache = _VALIDATION_CACHE
+    if cache is None:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return f.read()
+    cached_text = cache["text"].get(path)
+    if cached_text is not None:
+        return cached_text
+    raw = cache["raw"].get(path)
+    if raw is None:
+        raw = path.read_bytes()
+        cache["raw"][path] = raw
+    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    cache["text"][path] = text
+    return text
 
 
 def _is_sensitive_config_name(name: str) -> bool:
@@ -413,15 +438,16 @@ def _next_backup_path(path: Path) -> Path:
     return bak
 
 
-def _prune_old_backups(path: Path, keep: int):
-    def sort_key(p):
-        try:
-            return (p.stat().st_mtime, p.name)
-        except OSError:
-            return (0.0, p.name)
+def _backup_sort_key(path: Path):
+    try:
+        return (path.stat().st_mtime, path.name)
+    except OSError:
+        return (0.0, path.name)
 
+
+def _prune_old_backups(path: Path, keep: int):
     backups = [p for p in path.parent.glob(f"{path.name}.bak.*") if p.is_file()]
-    for old in sorted(backups, key=sort_key, reverse=True)[keep:]:
+    for old in sorted(backups, key=_backup_sort_key, reverse=True)[keep:]:
         try:
             old.unlink()
         except OSError:
@@ -865,6 +891,21 @@ def load_dotagents_rule_files(dot_root: Path):
 
 def _read_always_on_rules(dot_root: Path):
     """Return ([(rel_label, body, path_slash), ...], skipped_paths, error)."""
+    cache = _VALIDATION_CACHE
+    cache_key = str(dot_root)
+    if cache is not None:
+        hit = cache["always_on"].get(cache_key)
+        if hit is not None:
+            rules, skipped, err = hit
+            return list(rules), list(skipped), err
+    result = _scan_always_on_rules(dot_root)
+    if cache is not None:
+        cache["always_on"][cache_key] = result
+    rules, skipped, err = result
+    return list(rules), list(skipped), err
+
+
+def _scan_always_on_rules(dot_root: Path):
     files, err = load_dotagents_rule_files(dot_root)
     if err:
         return [], [], err
@@ -974,16 +1015,27 @@ def _validate_models_schema(obj, label: str) -> list:
 
 def load_dotagents_models(dot_root: Path):
     base_path = dot_root / ".agents" / "models.json"
+    cache = _VALIDATION_CACHE
+    cache_key = str(base_path)
+    if cache is not None:
+        hit = cache["models"].get(cache_key)
+        if hit is not None:
+            obj, err = hit
+            return (copy.deepcopy(obj), err) if obj is not None else (None, err)
     if not base_path.is_file():
-        return None, f"Missing models manifest: {to_slash(base_path)}"
-    try:
-        base_obj = json.loads(read_utf8(base_path))
-    except Exception as exc:
-        return None, f"Invalid JSON in {to_slash(base_path)}: {exc}"
-    errs = _validate_models_schema(base_obj, "dotagents/.agents/models.json")
-    if errs:
-        return None, "; ".join(errs)
-    return copy.deepcopy(base_obj), ""
+        result = (None, f"Missing models manifest: {to_slash(base_path)}")
+    else:
+        try:
+            base_obj = json.loads(read_utf8(base_path))
+        except Exception as exc:
+            result = (None, f"Invalid JSON in {to_slash(base_path)}: {exc}")
+        else:
+            errs = _validate_models_schema(base_obj, "dotagents/.agents/models.json")
+            result = (None, "; ".join(errs)) if errs else (base_obj, "")
+    if cache is not None:
+        cache["models"][cache_key] = result
+    obj, err = result
+    return (copy.deepcopy(obj), err) if obj is not None else (None, err)
 
 
 def _validate_str_map(value, label: str) -> list:
@@ -1070,16 +1122,27 @@ def _validate_mcp_schema(obj, label: str) -> list:
 
 def load_dotagents_mcp(dot_root: Path):
     path = dot_root / ".agents" / "mcp.json"
+    cache = _VALIDATION_CACHE
+    cache_key = str(path)
+    if cache is not None:
+        hit = cache["mcp"].get(cache_key)
+        if hit is not None:
+            obj, err = hit
+            return (copy.deepcopy(obj), err) if obj is not None else (None, err)
     if not path.is_file():
-        return None, f"Missing MCP manifest: {to_slash(path)}"
-    try:
-        obj = json.loads(read_utf8(path))
-    except Exception as exc:
-        return None, f"Invalid JSON in {to_slash(path)}: {exc}"
-    errs = _validate_mcp_schema(obj, "dotagents/.agents/mcp.json")
-    if errs:
-        return None, "; ".join(errs)
-    return obj, ""
+        result = (None, f"Missing MCP manifest: {to_slash(path)}")
+    else:
+        try:
+            obj = json.loads(read_utf8(path))
+        except Exception as exc:
+            result = (None, f"Invalid JSON in {to_slash(path)}: {exc}")
+        else:
+            errs = _validate_mcp_schema(obj, "dotagents/.agents/mcp.json")
+            result = (None, "; ".join(errs)) if errs else (obj, "")
+    if cache is not None:
+        cache["mcp"][cache_key] = result
+    obj, err = result
+    return (copy.deepcopy(obj), err) if obj is not None else (None, err)
 
 
 def _read_windows_user_env() -> dict:
@@ -1104,9 +1167,18 @@ def _read_windows_user_env() -> dict:
     return out
 
 
+def _cached_windows_user_env() -> dict:
+    cache = _VALIDATION_CACHE
+    if cache is None:
+        return _read_windows_user_env()
+    if cache["win_env"] is _UNSET:
+        cache["win_env"] = _read_windows_user_env()
+    return cache["win_env"]
+
+
 def _resolve_active_mcp_servers(mcp_obj: dict, environ: dict = None) -> tuple:
     if environ is None:
-        win_env = _read_windows_user_env()
+        win_env = _cached_windows_user_env()
         lookup = lambda var: (
             os.environ.get(var, "") if var in os.environ else win_env.get(var, "")
         )
@@ -1767,7 +1839,7 @@ def _validate_oc_provider_drift(assert_true, oc: dict, oc_path: Path):
         return
     bak_candidates = sorted(
         [p for p in oc_path.parent.glob(f"{oc_path.name}.bak*") if p.is_file()],
-        key=lambda p: p.stat().st_mtime,
+        key=_backup_sort_key,
         reverse=True,
     )
     if not bak_candidates:
@@ -1829,7 +1901,12 @@ def _validate_oc_instructions(
             continue
         user_p = resolve_user_path(s_i, home)
         resolved_slash = _path_cmp(to_slash(user_p))
-        if any(resolved_slash.startswith(pfx) for pfx in managed_prefixes):
+        real_slash = _path_cmp(to_slash(os.path.realpath(str(user_p))))
+        if any(
+            rk.startswith(pfx)
+            for rk in (resolved_slash, real_slash)
+            for pfx in managed_prefixes
+        ):
             assert_true(
                 user_p.is_file(),
                 f"Global opencode.jsonc instruction '{s_i}' exists",
@@ -2142,11 +2219,8 @@ def _try_read_utf8(path: Path, label: str, assert_true):
 
 
 def _strip_md_code(text: str) -> str:
-    return re.sub(
-        r"`[^`\r\n]+`",
-        "",
-        re.sub(r"(?:```.*?```|~~~.*?~~~)", "", text, flags=re.DOTALL),
-    )
+    text = re.sub(r"(?:```.*?```|~~~.*?~~~)", "", text, flags=re.DOTALL)
+    return re.sub(r"(`+)[^\r\n]*?\1", "", text)
 
 
 def _validate_md_links(doc_path: Path, text: str, label: str, assert_true):
@@ -2696,7 +2770,18 @@ def _validate_lua_files(lua_files: list) -> list:
     nvim_exe = shutil.which("nvim")
     luajit_exe = shutil.which("luajit")
     luac_exe = shutil.which("luac")
-    if nvim_exe:
+    if luajit_exe:
+        env["DOTFILES_LUA_FILES"] = "\n".join(paths)
+        res = subprocess.run(
+            [luajit_exe, "-e", LUA_SYNTAX_SCRIPT], capture_output=True, env=env
+        )
+        err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+        msg = _label_with_detail(
+            f"Lua files load cleanly (luajit, {count} files)",
+            err_text if res.returncode != 0 else "",
+        )
+        events.append(("assert", res.returncode == 0, msg))
+    elif nvim_exe:
         env["DOTFILES_LUA_FILES"] = json.dumps(paths)
         cmd = (
             "lua local ok = true; local files = vim.json.decode(vim.env.DOTFILES_LUA_FILES); "
@@ -2712,17 +2797,6 @@ def _validate_lua_files(lua_files: list) -> list:
         err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
         msg = _label_with_detail(
             "Lua files load cleanly (nvim loadfile)",
-            err_text if res.returncode != 0 else "",
-        )
-        events.append(("assert", res.returncode == 0, msg))
-    elif luajit_exe:
-        env["DOTFILES_LUA_FILES"] = "\n".join(paths)
-        res = subprocess.run(
-            [luajit_exe, "-e", LUA_SYNTAX_SCRIPT], capture_output=True, env=env
-        )
-        err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
-        msg = _label_with_detail(
-            f"Lua files load cleanly (luajit, {count} files)",
             err_text if res.returncode != 0 else "",
         )
         events.append(("assert", res.returncode == 0, msg))
@@ -2885,11 +2959,41 @@ def _preload_repo_bytes(repo_files: list) -> dict:
     return raw_cache
 
 
-def _validate_encodings_and_git(repo_files: list, assert_true):
+def _begin_validation_cache(repo_files: list) -> dict:
+    """Activate read-only per-run validation cache (callers must not mutate files while active)."""
+    global _VALIDATION_CACHE
+    cache = {
+        "raw": _preload_repo_bytes(repo_files),
+        "text": {},
+        "models": {},
+        "mcp": {},
+        "always_on": {},
+        "which": {},
+        "win_env": _UNSET,
+    }
+    _VALIDATION_CACHE = cache
+    return cache
+
+
+def _end_validation_cache():
+    global _VALIDATION_CACHE
+    _VALIDATION_CACHE = None
+
+
+def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict = None):
     print("\n== Scripts & encodings ==")
     setup_py = REPO_ROOT / "setup.py"
     assert_true(setup_py.is_file(), "setup.py exists")
-    raw_cache = _preload_repo_bytes(repo_files)
+    if raw_cache is None and _VALIDATION_CACHE is not None:
+        raw_cache = _VALIDATION_CACHE["raw"]
+    elif (
+        isinstance(raw_cache, dict)
+        and isinstance(raw_cache.get("raw"), dict)
+        and "text" in raw_cache
+    ):
+        raw_cache = raw_cache["raw"]
+    if raw_cache is None:
+        raw_cache = _preload_repo_bytes(repo_files)
 
     def _run_buffered(fn):
         events = []
@@ -2938,39 +3042,43 @@ def run_validate(skip_global: bool) -> int:
             fail_count += 1
 
     repo_files = get_repo_files()
+    val_cache = _begin_validation_cache(repo_files)
     dot_root = REPO_ROOT / "dotagents"
-    skill_names = _validate_skills(dot_root, assert_true)
-    _validate_rules(dot_root, assert_true)
-    _validate_dotagents_docs(dot_root, skill_names, assert_true)
-    _validate_manifests(dot_root, assert_true)
-    _validate_repo_docs_and_structure(assert_true)
-    _validate_encodings_and_git(repo_files, assert_true)
+    try:
+        skill_names = _validate_skills(dot_root, assert_true)
+        _validate_rules(dot_root, assert_true)
+        _validate_dotagents_docs(dot_root, skill_names, assert_true)
+        _validate_manifests(dot_root, assert_true)
+        _validate_repo_docs_and_structure(assert_true)
+        _validate_encodings_and_git(repo_files, assert_true, raw_cache=val_cache["raw"])
 
-    print("\n== Global wiring ==")
-    if skip_global:
-        print("[SKIP] Global wiring checks skipped (--skip-global)")
-    elif not STATE_FILE.is_file():
-        print("[SKIP] .dotfiles-state.json not present yet (run ./setup)")
-    else:
-        assert_true(not has_bom(STATE_FILE), ".dotfiles-state.json has no BOM")
-        found_state, saved_mods, saved_opts = read_saved_state()
-        assert_true(found_state, ".dotfiles-state.json has valid modules")
-        if saved_opts.get("skip_hook"):
-            print("[SKIP] git core.hooksPath check skipped (skip_hook)")
+        print("\n== Global wiring ==")
+        if skip_global:
+            print("[SKIP] Global wiring checks skipped (--skip-global)")
+        elif not STATE_FILE.is_file():
+            print("[SKIP] .dotfiles-state.json not present yet (run ./setup)")
         else:
-            hp = _run_git(
-                ["config", "--local", "--get", "core.hooksPath"],
-                capture_output=True,
-                text=True,
-            )
-            if hp is not None:
-                assert_true(
-                    hp.stdout.strip() == ".githooks",
-                    "git config --local core.hooksPath is .githooks",
+            assert_true(not has_bom(STATE_FILE), ".dotfiles-state.json has no BOM")
+            found_state, saved_mods, saved_opts = read_saved_state()
+            assert_true(found_state, ".dotfiles-state.json has valid modules")
+            if saved_opts.get("skip_hook"):
+                print("[SKIP] git core.hooksPath check skipped (skip_hook)")
+            else:
+                hp = _run_git(
+                    ["config", "--local", "--get", "core.hooksPath"],
+                    capture_output=True,
+                    text=True,
                 )
-        home = get_home_dir()
-        for mod in saved_mods:
-            MODULE_MAP[mod]["validate"](home, assert_true, saved_opts)
+                if hp is not None:
+                    assert_true(
+                        hp.stdout.strip() == ".githooks",
+                        "git config --local core.hooksPath is .githooks",
+                    )
+            home = get_home_dir()
+            for mod in saved_mods:
+                MODULE_MAP[mod]["validate"](home, assert_true, saved_opts)
+    finally:
+        _end_validation_cache()
 
     print(f"\nSummary: {pass_count} passed, {fail_count} failed")
     return 0 if fail_count == 0 else 1

@@ -878,6 +878,86 @@ class RepositoryScanPatternTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(any("bad.py: syntax/encoding error" in m for m in failures))
 
 
+class MarkdownCodeAndLinkTests(unittest.TestCase):
+    def test_strip_md_code_removes_single_and_multi_backtick_spans(self):
+        text = (
+            "keep ``[a](missing-a.md)`` and ```[b](missing-b.md)``` "
+            "and `[c](missing-c.md)` but [keep](keep.md) stays"
+        )
+        stripped = SETUP._strip_md_code(text)
+        for missing in ("missing-a.md", "missing-b.md", "missing-c.md"):
+            self.assertNotIn(missing, stripped)
+        self.assertIn("[keep](keep.md)", stripped)
+
+    def test_md_link_re_supports_one_balanced_paren_level(self):
+        match = SETUP.MD_LINK_RE.search("[doc](docs/guide_(v2).md)")
+        self.assertIsNotNone(match)
+        self.assertEqual("docs/guide_(v2).md", match.group(1))
+
+    def test_md_link_re_keeps_urls_with_parentheses(self):
+        match = SETUP.MD_LINK_RE.search("[wiki](https://example.com/Foo_(bar))")
+        self.assertIsNotNone(match)
+        self.assertEqual("https://example.com/Foo_(bar)", match.group(1))
+
+    def test_md_link_re_has_no_catastrophic_backtracking_on_unclosed_link(self):
+        import time
+
+        start = time.monotonic()
+        self.assertIsNone(SETUP.MD_LINK_RE.search("[x](" + "a" * 5000))
+        self.assertIsNone(SETUP.MD_LINK_RE.search("[" * 16000 + "x](" + "a" * 16000))
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_validation_cache_cleans_up_and_prevents_mutation_bleed(self):
+        dot_root = REPO_ROOT / "dotagents"
+        cache = SETUP._begin_validation_cache([])
+        try:
+            self.assertIs(SETUP._VALIDATION_CACHE, cache)
+            first, err1 = SETUP.load_dotagents_models(dot_root)
+            self.assertEqual(err1, "")
+            first["__mutated__"] = True
+            second, err2 = SETUP.load_dotagents_models(dot_root)
+            self.assertEqual(err2, "")
+            self.assertNotIn("__mutated__", second)
+        finally:
+            SETUP._end_validation_cache()
+        self.assertIsNone(SETUP._VALIDATION_CACHE)
+
+    def test_validate_encodings_reuses_preloaded_raw_cache_without_rereading(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            setup_py = root / "setup.py"
+            note_md = root / "note.md"
+            setup_py.write_bytes(b"x = 1\n")
+            note_md.write_bytes(b"# title\n")
+            files = [setup_py, note_md]
+            val_cache = SETUP._begin_validation_cache(files)
+            expected_keys = set(val_cache.keys())
+            try:
+                orig_read_bytes = Path.read_bytes
+                disk_reads = []
+
+                def tracked_read_bytes(p):
+                    disk_reads.append(p)
+                    return orig_read_bytes(p)
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
+                    stack.enter_context(
+                        mock.patch.object(SETUP, "_run_git", return_value=None)
+                    )
+                    stack.enter_context(
+                        mock.patch.object(Path, "read_bytes", autospec=True, side_effect=tracked_read_bytes)
+                    )
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    SETUP._validate_encodings_and_git(
+                        files, lambda cond, msg: None, raw_cache=val_cache
+                    )
+                self.assertEqual(set(val_cache.keys()), expected_keys)
+                self.assertEqual(disk_reads, [])
+            finally:
+                SETUP._end_validation_cache()
+
+
 class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
     def _prepare_home(self):
         home = self.make_temp_dir()
@@ -1117,6 +1197,16 @@ class BackupRotationTests(_TempWorkspaceMixin, unittest.TestCase):
         backups = list(root.glob("config.txt.bak.*"))
         self.assertEqual(SETUP.MAX_FILE_BACKUPS, len(backups))
 
+    def test_backup_sort_key_tolerates_stat_oserror(self):
+        good = types.SimpleNamespace(
+            name="good.bak", stat=lambda: types.SimpleNamespace(st_mtime=5.0)
+        )
+        missing = types.SimpleNamespace(
+            name="gone.bak", stat=mock.Mock(side_effect=OSError("missing"))
+        )
+        self.assertEqual((5.0, "good.bak"), SETUP._backup_sort_key(good))
+        self.assertEqual((0.0, "gone.bak"), SETUP._backup_sort_key(missing))
+
 
 class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_consecutive_backups_do_not_overwrite(self):
@@ -1314,6 +1404,53 @@ class RuleLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
         paths, _skipped, err = SETUP.load_opencode_rule_paths(dot)
         self.assertEqual([], paths)
         self.assertIn("Missing YAML frontmatter", err)
+
+
+class OcInstructionsValidationTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_realpath_inside_managed_root_is_treated_as_managed(self):
+        root = self.make_temp_dir()
+        home = root / "home"
+        home.mkdir()
+        managed = root / "repo" / "dotagents" / ".agents"
+        rule = managed / "rules" / "agent-mode.md"
+        rule.parent.mkdir(parents=True)
+        rule.write_text("- rule\n", encoding="utf-8")
+        generated = root / "repo" / "dotagents" / "generated"
+        generated.mkdir()
+        mode = generated / "opencode-mode.md"
+        mode.write_text("# mode\n", encoding="utf-8")
+        alias = home / "linked-rule.md"
+
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path):
+            if Path(path) == alias:
+                return str(rule)
+            return real_realpath(path)
+
+        instructions = [
+            SETUP.to_slash(rule),
+            SETUP.to_slash(mode),
+            SETUP.to_slash(alias),
+        ]
+        failures = []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(SETUP.os.path, "realpath", side_effect=fake_realpath)
+            )
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            SETUP._validate_oc_instructions(
+                lambda cond, msg: failures.append(msg) if not cond else None,
+                home,
+                {"instructions": instructions},
+                instructions,
+                "",
+                [managed, generated],
+            )
+        self.assertTrue(
+            any("linked-rule.md" in msg and "exists" in msg for msg in failures),
+            failures,
+        )
 
 
 class GlobalValidationWarningTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -2011,6 +2148,38 @@ class StyluaDiscoveryTests(_TempWorkspaceMixin, unittest.TestCase):
         with mock.patch.object(SETUP.shutil, "which", return_value=None):
             with mock.patch.dict(os.environ, env):
                 self.assertEqual(str(exe), SETUP._find_stylua())
+
+
+class LuaValidationPreferenceTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _run_with(self, available):
+        calls = []
+
+        def fake_which(name):
+            return available.get(name)
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return _proc_result()
+
+        with mock.patch.object(SETUP.shutil, "which", side_effect=fake_which):
+            with mock.patch.object(SETUP.subprocess, "run", side_effect=fake_run):
+                events = SETUP._validate_lua_files([Path("demo.lua")])
+        return calls, events
+
+    def test_prefers_luajit_over_nvim(self):
+        calls, events = self._run_with(
+            {"luajit": "/bin/luajit", "nvim": "/bin/nvim", "luac": "/bin/luac"}
+        )
+        self.assertEqual("/bin/luajit", calls[0][0])
+        self.assertIn("luajit", events[0][2])
+
+    def test_falls_back_to_nvim_then_luac(self):
+        calls, events = self._run_with({"nvim": "/bin/nvim", "luac": "/bin/luac"})
+        self.assertEqual("/bin/nvim", calls[0][0])
+        self.assertIn("nvim", events[0][2])
+        calls, events = self._run_with({"luac": "/bin/luac"})
+        self.assertEqual(["/bin/luac", "-p", "demo.lua"], calls[0])
+        self.assertIn("luac", events[0][2])
 
 
 class CliTestFlagTests(unittest.TestCase):

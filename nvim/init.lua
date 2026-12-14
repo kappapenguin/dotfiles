@@ -55,18 +55,23 @@ vim.opt.expandtab = true
 
 local function options(ev, expandtab)
   local buf = ev and ev.buf or 0
-  if vim.bo[buf].buftype ~= "" then
+  local bo = vim.bo[buf]
+  if bo.buftype ~= "" then
     return
   end
 
-  vim.opt_local.formatoptions:remove({ "c", "r", "o" })
-  vim.opt_local.spell = false
-  vim.opt_local.wrap = true
-  vim.opt_local.breakindent = true
-  vim.opt_local.smartindent = true
-  vim.opt_local.tabstop = 2
-  vim.opt_local.shiftwidth = 2
-  vim.opt_local.expandtab = expandtab
+  bo.formatoptions = bo.formatoptions:gsub("[cro]", "")
+  bo.smartindent = true
+  bo.tabstop = 2
+  bo.shiftwidth = 2
+  bo.expandtab = expandtab
+
+  -- Window-local options apply only when the buffer is in the current window.
+  if buf == vim.api.nvim_get_current_buf() then
+    vim.wo.spell = false
+    vim.wo.wrap = true
+    vim.wo.breakindent = true
+  end
 end
 
 local tab_filetypes = {
