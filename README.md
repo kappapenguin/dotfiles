@@ -19,7 +19,7 @@ dotfiles/
 
 ## 前提条件と 1 コマンドセットアップ
 
-- **Python 3.8+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.13`）。
+- **Python 3.8+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.15`）。
 - **Neovim 0.11.2+** が必要です（`nvim` モジュール）。外部 CLI フォーマッタ・リンタは言語ごとの任意依存です。
 
 ```bash
