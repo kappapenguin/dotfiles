@@ -41,7 +41,8 @@ MANAGED_BLOCK_START = (
 )
 MANAGED_BLOCK_END = "<!-- dotagents:end -->"
 MANAGED_BLOCK_RE = re.compile(
-    r"<!--\s*dotagents:start\b.*?-->.*?<!--\s*dotagents:end\s*-->\r?\n?", re.DOTALL
+    r"<!--\s*dotagents:start\b.*?-->.*?<!--\s*dotagents:end\s*-->[ \t]*\r?\n?",
+    re.DOTALL,
 )
 
 JSONC_COMMENT_RE = re.compile(
@@ -77,6 +78,10 @@ SECRET_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9_])glpat-[A-Za-z0-9_-]{20,}"),
     re.compile(r"(?<![A-Za-z0-9_])gab(?:_|[ors]_)[A-Za-z0-9_-]{16,}"),
     re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    ),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 )
 
@@ -195,13 +200,17 @@ def is_linked_git_worktree(repo_root: Path = None) -> bool:
     return bool(re.search(r"(?:^|/)worktrees/[^/]+$", gitdir))
 
 
-def _which_git():
+def _which_cached(name: str):
     cache = _VALIDATION_CACHE
     if cache is None:
-        return shutil.which("git")
-    if "git" not in cache["which"]:
-        cache["which"]["git"] = shutil.which("git")
-    return cache["which"]["git"]
+        return shutil.which(name)
+    if name not in cache["which"]:
+        cache["which"][name] = shutil.which(name)
+    return cache["which"][name]
+
+
+def _which_git():
+    return _which_cached("git")
 
 
 def _find_git_shell(name: str):
@@ -301,6 +310,19 @@ def get_repo_files() -> list:
                 and not re.search(r"\.bak($|\.)", p.name)
             ):
                 files.append(p)
+        if any(p.is_symlink() for p in files):
+            tracked_res = _run_git(
+                ["-c", "core.quotepath=false", "ls-files", "-z", "--cached"],
+                capture_output=True,
+            )
+            tracked = set()
+            if tracked_res is not None and tracked_res.returncode == 0:
+                tracked = {
+                    REPO_ROOT / raw.decode("utf-8", errors="surrogateescape")
+                    for raw in tracked_res.stdout.split(b"\x00")
+                    if raw
+                }
+            files = [p for p in files if (not p.is_symlink()) or p in tracked]
         return sorted(set(files))
 
     ignored_dirs = {
@@ -318,6 +340,8 @@ def get_repo_files() -> list:
         for fn in sorted(files):
             candidate = Path(root) / fn
             if candidate == STATE_FILE:
+                continue
+            if candidate.is_symlink():
                 continue
             if re.search(r"\.bak($|\.)", fn):
                 continue
@@ -609,6 +633,38 @@ def sync_json_object(
         ok_detail,
     )
     if row is not None:
+        if (
+            exists
+            and (not IS_WINDOWS)
+            and _is_sensitive_config_name(path.name)
+            and row[2] == "[OK]"
+        ):
+            try:
+                existing_mode = stat.S_IMODE(os.stat(path).st_mode)
+                target_mode = _target_file_mode(path, existing_mode)
+                if existing_mode != target_mode:
+                    if check_only:
+                        row = _row(
+                            component,
+                            path,
+                            "[PENDING]",
+                            f"Would tighten permissions to {target_mode:04o}",
+                        )
+                    else:
+                        os.chmod(path, target_mode)
+                        row = _row(
+                            component,
+                            path,
+                            "[UPDATED]",
+                            f"Permissions tightened to {target_mode:04o}",
+                        )
+            except OSError as exc:
+                return _row(
+                    component,
+                    path,
+                    "[ERROR]",
+                    f"Failed to set permissions: {exc}",
+                )
         if not check_only:
             _prune_old_backups(path, MAX_FILE_BACKUPS)
         return row
@@ -837,7 +893,11 @@ def sync_link(component: str, link_path: Path, target_path: Path, check_only: bo
         if old_raw and not os.path.lexists(link_path):
             try:
                 if IS_WINDOWS:
-                    create_dir_link(Path(strip_win_prefix(old_raw)), link_path)
+                    old_clean = strip_win_prefix(old_raw)
+                    old_path = Path(old_clean)
+                    if not old_path.is_absolute():
+                        old_path = (link_path.parent / old_clean).resolve()
+                    create_dir_link(old_path, link_path)
                 else:
                     os.symlink(old_raw, str(link_path))
                 return _row(
@@ -1145,6 +1205,36 @@ def load_dotagents_mcp(dot_root: Path):
     return (copy.deepcopy(obj), err) if obj is not None else (None, err)
 
 
+def load_dotagents_defaults(dot_root: Path):
+    path = dot_root / ".agents" / "opencode.defaults.json"
+    cache = _VALIDATION_CACHE
+    cache_key = str(path)
+    if cache is not None:
+        hit = cache["defaults"].get(cache_key)
+        if hit is not None:
+            obj, err = hit
+            return (copy.deepcopy(obj), err) if obj is not None else (None, err)
+    if not path.is_file():
+        result = (None, f"Missing defaults manifest: {to_slash(path)}")
+    else:
+        try:
+            obj = json.loads(read_utf8(path))
+        except Exception as exc:
+            result = (None, f"Invalid JSON: {exc}")
+        else:
+            if isinstance(obj, dict):
+                result = (obj, "")
+            else:
+                result = (
+                    None,
+                    "opencode.defaults.json top-level value must be an object",
+                )
+    if cache is not None:
+        cache["defaults"][cache_key] = result
+    obj, err = result
+    return (copy.deepcopy(obj), err) if obj is not None else (None, err)
+
+
 def _read_windows_user_env() -> dict:
     if not IS_WINDOWS:
         return {}
@@ -1277,7 +1367,7 @@ def _build_managed_instructions_block(dot_root: Path, models: dict) -> tuple:
 
 
 def _merge_managed_block(existing_text: str, block_text: str) -> str:
-    text = existing_text.replace("\r\n", "\n").lstrip("\ufeff")
+    text = existing_text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
     replacement = block_text.rstrip("\n") + "\n"
     match = MANAGED_BLOCK_RE.search(text)
     if match:
@@ -1560,22 +1650,7 @@ def _sync_opencode_target(
             file=sys.stderr,
         )
     defaults_path = dot_root / ".agents" / "opencode.defaults.json"
-    try:
-        defaults = (
-            json.loads(read_utf8(defaults_path)) if defaults_path.is_file() else None
-        )
-        defaults_err = (
-            "File missing"
-            if not defaults_path.is_file()
-            else (
-                ""
-                if isinstance(defaults, dict)
-                else "Empty or non-object JSON document"
-            )
-        )
-    except Exception as exc:
-        defaults, defaults_err = None, f"Invalid JSON: {exc}"
-
+    defaults, defaults_err = load_dotagents_defaults(dot_root)
     if defaults_err:
         rows.append(("OpenCode defaults", str(defaults_path), "[ERROR]", defaults_err))
         return
@@ -1783,6 +1858,12 @@ def _validate_global_json_file(assert_true, label: str, path: Path):
         assert_true(False, f"{label} exists")
         return None
     assert_true(not has_bom(path), f"{label} has no BOM")
+    if (not IS_WINDOWS) and _is_sensitive_config_name(path.name):
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        assert_true(
+            (mode & 0o077) == 0,
+            f"{label} has restrictive permissions ({mode:04o})",
+        )
     st = get_json_state(path)
     assert_true(
         (not st["error"]) and (st["obj"] is not None), f"{label} parses cleanly"
@@ -2038,17 +2119,12 @@ def _validate_global_opencode(
         assert_true, home, oc, desired_instructions, oc_rule_err, managed_roots
     )
 
-    try:
-        defaults = json.loads(
-            read_utf8(dot_root / ".agents" / "opencode.defaults.json")
-        )
-    except Exception as exc:
+    defaults, defaults_err = load_dotagents_defaults(dot_root)
+    if defaults_err:
         assert_true(
-            False, f"Could not load opencode.defaults.json for global comparison: {exc}"
+            False,
+            f"Could not load opencode.defaults.json for global comparison: {defaults_err}",
         )
-        return
-    if not isinstance(defaults, dict):
-        assert_true(False, "opencode.defaults.json top-level value must be an object")
         return
 
     models_active = isinstance(models, dict) and not models_err
@@ -2275,7 +2351,9 @@ def _validate_skills(dot_root: Path, assert_true):
             bool(desc and NEG_TRIGGER_RE.search(desc)),
             f"{pfx}: description has a negative trigger",
         )
-        assert_true(sfile.stat().st_size <= 2500, f"{pfx}: SKILL.md <= 2,500 bytes")
+        assert_true(
+            _cached_byte_length(sfile) <= 2500, f"{pfx}: SKILL.md <= 2,500 bytes"
+        )
         assert_true(len(stext.splitlines()) <= 40, f"{pfx}: SKILL.md <= 40 lines")
         assert_true(
             not GENERIC_FORBIDDEN_RE.search(stext),
@@ -2306,7 +2384,7 @@ def _validate_rules(dot_root: Path, assert_true):
             f"{pfx}: no harness-specific terms",
         )
         assert_true(len(rtext.splitlines()) <= 25, f"{pfx}: <= 25 lines")
-        assert_true(rfile.stat().st_size <= 1800, f"{pfx}: <= 1,800 bytes")
+        assert_true(_cached_byte_length(rfile) <= 1800, f"{pfx}: <= 1,800 bytes")
 
 
 def _validate_dotagents_docs(dot_root: Path, skill_names: list, assert_true):
@@ -2381,27 +2459,27 @@ def _validate_defaults_manifest(dot_root: Path, assert_true):
     assert_true(defaults_path.is_file(), f"Local defaults exist: {label}")
     if not defaults_path.is_file():
         return
-    try:
-        ddata = json.loads(read_utf8(defaults_path))
-        for k in ("formatter", "tool_output", "commands"):
-            assert_true(k in ddata, f"{label} has '{k}'")
-        assert_true("policies" not in ddata, f"{label} has no skill deny policies")
-        cmds = ddata.get("commands")
-        assert_true(isinstance(cmds, dict), f"{label} 'commands' is an object")
-        if isinstance(cmds, dict):
-            for cname, cval in cmds.items():
-                assert_true(
-                    isinstance(cname, str) and bool(cname.strip()),
-                    f"{label} command name is non-empty: {cname}",
-                )
-                assert_true(
-                    isinstance(cval, dict)
-                    and isinstance(cval.get("template"), str)
-                    and bool(cval.get("template").strip()),
-                    f"{label} command '{cname}' has non-empty 'template'",
-                )
-    except Exception as exc:
-        assert_true(False, f"{label} is valid JSON: {exc}")
+    ddata, derr = load_dotagents_defaults(dot_root)
+    if derr:
+        assert_true(False, f"{label} is valid JSON: {derr}")
+        return
+    for k in ("formatter", "tool_output", "commands"):
+        assert_true(k in ddata, f"{label} has '{k}'")
+    assert_true("policies" not in ddata, f"{label} has no skill deny policies")
+    cmds = ddata.get("commands")
+    assert_true(isinstance(cmds, dict), f"{label} 'commands' is an object")
+    if isinstance(cmds, dict):
+        for cname, cval in cmds.items():
+            assert_true(
+                isinstance(cname, str) and bool(cname.strip()),
+                f"{label} command name is non-empty: {cname}",
+            )
+            assert_true(
+                isinstance(cval, dict)
+                and isinstance(cval.get("template"), str)
+                and bool(cval.get("template").strip()),
+                f"{label} command '{cname}' has non-empty 'template'",
+            )
 
 
 def _validate_markdownlint_config(assert_true):
@@ -2428,6 +2506,8 @@ def _validate_manifests(dot_root: Path, assert_true):
 
 
 def _has_python310_paren_with(source_text: str) -> bool:
+    if not re.search(r"\bwith(?:\s|\\|#[^\r\n]*)*\(", source_text):
+        return False
     try:
         tokens = tokenize.generate_tokens(io.StringIO(source_text).readline)
         prev_was_with = False
@@ -2556,7 +2636,10 @@ def _validate_doc_file(
         return None
     assert_true(len(text.splitlines()) <= max_lines, f"{label} <= {max_lines} lines")
     if max_bytes is not None:
-        assert_true(path.stat().st_size <= max_bytes, f"{label} <= {max_bytes:,} bytes")
+        assert_true(
+            _cached_byte_length(path) <= max_bytes,
+            f"{label} <= {max_bytes:,} bytes",
+        )
     _validate_md_links(path, text, label, assert_true)
     return text
 
@@ -2630,6 +2713,13 @@ def _read_cached_bytes(path: Path, raw_cache: dict):
         data = path.read_bytes()
         raw_cache[path] = data
     return data
+
+
+def _cached_byte_length(path: Path) -> int:
+    cache = _VALIDATION_CACHE
+    if cache is not None:
+        return len(_read_cached_bytes(path, cache["raw"]))
+    return path.stat().st_size
 
 
 def _validate_python_files(
@@ -2767,13 +2857,22 @@ def _validate_lua_files(lua_files: list) -> list:
     paths = [str(p) for p in lua_files]
     count = len(paths)
     env = os.environ.copy()
-    nvim_exe = shutil.which("nvim")
-    luajit_exe = shutil.which("luajit")
-    luac_exe = shutil.which("luac")
-    if luajit_exe:
+    lua_tool = None
+    lua_tool_exe = _which_cached("luajit")
+    if lua_tool_exe:
+        lua_tool = "luajit"
+    else:
+        lua_tool_exe = _which_cached("nvim")
+        if lua_tool_exe:
+            lua_tool = "nvim"
+        else:
+            lua_tool_exe = _which_cached("luac")
+            if lua_tool_exe:
+                lua_tool = "luac"
+    if lua_tool == "luajit":
         env["DOTFILES_LUA_FILES"] = "\n".join(paths)
         res = subprocess.run(
-            [luajit_exe, "-e", LUA_SYNTAX_SCRIPT], capture_output=True, env=env
+            [lua_tool_exe, "-e", LUA_SYNTAX_SCRIPT], capture_output=True, env=env
         )
         err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
         msg = _label_with_detail(
@@ -2781,7 +2880,7 @@ def _validate_lua_files(lua_files: list) -> list:
             err_text if res.returncode != 0 else "",
         )
         events.append(("assert", res.returncode == 0, msg))
-    elif nvim_exe:
+    elif lua_tool == "nvim":
         env["DOTFILES_LUA_FILES"] = json.dumps(paths)
         cmd = (
             "lua local ok = true; local files = vim.json.decode(vim.env.DOTFILES_LUA_FILES); "
@@ -2790,7 +2889,7 @@ def _validate_lua_files(lua_files: list) -> list:
             "if not ok then vim.cmd('cquit 1') end"
         )
         res = subprocess.run(
-            [nvim_exe, "--headless", "-u", "NONE", "-c", cmd, "-c", "qa!"],
+            [lua_tool_exe, "--headless", "-u", "NONE", "-c", cmd, "-c", "qa!"],
             capture_output=True,
             env=env,
         )
@@ -2800,8 +2899,8 @@ def _validate_lua_files(lua_files: list) -> list:
             err_text if res.returncode != 0 else "",
         )
         events.append(("assert", res.returncode == 0, msg))
-    elif luac_exe:
-        res = subprocess.run([luac_exe, "-p", *paths], capture_output=True)
+    elif lua_tool == "luac":
+        res = subprocess.run([lua_tool_exe, "-p", *paths], capture_output=True)
         err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
         msg = _label_with_detail(
             f"Lua files parse cleanly (luac -p, {count} files)",
@@ -2967,6 +3066,7 @@ def _begin_validation_cache(repo_files: list) -> dict:
         "text": {},
         "models": {},
         "mcp": {},
+        "defaults": {},
         "always_on": {},
         "which": {},
         "win_env": _UNSET,

@@ -730,6 +730,49 @@ class SyncLinkRollbackTests(_TempWorkspaceMixin, unittest.TestCase):
             SETUP.get_link_target_normalized(link_path),
         )
 
+    def test_replace_relative_windows_link_rollback_resolves_relative_target(self):
+        root = self.make_temp_dir()
+        old_target, new_target = root / "old_t", root / "new_t"
+        old_target.mkdir()
+        new_target.mkdir()
+        link_path = root / "sub" / "link"
+        link_path.parent.mkdir()
+        old_raw = os.path.relpath(old_target, link_path.parent)
+        create_calls = []
+
+        def fake_create(target, lp):
+            create_calls.append(target)
+            if SETUP.normalize_path(target) == SETUP.normalize_path(new_target):
+                raise OSError("synthetic replace failure")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", True))
+            stack.enter_context(
+                mock.patch.object(SETUP, "is_link_or_junction", return_value=True)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP, "get_link_target_normalized", return_value="elsewhere"
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP.os, "readlink", return_value=old_raw)
+            )
+            stack.enter_context(mock.patch.object(SETUP, "remove_link"))
+            stack.enter_context(
+                mock.patch.object(SETUP.os.path, "lexists", side_effect=[True, False])
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP, "create_dir_link", side_effect=fake_create)
+            )
+            row = SETUP.sync_link("Demo", link_path, new_target, False)
+        self.assertEqual("[ERROR]", row[2])
+        self.assertIn("original link restored", row[3])
+        self.assertEqual(2, len(create_calls))
+        self.assertEqual(
+            (link_path.parent / old_raw).resolve(), create_calls[1].resolve()
+        )
+
 
 class LinkDetectionTests(unittest.TestCase):
     def _detect(self, tag, windows=True):
@@ -843,6 +886,9 @@ class RepositoryScanPatternTests(_TempWorkspaceMixin, unittest.TestCase):
             "s" + "k-ant-api03-" + "F" * 24,
             "AK" + "IA" + "D" * 16,
             "AI" + "za" + "G" * 35,
+            "xo" + "xb-" + "A" * 12,
+            "xo" + "xp-" + "1234567890-" + "B" * 12,
+            "ey" + "J" + "A" * 12 + "." + "B" * 12 + "." + "C" * 12,
             "-----BEGIN " + "RSA PRIVATE KEY-----",
         ]
         for sample in samples:
@@ -853,6 +899,8 @@ class RepositoryScanPatternTests(_TempWorkspaceMixin, unittest.TestCase):
             "task-specific-configuration",
             "disk-usage-monitoring-tool",
             "risk-management-framework",
+            "xox-without-dash",
+            "eyJnotajwt",
         ):
             with self.subTest(benign=benign):
                 self.assertFalse(any(p.search(benign) for p in SETUP.SECRET_PATTERNS))
@@ -946,7 +994,12 @@ class MarkdownCodeAndLinkTests(unittest.TestCase):
                         mock.patch.object(SETUP, "_run_git", return_value=None)
                     )
                     stack.enter_context(
-                        mock.patch.object(Path, "read_bytes", autospec=True, side_effect=tracked_read_bytes)
+                        mock.patch.object(
+                            Path,
+                            "read_bytes",
+                            autospec=True,
+                            side_effect=tracked_read_bytes,
+                        )
                     )
                     stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                     SETUP._validate_encodings_and_git(
@@ -2342,7 +2395,9 @@ class GitExecModeAndCliParseTests(unittest.TestCase):
 class McpSyncErrorPropagationTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_invalid_mcp_json_fails_sync_dotagents_without_gemini_dir(self):
         root, home = self.make_dotagents_workspace()
-        (root / "dotagents" / ".agents" / "mcp.json").write_text("[]\n", encoding="utf-8")
+        (root / "dotagents" / ".agents" / "mcp.json").write_text(
+            "[]\n", encoding="utf-8"
+        )
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
             stack.enter_context(self.xdg_env(home))
@@ -2386,11 +2441,17 @@ class McpSyncErrorPropagationTests(_TempWorkspaceMixin, unittest.TestCase):
                 captured.append((path, existing_mode, orig_path))
                 return orig_tfm(path, existing_mode, orig_path=orig_path)
 
-            with mock.patch.object(SETUP, "IS_WINDOWS", False), mock.patch.object(
-                SETUP.os.path, "realpath", return_value=str(secret_target)
-            ), mock.patch.object(
-                SETUP, "_target_file_mode", side_effect=spy_tfm
-            ), mock.patch.object(SETUP.os, "chmod") as mock_chmod:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", False))
+                stack.enter_context(
+                    mock.patch.object(
+                        SETUP.os.path, "realpath", return_value=str(secret_target)
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(SETUP, "_target_file_mode", side_effect=spy_tfm)
+                )
+                mock_chmod = stack.enter_context(mock.patch.object(SETUP.os, "chmod"))
                 alias_link.write_text("{}\n", encoding="utf-8")
                 bak = SETUP.backup_file_copy(alias_link)
                 self.assertTrue(bak.is_file())
@@ -2438,6 +2499,175 @@ class McpSyncErrorPropagationTests(_TempWorkspaceMixin, unittest.TestCase):
             0,
             f"headless nvim FileType check failed:\nstdout={res.stdout}\nstderr={res.stderr}",
         )
+
+
+class SensitiveJsonModeTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_sync_tightens_existing_sensitive_json_mode_when_content_matches(self):
+        root = self.make_temp_dir()
+        target = root / "opencode.jsonc"
+        desired = {"a": 1}
+        target.write_text(json.dumps(desired, indent=2) + "\n", encoding="utf-8")
+        if SETUP.IS_WINDOWS:
+            fake_stat = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", False))
+                stack.enter_context(
+                    mock.patch.object(SETUP.os, "stat", return_value=fake_stat)
+                )
+                mock_chmod = stack.enter_context(mock.patch.object(SETUP.os, "chmod"))
+                row = SETUP.sync_json_object(
+                    "OpenCode instructions",
+                    target,
+                    desired,
+                    SETUP.get_json_state(target),
+                    False,
+                )
+            mock_chmod.assert_called_once_with(target, 0o600)
+        else:
+            os.chmod(target, 0o644)
+            with mock.patch.object(SETUP, "IS_WINDOWS", False):
+                row = SETUP.sync_json_object(
+                    "OpenCode instructions",
+                    target,
+                    desired,
+                    SETUP.get_json_state(target),
+                    False,
+                )
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(target).st_mode))
+        self.assertEqual("[UPDATED]", row[2])
+        self.assertIn("600", row[3])
+
+    def test_validate_global_json_file_rejects_group_readable_sensitive_file(self):
+        if SETUP.IS_WINDOWS:
+            self.skipTest("POSIX mode bits")
+        root = self.make_temp_dir()
+        path = root / "opencode.jsonc"
+        path.write_text("{}\n", encoding="utf-8")
+        os.chmod(path, 0o644)
+        results = []
+        with mock.patch.object(SETUP, "IS_WINDOWS", False):
+            SETUP._validate_global_json_file(
+                lambda ok, msg: results.append((ok, msg)),
+                "Global opencode.jsonc",
+                path,
+            )
+        self.assertIn(
+            (False, "Global opencode.jsonc has restrictive permissions (0644)"),
+            results,
+        )
+
+
+class ManagedBlockMergeTests(unittest.TestCase):
+    def test_merge_managed_block_normalizes_lone_cr(self):
+        block = (
+            SETUP.MANAGED_BLOCK_START
+            + "\n\nnew body\n"
+            + SETUP.MANAGED_BLOCK_END
+            + "\n"
+        )
+        old_block = (
+            SETUP.MANAGED_BLOCK_START
+            + "\n\nold body\n"
+            + SETUP.MANAGED_BLOCK_END
+            + "\n"
+        )
+        merged = SETUP._merge_managed_block(
+            "before\rline\n" + old_block + "after\rline\n", block
+        )
+        self.assertNotIn("\r", merged)
+        self.assertEqual("before\nline\n" + block + "after\nline\n", merged)
+
+
+class Python310WithSyntaxTests(unittest.TestCase):
+    def test_detects_parenthesized_with_forms(self):
+        for src in (
+            "with (a, b):\n    pass\n",
+            "with (open('x') as a, open('y') as b):\n    pass\n",
+            "with \\\n    (a, b):\n    pass\n",
+            "with (\n    a as x,\n):\n    pass\n",
+        ):
+            with self.subTest(src=src):
+                self.assertTrue(SETUP._has_python310_paren_with(src))
+
+    def test_rejects_non_parenthesized_with_and_comment_mentions(self):
+        for src in (
+            "with open('x') as handle:\n    pass\n",
+            "with \\\n    open('x') as a, open('y') as b:\n    pass\n",
+            "# with (a, b)\nvalue = 1\n",
+            "x = 1  # with (a, b)\n",
+            "with (a):\n    pass\n",
+        ):
+            with self.subTest(src=src):
+                self.assertFalse(SETUP._has_python310_paren_with(src))
+
+
+class DefaultsLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_load_dotagents_defaults_valid_cached_and_errors(self):
+        root = self.make_temp_dir()
+        dot = root / "dotagents"
+        agents = dot / ".agents"
+        agents.mkdir(parents=True)
+        path = agents / "opencode.defaults.json"
+        path.write_text(json.dumps(make_defaults()), encoding="utf-8")
+        data, err = SETUP.load_dotagents_defaults(dot)
+        self.assertEqual("", err)
+        self.assertEqual("demo/model", data["model"])
+
+        SETUP._begin_validation_cache([])
+        try:
+            first, err1 = SETUP.load_dotagents_defaults(dot)
+            self.assertEqual("", err1)
+            first["model"] = "mutated"
+            second, err2 = SETUP.load_dotagents_defaults(dot)
+            self.assertEqual("", err2)
+            self.assertEqual("demo/model", second["model"])
+        finally:
+            SETUP._end_validation_cache()
+
+        path.write_text("[]\n", encoding="utf-8")
+        data, err = SETUP.load_dotagents_defaults(dot)
+        self.assertIsNone(data)
+        self.assertIn("must be an object", err)
+        path.write_text("{bad\n", encoding="utf-8")
+        data, err = SETUP.load_dotagents_defaults(dot)
+        self.assertIsNone(data)
+        self.assertIn("Invalid JSON", err)
+        path.unlink()
+        data, err = SETUP.load_dotagents_defaults(dot)
+        self.assertIsNone(data)
+        self.assertIn("Missing defaults manifest", err)
+
+
+class Wave2ReviewRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_sync_json_object_check_only_flags_permissive_sensitive_mode(self):
+        root = self.make_temp_dir()
+        path = root / "opencode.jsonc"
+        desired = {"model": "demo/model"}
+        path.write_text(json.dumps(desired, indent=2) + "\n", encoding="utf-8")
+        state = {
+            "exists": True,
+            "has_bom": False,
+            "obj": dict(desired),
+            "error": None,
+        }
+        fake_stat = types.SimpleNamespace(st_mode=0o100644)
+        with mock.patch.object(SETUP, "IS_WINDOWS", False), mock.patch.object(
+            SETUP.os, "stat", return_value=fake_stat
+        ), mock.patch.object(SETUP.os, "chmod") as mock_chmod:
+            row = SETUP.sync_json_object(
+                "opencode", path, desired, state, check_only=True
+            )
+        self.assertEqual("[PENDING]", row[2])
+        self.assertIn("0600", row[3])
+        mock_chmod.assert_not_called()
+
+    def test_formatting_lua_preserves_merged_opts_tables(self):
+        fmt_path = SETUP.REPO_ROOT / "nvim" / "lua" / "plugins" / "formatting.lua"
+        content = fmt_path.read_text(encoding="utf-8")
+        self.assertIn("opts.formatters_by_ft = opts.formatters_by_ft or {}", content)
+        self.assertIn("opts.formatters = opts.formatters or {}", content)
+        self.assertNotIn("opts.formatters_by_ft = {", content)
+        self.assertNotIn("opts.formatters = {", content)
 
 
 if __name__ == "__main__":

@@ -66,11 +66,11 @@ local function options(ev, expandtab)
   bo.shiftwidth = 2
   bo.expandtab = expandtab
 
-  -- Window-local options apply only when the buffer is in the current window.
-  if buf == vim.api.nvim_get_current_buf() then
-    vim.wo.spell = false
-    vim.wo.wrap = true
-    vim.wo.breakindent = true
+  -- Window-local options must be applied to every window displaying the buffer.
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    vim.wo[win].spell = false
+    vim.wo[win].wrap = true
+    vim.wo[win].breakindent = true
   end
 end
 
@@ -87,6 +87,17 @@ vim.api.nvim_create_autocmd("FileType", {
   pattern = "*",
   callback = function(ev)
     options(ev, not tab_filetypes[ev.match])
+  end,
+})
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  group = opt_group,
+  pattern = "*",
+  callback = function(ev)
+    if vim.bo[ev.buf].buftype == "" then
+      vim.wo[0].spell = false
+      vim.wo[0].wrap = true
+      vim.wo[0].breakindent = true
+    end
   end,
 })
 --   disable LazyVim's wrap_spell autocmd so spell stays off on text/markdown
