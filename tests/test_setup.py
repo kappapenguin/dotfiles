@@ -745,6 +745,20 @@ class SyncLinkRollbackTests(_TempWorkspaceMixin, unittest.TestCase):
             if SETUP.normalize_path(target) == SETUP.normalize_path(new_target):
                 raise OSError("synthetic replace failure")
 
+        real_readlink = os.readlink
+        real_lexists = os.path.lexists
+        lexists_seq = iter([True, False])
+
+        def fake_readlink(path, *args, **kwargs):
+            if Path(path) == link_path:
+                return old_raw
+            return real_readlink(path, *args, **kwargs)
+
+        def fake_lexists(path):
+            if Path(path) == link_path:
+                return next(lexists_seq)
+            return real_lexists(path)
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", True))
             stack.enter_context(
@@ -756,11 +770,11 @@ class SyncLinkRollbackTests(_TempWorkspaceMixin, unittest.TestCase):
                 )
             )
             stack.enter_context(
-                mock.patch.object(SETUP.os, "readlink", return_value=old_raw)
+                mock.patch.object(SETUP.os, "readlink", side_effect=fake_readlink)
             )
             stack.enter_context(mock.patch.object(SETUP, "remove_link"))
             stack.enter_context(
-                mock.patch.object(SETUP.os.path, "lexists", side_effect=[True, False])
+                mock.patch.object(SETUP.os.path, "lexists", side_effect=fake_lexists)
             )
             stack.enter_context(
                 mock.patch.object(SETUP, "create_dir_link", side_effect=fake_create)
