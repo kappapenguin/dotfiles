@@ -2128,6 +2128,13 @@ class GitExecModeAndCliParseTests(unittest.TestCase):
         self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0))
         self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0o644))
         self.assertEqual(0o644, SETUP._target_file_mode(Path("other.json"), 0o644))
+        self.assertEqual(0o644, SETUP._target_file_mode(Path("other.json"), None))
+        self.assertEqual(
+            0o600,
+            SETUP._target_file_mode(
+                Path("real_target.json"), 0o644, orig_path=Path("settings.json")
+            ),
+        )
         self.assertEqual(0o600, SETUP._target_file_mode(Path("settings.json"), 0o644))
         self.assertEqual(0o600, SETUP._target_file_mode(Path("mcp_config.json"), 0))
         self.assertEqual(0o600, SETUP._target_file_mode(Path("mcp_config.json"), 0o640))
@@ -2135,7 +2142,7 @@ class GitExecModeAndCliParseTests(unittest.TestCase):
     def test_resolve_stdio_command_wraps_npx_only_on_windows(self):
         with mock.patch.object(SETUP, "IS_WINDOWS", True):
             self.assertEqual(
-                ("cmd.exe", ["/c", "npx", "-y", "pkg"]),
+                ("cmd.exe", ["/d", "/c", "npx", "-y", "pkg"]),
                 SETUP._resolve_stdio_command("npx", ["-y", "pkg"]),
             )
             self.assertEqual(
@@ -2147,6 +2154,20 @@ class GitExecModeAndCliParseTests(unittest.TestCase):
                 ("npx", ["-y", "pkg"]),
                 SETUP._resolve_stdio_command("npx", ["-y", "pkg"]),
             )
+
+    def test_ast_hygiene_flags_self_recursive_unused_function(self):
+        src = "def _lonely(n):\n    return _lonely(n - 1) if n else 0\n"
+        tree = SETUP.ast.parse(src, filename="sample.py", feature_version=(3, 8))
+        results = []
+        SETUP._check_python_ast_hygiene(
+            SETUP.REPO_ROOT / "sample.py",
+            tree,
+            lambda ok, msg: results.append((ok, msg)),
+            src,
+        )
+        self.assertTrue(
+            any(not ok and "_lonely" in msg for ok, msg in results), results
+        )
 
 
 class McpSyncErrorPropagationTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -2168,6 +2189,46 @@ class McpSyncErrorPropagationTests(_TempWorkspaceMixin, unittest.TestCase):
                 {"s": {"command": "node", "requires_env": ["BAD\n"]}}, "mcp.json"
             ),
         )
+
+    def test_secret_patterns_and_backup_symlink_mode(self):
+        # Construct test tokens dynamically so test_setup.py does not trip its own scanner.
+        samples = [
+            "ASIA" + "1234567890ABCDEF",
+            "glpat-" + "a" * 22,
+            "gab_" + "b" * 24,
+            "gabo_" + "c" * 24,
+            "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----",
+        ]
+        for s in samples:
+            self.assertTrue(
+                any(pat.search(s) for pat in SETUP.SECRET_PATTERNS),
+                f"SECRET_PATTERNS missed {s}",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            secret_target = root / "opencode.jsonc"
+            secret_target.write_text("{}\n", encoding="utf-8")
+            alias_link = root / "alias.txt"
+            captured = []
+            orig_tfm = SETUP._target_file_mode
+
+            def spy_tfm(path, existing_mode=None, orig_path=None):
+                captured.append((path, existing_mode, orig_path))
+                return orig_tfm(path, existing_mode, orig_path=orig_path)
+
+            with mock.patch.object(SETUP, "IS_WINDOWS", False), mock.patch.object(
+                SETUP.os.path, "realpath", return_value=str(secret_target)
+            ), mock.patch.object(
+                SETUP, "_target_file_mode", side_effect=spy_tfm
+            ), mock.patch.object(SETUP.os, "chmod") as mock_chmod:
+                alias_link.write_text("{}\n", encoding="utf-8")
+                bak = SETUP.backup_file_copy(alias_link)
+                self.assertTrue(bak.is_file())
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0][0], secret_target)
+                self.assertEqual(captured[0][2], alias_link)
+                mock_chmod.assert_called_once_with(bak, 0o600)
 
 
 if __name__ == "__main__":

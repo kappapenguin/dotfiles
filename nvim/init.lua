@@ -1,3 +1,7 @@
+if vim.loader then
+  vim.loader.enable()
+end
+
 require("config.lazy")
 
 -- mark cursor before scrolling
@@ -40,6 +44,7 @@ end, { range = true })
 if (vim.env.SSH_CONNECTION or "") == "" and (vim.env.SSH_TTY or "") == "" then
   vim.opt.clipboard = "unnamedplus"
 end
+vim.opt.formatoptions:remove({ "c", "r", "o" })
 vim.opt.spell = false
 vim.opt.wrap = true
 vim.opt.breakindent = true
@@ -67,7 +72,6 @@ local function options(ev, expandtab)
   vim.opt_local.expandtab = expandtab
 end
 
-options()
 local opt_group = vim.api.nvim_create_augroup("user_options", { clear = true })
 vim.api.nvim_create_autocmd("FileType", {
   group = opt_group,

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -66,9 +67,11 @@ SECRET_PATTERNS = (
     re.compile(
         r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|ant-[a-z0-9]+)-)?[A-Za-z0-9_-]{20,}"
     ),
-    re.compile(r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_])glpat-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_])gab(?:_|[ors]_)[A-Za-z0-9_-]{16,}"),
     re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 )
 
 BOOL_FLAGS = {
@@ -331,18 +334,27 @@ def read_utf8(path: Path) -> str:
         return f.read()
 
 
-def _target_file_mode(path: Path, existing_mode):
-    if path.name.startswith("opencode.") or path.name in (
+def _is_sensitive_config_name(name: str) -> bool:
+    return name.startswith("opencode.") or name in (
         "settings.json",
         "mcp_config.json",
+    )
+
+
+def _target_file_mode(path: Path, existing_mode, orig_path: Path = None):
+    if _is_sensitive_config_name(path.name) or (
+        orig_path is not None and _is_sensitive_config_name(orig_path.name)
     ):
         return (
             ((existing_mode & 0o600) or 0o600) if existing_mode is not None else 0o600
         )
+    if existing_mode is None:
+        return 0o644
     return existing_mode
 
 
 def write_utf8_no_bom(path: Path, text: str):
+    orig_path = path
     if os.path.islink(path):
         path = Path(os.path.realpath(path))
     existing_mode = None
@@ -363,7 +375,7 @@ def write_utf8_no_bom(path: Path, text: str):
             tmp_path = f.name
             f.write(text)
         if not IS_WINDOWS:
-            target_mode = _target_file_mode(path, existing_mode)
+            target_mode = _target_file_mode(path, existing_mode, orig_path=orig_path)
             if target_mode is not None:
                 os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
@@ -410,7 +422,12 @@ def _prune_old_backups(path: Path, keep: int):
 
 def backup_file_copy(path: Path) -> Path:
     if not IS_WINDOWS:
-        mode = _target_file_mode(path, stat.S_IMODE(os.stat(path).st_mode))
+        real_path = Path(os.path.realpath(path))
+        mode = _target_file_mode(
+            real_path,
+            stat.S_IMODE(os.stat(path).st_mode),
+            orig_path=path,
+        )
     else:
         mode = 0o666
     candidates = _iter_backup_paths(path)
@@ -1106,7 +1123,7 @@ def _resolve_active_mcp_servers(mcp_obj: dict, environ: dict = None) -> tuple:
 def _resolve_stdio_command(cmd: str, args: list):
     resolved_args = list(args or [])
     if IS_WINDOWS and cmd.lower() in ("npx", "npm", "pnpm"):
-        return ("cmd.exe", ["/c", cmd] + resolved_args)
+        return ("cmd.exe", ["/d", "/c", cmd] + resolved_args)
     return (cmd, resolved_args)
 
 
@@ -2326,21 +2343,39 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
         else to_slash(pyf)
     )
     imported, loaded = [], set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            loaded.add(node.id)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                bound = alias.asname or alias.name.split(".")[0]
-                if bound != "_":
-                    imported.append(bound)
-        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                bound = alias.asname or alias.name
-                if bound != "_":
-                    imported.append(bound)
+    name_stmt_counts = {}
+    seen_defs, dup_defs = set(), []
+    top_fn_entries = []
+    for stmt in tree.body:
+        s_loads = set()
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                nid = node.id
+                loaded.add(nid)
+                s_loads.add(nid)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if bound != "_":
+                        imported.append(bound)
+            elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    if bound != "_":
+                        imported.append(bound)
+        for nid in s_loads:
+            name_stmt_counts[nid] = name_stmt_counts.get(nid, 0) + 1
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name in seen_defs:
+                dup_defs.append(stmt.name)
+            seen_defs.add(stmt.name)
+            if isinstance(
+                stmt, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and not stmt.name.startswith("__"):
+                top_fn_entries.append((stmt.name, s_loads))
+
     unused_imports = [name for name in imported if name not in loaded]
     if unused_imports:
         for name in unused_imports:
@@ -2348,12 +2383,6 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
     elif imported:
         assert_true(True, f"{rel}: all {len(imported)} imports are used")
 
-    seen_defs, dup_defs = set(), []
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if stmt.name in seen_defs:
-                dup_defs.append(stmt.name)
-            seen_defs.add(stmt.name)
     if dup_defs:
         for name in dup_defs:
             assert_true(False, f"{rel}: no duplicate top-level definition '{name}'")
@@ -2373,23 +2402,10 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
 
     if pyf.parent.name == "tests":
         return
-    top_fns = [
-        fn
-        for fn in tree.body
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and not fn.name.startswith("__")
-    ]
     dead_fns = [
-        fn.name
-        for fn in top_fns
-        if not any(
-            isinstance(node, ast.Name)
-            and node.id == fn.name
-            and isinstance(node.ctx, ast.Load)
-            for stmt in tree.body
-            if stmt is not fn
-            for node in ast.walk(stmt)
-        )
+        name
+        for name, s_loads in top_fn_entries
+        if name_stmt_counts.get(name, 0) - (1 if name in s_loads else 0) <= 0
     ]
     if dead_fns:
         for name in dead_fns:
@@ -2397,8 +2413,10 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
                 assert_true(False, f"{rel}: private helper '{name}' is used")
             else:
                 assert_true(False, f"{rel}: function '{name}' is used")
-    elif top_fns:
-        assert_true(True, f"{rel}: all {len(top_fns)} top-level functions are used")
+    elif top_fn_entries:
+        assert_true(
+            True, f"{rel}: all {len(top_fn_entries)} top-level functions are used"
+        )
 
 
 def _validate_doc_file(
@@ -2472,12 +2490,25 @@ def _shell_files(repo_files: list) -> list:
     ]
 
 
-def _validate_python_files(repo_files: list, setup_py: Path, assert_true):
+def _read_cached_bytes(path: Path, raw_cache: dict):
+    if raw_cache is None:
+        return path.read_bytes()
+    data = raw_cache.get(path)
+    if data is None:
+        data = path.read_bytes()
+        raw_cache[path] = data
+    return data
+
+
+def _validate_python_files(
+    repo_files: list, setup_py: Path, assert_true, raw_cache: dict = None
+):
     py_files = [p for p in repo_files if p.suffix == ".py"]
     if setup_py.is_file() and setup_py not in py_files:
         py_files.insert(0, setup_py)
     for pyf in py_files:
-        rel_py, raw_py = to_slash(pyf.relative_to(REPO_ROOT)), pyf.read_bytes()
+        rel_py = to_slash(pyf.relative_to(REPO_ROOT))
+        raw_py = _read_cached_bytes(pyf, raw_cache)
         assert_true(
             not raw_py.startswith(b"\xef\xbb\xbf"), f"{rel_py}: UTF-8 without BOM"
         )
@@ -2491,11 +2522,11 @@ def _validate_python_files(repo_files: list, setup_py: Path, assert_true):
             assert_true(False, f"{rel_py}: syntax/encoding error: {exc}")
 
 
-def _validate_shell_and_ps1(repo_files: list, assert_true):
+def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = None):
     setup_cmd = REPO_ROOT / "setup.cmd"
     assert_true(setup_cmd.is_file(), "setup.cmd exists")
     if setup_cmd.is_file():
-        raw_cmd = setup_cmd.read_bytes()
+        raw_cmd = _read_cached_bytes(setup_cmd, raw_cache)
         assert_true(
             not raw_cmd.startswith(b"\xef\xbb\xbf"), "setup.cmd: UTF-8 without BOM"
         )
@@ -2504,8 +2535,10 @@ def _validate_shell_and_ps1(repo_files: list, assert_true):
     sh_exe, bash_exe = find_posix_sh(), find_posix_bash()
     shell_files = _shell_files(repo_files)
     assert_true(len(shell_files) > 0, f"Found {len(shell_files)} shell/hook files")
+    shell_batches = {}
     for sf in shell_files:
-        rel, raw = to_slash(sf.relative_to(REPO_ROOT)), sf.read_bytes()
+        rel = to_slash(sf.relative_to(REPO_ROOT))
+        raw = _read_cached_bytes(sf, raw_cache)
         assert_true(not raw.startswith(b"\xef\xbb\xbf"), f"{rel}: UTF-8 without BOM")
         assert_true(b"\r" not in raw, f"{rel}: LF line endings (no CR)")
         first_line = (
@@ -2513,40 +2546,83 @@ def _validate_shell_and_ps1(repo_files: list, assert_true):
         )
         checker = (bash_exe or sh_exe) if "bash" in first_line else sh_exe
         if checker:
-            assert_true(
-                subprocess.run([checker, "-n", str(sf)], capture_output=True).returncode
-                == 0,
-                f"{rel}: passes {Path(checker).name} -n",
+            shell_batches.setdefault(checker, []).append((sf, rel))
+    for checker, items in shell_batches.items():
+        if len(items) == 1:
+            sf, rel = items[0]
+            ok = subprocess.run([checker, "-n", str(sf)], capture_output=True).returncode == 0
+            assert_true(ok, f"{rel}: passes {Path(checker).name} -n")
+        else:
+            # Batch syntax checks in a single shell invocation; report per-file status.
+            script = 'for f in "$@"; do if "$0" -n "$f" 2>/dev/null; then printf "OK\\t%s\\n" "$f"; else printf "FAIL\\t%s\\n" "$f"; fi; done'
+            res = subprocess.run(
+                [checker, "-c", script, checker] + [str(sf) for sf, _ in items],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
+            statuses = {}
+            for line in res.stdout.splitlines():
+                if "\t" in line:
+                    st, path_str = line.split("\t", 1)
+                    statuses[path_str] = st == "OK"
+            for sf, rel in items:
+                assert_true(
+                    statuses.get(str(sf), False),
+                    f"{rel}: passes {Path(checker).name} -n",
+                )
 
     ps_exe = shutil.which("powershell.exe") if IS_WINDOWS else None
-    for pf in [p for p in repo_files if p.suffix == ".ps1"]:
-        rel, raw_ps = to_slash(pf.relative_to(REPO_ROOT)), pf.read_bytes()
+    ps1_files = [p for p in repo_files if p.suffix == ".ps1"]
+    ps1_to_parse = []
+    for pf in ps1_files:
+        rel = to_slash(pf.relative_to(REPO_ROOT))
+        raw_ps = _read_cached_bytes(pf, raw_cache)
         assert_true(raw_ps.startswith(b"\xef\xbb\xbf"), f"{rel}: UTF-8 with BOM")
         assert_true(_is_crlf(raw_ps), f"{rel}: CRLF line endings")
         if ps_exe:
-            env = os.environ.copy()
-            env["DOTFILES_PS1_CHECK"] = str(pf)
-            cmd = "$t=$null;$e=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile($env:DOTFILES_PS1_CHECK,[ref]$t,[ref]$e);exit @($e).Count"
+            ps1_to_parse.append((pf, rel))
+    if ps1_to_parse and ps_exe:
+        env = os.environ.copy()
+        env["DOTFILES_PS1_FILES"] = json.dumps([str(pf) for pf, _ in ps1_to_parse])
+        cmd = (
+            "$files = ConvertFrom-Json $env:DOTFILES_PS1_FILES; "
+            "foreach ($f in $files) { "
+            "$t=$null;$e=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile($f,[ref]$t,[ref]$e); "
+            "Write-Output ((@($e).Count -eq 0).ToString() + \"`t\" + $f) }"
+        )
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        ps_statuses = {}
+        for line in res.stdout.splitlines():
+            if "\t" in line:
+                st, path_str = line.split("\t", 1)
+                ps_statuses[path_str] = st.strip().lower() == "true"
+        for pf, rel in ps1_to_parse:
             assert_true(
-                subprocess.run(
-                    [ps_exe, "-NoProfile", "-Command", cmd],
-                    capture_output=True,
-                    env=env,
-                ).returncode
-                == 0,
+                res.returncode == 0 and ps_statuses.get(str(pf), False),
                 f"{rel}: parses without errors",
             )
 
 
-def _validate_text_and_lua_files(repo_files: list, assert_true):
+def _validate_text_and_lua_files(
+    repo_files: list, assert_true, raw_cache: dict = None, printer=print
+):
     for nf in [
         p
         for p in repo_files
         if p.suffix in {".md", ".json", ".jsonc", ".lua", ".yml", ".yaml", ".toml"}
         or p.name in {".gitignore", ".gitattributes"}
     ]:
-        rel, raw_nf = to_slash(nf.relative_to(REPO_ROOT)), nf.read_bytes()
+        rel = to_slash(nf.relative_to(REPO_ROOT))
+        raw_nf = _read_cached_bytes(nf, raw_cache)
         valid_utf8_no_bom = not raw_nf.startswith(
             (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
         )
@@ -2574,7 +2650,14 @@ def _validate_text_and_lua_files(repo_files: list, assert_true):
     nvim_exe = shutil.which("nvim")
     luajit_exe = shutil.which("luajit")
     luac_exe = shutil.which("luac")
-    if lua_files:
+    nvim_dir = REPO_ROOT / "nvim"
+    stylua_cfg = nvim_dir / "stylua.toml"
+    stylua_exe = _find_stylua()
+
+    def _run_lua_syntax():
+        ev = []
+        if not lua_files:
+            return ev
         if nvim_exe:
             env = os.environ.copy()
             env["DOTFILES_LUA_FILES"] = json.dumps([str(p) for p in lua_files])
@@ -2589,7 +2672,7 @@ def _validate_text_and_lua_files(repo_files: list, assert_true):
                 capture_output=True,
                 env=env,
             )
-            assert_true(res.returncode == 0, "Lua files load cleanly (nvim loadfile)")
+            ev.append(("assert", res.returncode == 0, "Lua files load cleanly (nvim loadfile)"))
         elif luajit_exe:
             for lf in lua_files:
                 env = os.environ.copy()
@@ -2603,35 +2686,46 @@ def _validate_text_and_lua_files(repo_files: list, assert_true):
                     capture_output=True,
                     env=env,
                 )
-                assert_true(res.returncode == 0, f"{lua_rels[lf]}: Lua syntax is valid")
+                ev.append(("assert", res.returncode == 0, f"{lua_rels[lf]}: Lua syntax is valid"))
         elif luac_exe:
             for lf in lua_files:
                 res = subprocess.run([luac_exe, "-p", str(lf)], capture_output=True)
-                assert_true(res.returncode == 0, f"{lua_rels[lf]}: Lua syntax is valid")
+                ev.append(("assert", res.returncode == 0, f"{lua_rels[lf]}: Lua syntax is valid"))
         else:
-            print("[SKIP] Lua syntax check skipped (nvim/luajit/luac not in PATH)")
+            ev.append(("print", "[SKIP] Lua syntax check skipped (nvim/luajit/luac not in PATH)"))
+        return ev
 
-    nvim_dir = REPO_ROOT / "nvim"
-    stylua_cfg = nvim_dir / "stylua.toml"
-    stylua_exe = _find_stylua()
-    if stylua_exe and stylua_cfg.is_file() and nvim_dir.is_dir():
-        res = subprocess.run(
-            [stylua_exe, "--check", "--config-path", str(stylua_cfg), str(nvim_dir)],
-            capture_output=True,
-        )
-        assert_true(res.returncode == 0, "nvim Lua files pass stylua --check")
-    elif lua_files:
-        print("[SKIP] stylua --check skipped (stylua not in PATH)")
+    def _run_stylua():
+        if stylua_exe and stylua_cfg.is_file() and nvim_dir.is_dir():
+            res = subprocess.run(
+                [stylua_exe, "--check", "--config-path", str(stylua_cfg), str(nvim_dir)],
+                capture_output=True,
+            )
+            return [("assert", res.returncode == 0, "nvim Lua files pass stylua --check")]
+        if lua_files:
+            return [("print", "[SKIP] stylua --check skipped (stylua not in PATH)")]
+        return []
+
+    with ThreadPoolExecutor(max_workers=2) as lua_pool:
+        f_syn = lua_pool.submit(_run_lua_syntax)
+        f_sty = lua_pool.submit(_run_stylua)
+        for item in f_syn.result() + f_sty.result():
+            if item[0] == "assert":
+                assert_true(item[1], item[2])
+            else:
+                printer(item[1])
 
 
-def _validate_portability_and_secrets(repo_files: list, assert_true):
-    print("\n== Portability & secrets ==")
+def _validate_portability_and_secrets(
+    repo_files: list, assert_true, raw_cache: dict = None, printer=print
+):
+    printer("\n== Portability & secrets ==")
     portable = True
     secrets_clean = True
     for rf in repo_files:
         rel = to_slash(rf.relative_to(REPO_ROOT))
         try:
-            raw_rf = rf.read_bytes()
+            raw_rf = _read_cached_bytes(rf, raw_cache)
             if raw_rf.startswith((b"\xff\xfe", b"\xfe\xff")):
                 content = raw_rf.decode("utf-16")
             elif b"\x00" in raw_rf:
@@ -2652,8 +2746,8 @@ def _validate_portability_and_secrets(repo_files: list, assert_true):
     assert_true(secrets_clean, f"No leaked secrets/tokens in {len(repo_files)} files")
 
 
-def _validate_git_exec_modes(repo_files: list, setup_py: Path, assert_true):
-    print("\n== Git executable permissions ==")
+def _validate_git_exec_modes(repo_files: list, setup_py: Path, assert_true, printer=print):
+    printer("\n== Git executable permissions ==")
     exec_targets = {
         to_slash(p.relative_to(REPO_ROOT)) if is_subpath(p, REPO_ROOT) else to_slash(p)
         for p in _shell_files(repo_files)
@@ -2667,7 +2761,7 @@ def _validate_git_exec_modes(repo_files: list, setup_py: Path, assert_true):
         text=True,
     )
     if res is None:
-        print("[SKIP] Git mode check skipped")
+        printer("[SKIP] Git mode check skipped")
         return
     if res.returncode != 0:
         detail = (res.stderr or "").strip() or f"exit code {res.returncode}"
@@ -2683,7 +2777,7 @@ def _validate_git_exec_modes(repo_files: list, setup_py: Path, assert_true):
             modes[rel_path] = parts[0]
     for rel in target_list:
         if rel not in modes:
-            print(f"[SKIP] {rel}: not tracked by git (mode check skipped)")
+            printer(f"[SKIP] {rel}: not tracked by git (mode check skipped)")
             continue
         assert_true(modes[rel] == "100755", f"{rel}: git mode is 100755")
 
@@ -2692,11 +2786,40 @@ def _validate_encodings_and_git(repo_files: list, assert_true):
     print("\n== Scripts & encodings ==")
     setup_py = REPO_ROOT / "setup.py"
     assert_true(setup_py.is_file(), "setup.py exists")
-    _validate_python_files(repo_files, setup_py, assert_true)
-    _validate_shell_and_ps1(repo_files, assert_true)
-    _validate_text_and_lua_files(repo_files, assert_true)
-    _validate_portability_and_secrets(repo_files, assert_true)
-    _validate_git_exec_modes(repo_files, setup_py, assert_true)
+    raw_cache = {}
+    for rf in repo_files:
+        try:
+            _read_cached_bytes(rf, raw_cache)
+        except OSError:
+            pass
+
+    def _run_buffered(fn):
+        events = []
+
+        def _buf_assert(cond: bool, msg: str):
+            events.append(("assert", cond, msg))
+
+        def _buf_print(msg: str):
+            events.append(("print", msg))
+
+        fn(_buf_assert, _buf_print)
+        return events
+
+    stages = [
+        lambda a, _p: _validate_python_files(repo_files, setup_py, a, raw_cache=raw_cache),
+        lambda a, _p: _validate_shell_and_ps1(repo_files, a, raw_cache=raw_cache),
+        lambda a, p: _validate_text_and_lua_files(repo_files, a, raw_cache=raw_cache, printer=p),
+        lambda a, p: _validate_portability_and_secrets(repo_files, a, raw_cache=raw_cache, printer=p),
+        lambda a, p: _validate_git_exec_modes(repo_files, setup_py, a, printer=p),
+    ]
+    with ThreadPoolExecutor(max_workers=len(stages)) as pool:
+        futures = [pool.submit(_run_buffered, st) for st in stages]
+        for fut in futures:
+            for ev in fut.result():
+                if ev[0] == "assert":
+                    assert_true(ev[1], ev[2])
+                else:
+                    print(ev[1])
 
 
 def run_validate(skip_global: bool) -> int:
