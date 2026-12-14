@@ -58,9 +58,6 @@ local function options(ev, expandtab)
   if vim.bo[buf].buftype ~= "" then
     return
   end
-  if expandtab == nil then
-    expandtab = true
-  end
 
   vim.opt_local.formatoptions:remove({ "c", "r", "o" })
   vim.opt_local.spell = false
@@ -72,19 +69,19 @@ local function options(ev, expandtab)
   vim.opt_local.expandtab = expandtab
 end
 
+local tab_filetypes = {
+  gdscript = true,
+  make = true,
+  go = true,
+  gitconfig = true,
+}
+
 local opt_group = vim.api.nvim_create_augroup("user_options", { clear = true })
 vim.api.nvim_create_autocmd("FileType", {
   group = opt_group,
   pattern = "*",
   callback = function(ev)
-    options(ev)
-  end,
-})
-vim.api.nvim_create_autocmd("FileType", {
-  group = opt_group,
-  pattern = { "gdscript", "make", "go", "gitconfig" },
-  callback = function(ev)
-    options(ev, false)
+    options(ev, not tab_filetypes[ev.match])
   end,
 })
 --   disable LazyVim's wrap_spell autocmd so spell stays off on text/markdown

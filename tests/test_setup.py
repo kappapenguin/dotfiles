@@ -2230,6 +2230,46 @@ class McpSyncErrorPropagationTests(_TempWorkspaceMixin, unittest.TestCase):
                 self.assertEqual(captured[0][2], alias_link)
                 mock_chmod.assert_called_once_with(bak, 0o600)
 
+    def test_nvim_init_enforces_buffer_local_formatoptions_and_indent(self):
+        nvim_exe = shutil.which("nvim")
+        if not nvim_exe:
+            self.skipTest("nvim not found in PATH")
+        init_lua = REPO_ROOT / "nvim" / "init.lua"
+        lua_check = (
+            "local cases = { "
+            "{ ft = 'lua', et = true }, "
+            "{ ft = 'python', et = true }, "
+            "{ ft = 'go', et = false }, "
+            "}; "
+            "for _, c in ipairs(cases) do "
+            "vim.cmd('enew'); "
+            "vim.bo.filetype = c.ft; "
+            "assert(not vim.bo.formatoptions:find('[cro]'), c.ft .. ' formatoptions=' .. vim.bo.formatoptions); "
+            "assert(vim.bo.expandtab == c.et, c.ft .. ' expandtab=' .. tostring(vim.bo.expandtab)); "
+            "assert(vim.bo.tabstop == 2 and vim.bo.shiftwidth == 2, c.ft .. ' indent mismatch'); "
+            "end"
+        )
+        res = subprocess.run(
+            [
+                nvim_exe,
+                "--headless",
+                "-u",
+                str(init_lua),
+                "+lua " + lua_check,
+                "+qa!",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"headless nvim FileType check failed:\nstdout={res.stdout}\nstderr={res.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
