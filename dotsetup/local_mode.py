@@ -40,7 +40,7 @@ class _MemoryStatusEx(ctypes.Structure):
 def _load_local_manifest(repo_root: Path = None) -> dict:
     root = repo_root or _REPO_ROOT
     path = root / "dotagents" / ".agents" / "models.local.json"
-    obj = json.loads(path.read_text(encoding="utf-8"))
+    obj = json.loads(path.read_text(encoding="utf-8-sig"))
     errs = _validate_local_models_schema(obj, "dotagents/.agents/models.local.json")
     if errs:
         raise ValueError("; ".join(errs))
@@ -56,7 +56,11 @@ def _engine_kind(manifest: dict) -> str:
 
 
 def _http_json(url: str, payload: dict = None, timeout: int = 30) -> dict:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    data = (
+        None
+        if payload is None
+        else json.dumps(payload, allow_nan=False).encode("utf-8")
+    )
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -248,7 +252,9 @@ def sync_basalt_config(manifest: dict, cfg_path: Path = None) -> tuple:
     if cfg_path.is_file():
         cfg_path.with_suffix(".json.bak").write_bytes(cfg_path.read_bytes())
     tmp = cfg_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(desired, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(
+        json.dumps(desired, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
     tmp.replace(cfg_path)
     return True, cfg_path
 
@@ -433,8 +439,8 @@ def _ensure_basalt_server(
         try:
             _http_json(f"{host}/v1/load", payload={"model": wire_id}, timeout=30)
             return _wait_basalt_loaded(host, timeout_s)
-        except (urllib.error.URLError, OSError, ValueError):
-            pass
+        except Exception as exc:
+            return False, f"failed to load Basalt model via {host}/v1/load: {exc}"
     exe, cfg = _resolve_basalt_paths()
     if not exe or not exe.is_file():
         return (
@@ -446,7 +452,10 @@ def _ensure_basalt_server(
     popen_kw = _detached_kwargs(_basalt_env())
     if cfg.parent.is_dir():
         popen_kw["cwd"] = str(cfg.parent)
-    proc = subprocess.Popen([str(exe), "serve", "--config", str(cfg)], **popen_kw)
+    try:
+        proc = subprocess.Popen([str(exe), "serve", "--config", str(cfg)], **popen_kw)
+    except OSError as exc:
+        return False, f"failed to start Basalt server: {exc}"
     if isinstance(lifecycle, dict):
         lifecycle.update({"owned": True, "engine": "basalt", "proc": proc})
     return _wait_basalt_loaded(host, timeout_s, proc=proc)
@@ -466,7 +475,10 @@ def _ensure_ollama_server(manifest: dict, timeout_s: float = 10.0) -> tuple:
     exe = shutil.which("ollama")
     if not exe:
         return False, "ollama executable not found in PATH"
-    subprocess.Popen([exe, "serve"], **_detached_kwargs(build_ollama_env(manifest)))
+    try:
+        subprocess.Popen([exe, "serve"], **_detached_kwargs(build_ollama_env(manifest)))
+    except OSError as exc:
+        return False, f"failed to start Ollama server: {exc}"
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
@@ -967,7 +979,7 @@ def _bench_sse_chat(
         payload["reasoning_effort"] = effort
     req = urllib.request.Request(
         f"{host}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
+        data=json.dumps(payload, allow_nan=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
     t0 = time.perf_counter()
@@ -1162,28 +1174,37 @@ def _stop_local_servers(manifest: dict) -> int:
     strata_exe = shutil.which("strata")
     if strata_exe:
         profile = str(rt.get("strata_profile") or "qwen4-local")
-        subprocess.run(
-            [strata_exe, "runtime", "stop", "--profile", profile],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        )
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "basalt.exe"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-        )
-    else:
-        pkill = shutil.which("pkill")
-        if pkill:
+        try:
             subprocess.run(
-                [pkill, "-f", "basalt serve"],
+                [strata_exe, "runtime", "stop", "--profile", profile],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "basalt.exe"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=10,
             )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        pkill = shutil.which("pkill")
+        if pkill:
+            try:
+                subprocess.run(
+                    [pkill, "-f", "basalt serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     print(f"[OK] Stopped local inference servers (unloaded ollama={unloaded})")
     return 0
 

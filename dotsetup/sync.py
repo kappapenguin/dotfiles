@@ -139,7 +139,7 @@ def sync_json_object(
         return row
 
     try:
-        text = json.dumps(desired, indent=2, ensure_ascii=False) + "\n"
+        text = json.dumps(desired, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     except Exception as exc:
         return _row(component, path, "[ERROR]", f"Failed to write JSON: {exc}")
     return _write_managed_file(

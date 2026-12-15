@@ -238,7 +238,7 @@ _LOCAL_COMMANDS = {
         "description": "Run 100% local autonomous improvement loop until ZERO_REMAINING_ISSUES",
         "template": (
             "`local-autonomous-dev` スキルとオーケストレーター規約に従い、以下の課題に対して"
-            "計画→`local-coder`実装→検証(`./setup --validate` / `./setup --test`)→`local-reviewer`敵対的差分監査→修正の自律ループを実行し、"
+            "計画→`local-coder`実装・単一検証(`./setup --validate && ./setup --test`)→`local-reviewer`9軸差分監査→修正の自律ループを実行し、"
             "`ZERO_REMAINING_ISSUES` 収束まで完走せよ（最大5ラウンド・2回連続同一失敗時は停止）。課題: $ARGUMENTS"
         ),
     },
@@ -276,6 +276,10 @@ def _ensure_local_provider(
     return prov["models"]
 
 
+def _safe_limit_int(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str):
     entry.setdefault("name", label)
     entry["tool_call"] = True
@@ -288,13 +292,22 @@ def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str)
         )
         compat.setdefault("reasoningField", "reasoning_content")
         entry["compatibility"] = compat
-    if cfg.get("reasoning_effort"):
+    if (
+        cfg.get("reasoning_effort")
+        or cfg.get("temperature") is not None
+        or cfg.get("top_p") is not None
+    ):
         mopts = (
             copy.deepcopy(entry.get("options"))
             if isinstance(entry.get("options"), dict)
             else {}
         )
-        mopts["reasoningEffort"] = cfg["reasoning_effort"]
+        if cfg.get("reasoning_effort"):
+            mopts.setdefault("reasoningEffort", cfg["reasoning_effort"])
+        if cfg.get("temperature") is not None:
+            mopts.setdefault("temperature", cfg["temperature"])
+        if cfg.get("top_p") is not None:
+            mopts.setdefault("topP", cfg["top_p"])
         entry["options"] = mopts
     limit = (
         copy.deepcopy(entry.get("limit"))
@@ -302,9 +315,13 @@ def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str)
         else {}
     )
     if cfg.get("num_ctx"):
-        limit["context"] = int(cfg["num_ctx"])
+        limit["context"] = max(
+            _safe_limit_int(limit.get("context")), int(cfg["num_ctx"])
+        )
     if cfg.get("num_predict"):
-        limit["output"] = int(cfg["num_predict"])
+        limit["output"] = max(
+            _safe_limit_int(limit.get("output")), int(cfg["num_predict"])
+        )
     if limit:
         entry["limit"] = limit
 
@@ -346,6 +363,8 @@ def _agent_runtime_overrides(slot_cfg: dict) -> dict:
     if isinstance(slot_cfg, dict):
         if slot_cfg.get("temperature") is not None:
             extra["temperature"] = slot_cfg["temperature"]
+        if slot_cfg.get("top_p") is not None:
+            extra["top_p"] = slot_cfg["top_p"]
         if slot_cfg.get("reasoning_effort"):
             extra["options"] = {"reasoningEffort": slot_cfg["reasoning_effort"]}
     return extra
@@ -412,11 +431,21 @@ def _build_local_opencode_config(
     desired_instructions: list,
 ) -> dict:
     root_model = str((local_models.get("orchestrator") or {}).get("model") or "")
+    title_model = str((local_models.get("title") or {}).get("model") or root_model)
     rt = local_models.get("runtime") or {}
     base_providers = (
         base_oc.get("provider") if isinstance(base_oc.get("provider"), dict) else {}
     )
     providers = _ensure_local_providers(base_providers, local_models)
+    compaction = copy.deepcopy(
+        rt.get("compaction")
+        or {
+            "auto": True,
+            "background": False,
+            "buffer": "15%",
+            "keep": {"tokens": 12288},
+        }
+    )
     out = {
         "$schema": "https://opencode.ai/config.json",
         "autoupdate": False,
@@ -424,8 +453,9 @@ def _build_local_opencode_config(
         "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],
         "default_agent": "local-orchestrator",
         "model": root_model,
-        "small_model": root_model,
+        "small_model": title_model,
         "formatter": True,
+        "compaction": compaction,
         "tool_output": copy.deepcopy(
             rt.get("tool_output") or {"max_lines": 250, "max_bytes": 16384}
         ),
@@ -438,8 +468,17 @@ def _build_local_opencode_config(
         out["shell"] = base_oc["shell"]
     base_mcp = base_oc.get("mcp")
     if isinstance(base_mcp, dict) and base_mcp:
-        out["mcp"] = _disabled_mcp_entries(base_mcp)
+        out["mcp"] = _local_mcp_entries(base_mcp, rt.get("mcp_servers"))
     return out
+
+
+def _local_mcp_entries(base_mcp: dict, enabled_names) -> dict:
+    entries = _disabled_mcp_entries(base_mcp)
+    names = enabled_names if isinstance(enabled_names, list) else []
+    for name in names:
+        if isinstance(name, str) and name in entries:
+            entries[name]["enabled"] = True
+    return entries
 
 
 def _disabled_mcp_entries(base_mcp: dict) -> dict:

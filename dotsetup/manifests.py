@@ -2,6 +2,7 @@
 
 import copy
 import json
+import math
 import os
 import re
 import urllib.parse
@@ -259,7 +260,11 @@ def _is_pos_int(value) -> bool:
 
 
 def _validate_local_slot_field(item, kind: str, label: str, slot: str, key: str) -> str:
-    is_num = not isinstance(item, bool) and isinstance(item, (int, float))
+    is_num = (
+        not isinstance(item, bool)
+        and isinstance(item, (int, float))
+        and (isinstance(item, int) or math.isfinite(item))
+    )
     if kind == "str" and (not isinstance(item, str) or not item.strip()):
         return f"{label} '{slot}.{key}' must be a non-empty string"
     if kind == "pos_int" and not _is_pos_int(item):
@@ -385,6 +390,7 @@ def _validate_local_basalt_subobject(obj: dict, label: str) -> list:
         if (
             isinstance(val, bool)
             or not isinstance(val, (int, float))
+            or (not isinstance(val, int) and not math.isfinite(val))
             or val < lo
             or val > hi
         ):
@@ -479,6 +485,7 @@ def _validate_local_runtime(rt, label: str) -> list:
         "idle_unload_sec",
         "auto_stop_on_exit",
         "vision",
+        "mcp_servers",
         "compaction",
         "basalt",
         "tool_output",
@@ -514,6 +521,14 @@ def _validate_local_runtime(rt, label: str) -> list:
             errs.append(f"{label} 'runtime.idle_unload_sec' must be an integer >= 0")
     if "auto_stop_on_exit" in rt and not isinstance(rt["auto_stop_on_exit"], bool):
         errs.append(f"{label} 'runtime.auto_stop_on_exit' must be a boolean")
+    if "mcp_servers" in rt:
+        servers = rt["mcp_servers"]
+        if not isinstance(servers, list) or any(
+            not isinstance(s, str) or not s.strip() for s in servers
+        ):
+            errs.append(
+                f"{label} 'runtime.mcp_servers' must be a list of non-empty strings"
+            )
     for key in _LOCAL_RUNTIME_INT_FIELDS:
         if key in rt and not _is_pos_int(rt[key]):
             errs.append(f"{label} 'runtime.{key}' must be a positive integer")

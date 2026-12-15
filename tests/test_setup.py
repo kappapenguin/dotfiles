@@ -1852,7 +1852,14 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_repo_mcp_manifest_loads_and_validates(self):
         mcp, err = SETUP.load_dotagents_mcp(REPO_ROOT / "dotagents")
         self.assertEqual("", err)
-        self.assertIn("chrome-devtools", mcp)
+        for name in (
+            "chrome-devtools",
+            "geminiapp_bridge",
+            "codebase-memory-mcp",
+        ):
+            self.assertIn(name, mcp)
+        self.assertNotIn("context7", mcp)
+        self.assertNotIn("serena", mcp)
 
     def test_mcp_manifest_rejects_non_object_and_malformed_servers(self):
         root, _home = self._workspace()
@@ -3063,6 +3070,43 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(False, cfg["compaction"]["background"])
         self.assertNotIn("opencode-go", cfg["provider"])
 
+    def test_local_opencode_enables_only_allowlisted_mcp_servers(self):
+        dot_root = REPO_ROOT / "dotagents"
+        local_models, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        prompts, perr = SETUP.load_dotagents_local_prompts(dot_root)
+        self.assertEqual("", perr)
+        base_oc = {
+            "mcp": {
+                "chrome-devtools": {"type": "local", "command": ["x"]},
+                "geminiapp_bridge": {"type": "local", "command": ["y"]},
+                "context7": {"type": "remote", "url": "https://mcp.context7.com/mcp"},
+                "serena": {"type": "local", "command": ["uvx", "serena"]},
+                "codebase-memory-mcp": {
+                    "type": "local",
+                    "command": ["npx", "codebase-memory-mcp"],
+                },
+            }
+        }
+        cfg = SETUP._build_local_opencode_config(
+            base_oc, local_models, prompts, ["rules/a.md"]
+        )
+        self.assertIs(True, cfg["mcp"]["codebase-memory-mcp"]["enabled"])
+        for name in ("chrome-devtools", "geminiapp_bridge", "context7", "serena"):
+            self.assertIs(False, cfg["mcp"][name]["enabled"])
+
+    def test_local_schema_rejects_non_string_mcp_servers(self):
+        dot_root = REPO_ROOT / "dotagents"
+        obj, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        bad = json.loads(json.dumps(obj))
+        bad["runtime"]["mcp_servers"] = ["serena", ""]
+        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        self.assertTrue(any("mcp_servers" in e for e in errs), errs)
+        bad["runtime"]["mcp_servers"] = "serena"
+        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        self.assertTrue(any("mcp_servers" in e for e in errs), errs)
+
     def test_build_local_opencode_config_isolates_agents_and_commands(self):
         cfg = self._build_repo_local_config()
         self.assertEqual(
@@ -3714,6 +3758,161 @@ class Wave7RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
                     checks,
                 )
                 self.assertFalse(all(ok for ok, _ in checks))
+
+
+class Wave8RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _local_models(self):
+        obj, err = SETUP.load_dotagents_local_models(REPO_ROOT / "dotagents")
+        self.assertEqual("", err)
+        return json.loads(json.dumps(obj))
+
+    def test_load_local_manifest_accepts_utf8_bom(self):
+        root = self.make_temp_dir()
+        dst = root / "dotagents" / ".agents" / "models.local.json"
+        dst.parent.mkdir(parents=True)
+        src = REPO_ROOT / "dotagents" / ".agents" / "models.local.json"
+        dst.write_bytes(b"\xef\xbb\xbf" + src.read_bytes())
+        manifest = SETUP.local_mode._load_local_manifest(root)
+        self.assertEqual("basalt", manifest["runtime"]["engine"])
+
+    def test_local_schema_rejects_non_finite_numbers(self):
+        for key in ("temperature", "top_p", "min_p"):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                obj = self._local_models()
+                obj["worker"][key] = bad
+                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                self.assertTrue(any(f"worker.{key}" in e for e in errs), errs)
+        for key in ("thinking_temperature", "prefill_cpu_share"):
+            for bad in (float("nan"), float("inf")):
+                obj = self._local_models()
+                obj["runtime"]["basalt"][key] = bad
+                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                self.assertTrue(any(key in e for e in errs), errs)
+        with self.assertRaises(ValueError):
+            SETUP.local_mode._http_json("http://127.0.0.1:9/x", {"value": float("nan")})
+
+    def test_basalt_v1_load_failure_does_not_fall_through_to_popen(self):
+        manifest = {
+            "runtime": {
+                "engine": "basalt",
+                "api_host": "http://127.0.0.1:8080",
+            },
+            "worker": {"base_model": "qwen4-35b-a3b"},
+        }
+        with (
+            mock.patch.object(
+                SETUP.local_mode,
+                "_is_basalt_loaded",
+                return_value=(False, {"loaded": False}),
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_evict_conflicting_vram", return_value=[]
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_check_cold_memory_budget", return_value=(True, "")
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_http_json", side_effect=OSError("load down")
+            ),
+            mock.patch.object(SETUP.local_mode.subprocess, "Popen") as mock_popen,
+        ):
+            ok, err = SETUP.local_mode._ensure_basalt_server(manifest)
+        self.assertFalse(ok)
+        self.assertIn("failed to load Basalt model", err)
+        self.assertIn("/v1/load", err)
+        mock_popen.assert_not_called()
+
+    def test_popen_oserror_is_reported_for_basalt_and_ollama(self):
+        tmp = self.make_temp_dir()
+        exe = tmp / "basalt"
+        cfg = tmp / "basalt_config.json"
+        exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        cfg.write_text("{}\n", encoding="utf-8")
+        manifest = {
+            "runtime": {
+                "engine": "basalt",
+                "api_host": "http://127.0.0.1:8080",
+                "ollama_host": "http://127.0.0.1:11434",
+            }
+        }
+        with (
+            mock.patch.object(
+                SETUP.local_mode,
+                "_is_basalt_loaded",
+                return_value=(False, None),
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_evict_conflicting_vram", return_value=[]
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_resolve_basalt_paths", return_value=(exe, cfg)
+            ),
+            mock.patch.object(SETUP.local_mode, "_basalt_env", return_value={}),
+            mock.patch.object(
+                SETUP.local_mode.subprocess,
+                "Popen",
+                side_effect=OSError("spawn failed"),
+            ),
+        ):
+            ok, err = SETUP.local_mode._ensure_basalt_server(
+                manifest, skip_preflight=True
+            )
+        self.assertFalse(ok)
+        self.assertIn("failed to start Basalt server", err)
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_http_json", side_effect=OSError("down")
+            ),
+            mock.patch.object(SETUP.shutil, "which", return_value="ollama"),
+            mock.patch.object(
+                SETUP.local_mode.subprocess,
+                "Popen",
+                side_effect=OSError("spawn failed"),
+            ),
+        ):
+            ok, err = SETUP.local_mode._ensure_ollama_server(manifest)
+        self.assertFalse(ok)
+        self.assertIn("failed to start Ollama server", err)
+
+    def test_stop_local_servers_continues_after_command_failure(self):
+        manifest = {"runtime": {"engine": "basalt", "strata_profile": "qwen4-local"}}
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_evict_conflicting_vram", return_value=[]
+            ),
+            mock.patch.object(SETUP.shutil, "which", return_value="strata"),
+            mock.patch.object(SETUP.local_mode.sys, "platform", "win32"),
+            mock.patch.object(
+                SETUP.local_mode.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.TimeoutExpired("strata", 30),
+                    OSError("taskkill failed"),
+                ],
+            ) as mock_run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc = SETUP.local_mode._stop_local_servers(manifest)
+        self.assertEqual(0, rc)
+        self.assertEqual(2, mock_run.call_count)
+
+    def test_malformed_user_limit_values_are_ignored(self):
+        cfg = {"num_ctx": 131072, "num_predict": 2048}
+        for bad in ("abc", [1], {"x": 1}, True, None, 3.5):
+            with self.subTest(bad=bad):
+                entry = {"limit": {"context": bad, "output": bad}}
+                SETUP._configure_local_model_entry(entry, cfg, "basalt", "label")
+                self.assertEqual(131072, entry["limit"]["context"])
+                self.assertEqual(2048, entry["limit"]["output"])
+        entry = {"limit": {"context": 200000, "output": 4096}}
+        SETUP._configure_local_model_entry(entry, cfg, "basalt", "label")
+        self.assertEqual(200000, entry["limit"]["context"])
+        self.assertEqual(4096, entry["limit"]["output"])
+        for bad_limit in ("bad", [1], 5):
+            entry = {"limit": bad_limit}
+            SETUP._configure_local_model_entry(entry, cfg, "basalt", "label")
+            self.assertEqual(131072, entry["limit"]["context"])
+            self.assertEqual(2048, entry["limit"]["output"])
 
 
 if __name__ == "__main__":
