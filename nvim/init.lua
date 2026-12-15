@@ -44,7 +44,7 @@ end, { range = true })
 if (vim.env.SSH_CONNECTION or "") == "" and (vim.env.SSH_TTY or "") == "" then
   vim.opt.clipboard = "unnamedplus"
 end
-vim.opt.formatoptions:remove({ "c", "r", "o" })
+-- Buffer-local formatoptions are set per FileType below; keep global defaults minimal.
 vim.opt.spell = false
 vim.opt.wrap = true
 vim.opt.breakindent = true

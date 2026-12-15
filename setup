@@ -3,7 +3,7 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 SETUP_PY="$SCRIPT_DIR/setup.py"
-PY_CHECK='import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'
+PY_CHECK='import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'
 
 has_py() {
   cmd="$1"
@@ -17,18 +17,18 @@ case "$(uname -s)" in
       SETUP_PY="$(cygpath -w "$SETUP_PY")"
     fi
     # Require native Windows Python: skip MSYS2/Cygwin builds (sys.platform != win32).
-    PY_CHECK='import sys; sys.exit(0 if sys.platform == "win32" and sys.version_info >= (3, 8) else 1)'
+    PY_CHECK='import sys; sys.exit(0 if sys.platform == "win32" and sys.version_info >= (3, 12) else 1)'
     has_py py -3 && exec py -3 "$SETUP_PY" ${1+"$@"}
     has_py python && exec python "$SETUP_PY" ${1+"$@"}
     has_py python3 && exec python3 "$SETUP_PY" ${1+"$@"}
-    printf 'Python 3.8+ not found. Install via: winget install -e --id Python.Python.3.13\n' >&2
+    printf 'Python 3.12+ not found. Install via: winget install -e --id Python.Python.3.15\n' >&2
     exit 1
     ;;
   *)
     for cand in python3 python; do
       has_py "$cand" && exec "$cand" "$SETUP_PY" ${1+"$@"}
     done
-    printf 'Python 3.8+ not found. Please install python3.\n' >&2
+    printf 'Python 3.12+ not found. Please install python3.\n' >&2
     exit 1
     ;;
 esac

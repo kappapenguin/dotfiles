@@ -1,10 +1,20 @@
 ---
 name: adversarial-audit
-description: Multi-round audit + refactor loop (speed, power, bugs, security, memory, storage, code quality) until zero issues remain. Don't use for routine reviews.
+description: Multi-round audit + refactor loop across all 9 quality/ops axes until zero issues remain. Don't use for routine reviews.
 ---
 
-1. **Freeze & Full-Coverage Sharded Dual Audit**: freeze the passing tree (recording `<audited_sha>`) and run two independent read-only audits across all 7 axes (speed, power, bugs, security, memory, storage, code quality/refactoring) requiring file/line proof. Shard local audits into parallel bounded slices (`<=8` files or `<=3,000` lines per child) covering 100% of in-scope production code (never skip surfaces bundled for `remote-audit`; include unbundled test/helper surfaces in local shards).
-2. **Contract-First Parallel Refactor & Tiered Verify**: freeze cross-file contracts (schemas, signatures, sync/file manifests) up front, group edits into parallel disjoint-file batches without duplicating logic, and run fast scoped checks (syntax, encoding, targeted tests) per batch. Fix trivial findings directly, shard/parallelize slow test runners (`>60s`), and run one wave-level `review` diff check plus one full validation/test suite at wave completion.
+1. **Freeze & Full-Coverage Sharded Dual Audit**: freeze the passing tree (`<audited_sha>`) and run independent read-only audits requiring `file:line` proof across all **9 evaluation axes**:
+   - **Decomposition**: split monoliths behind compatible facades; decompose functions `>=60-80L` cleanly.
+   - **Deduplication**: unify sibling/twin logic (`.sh`/`.ps1`, producer/consumer, API/MCP/CLI, shared helpers).
+   - **Dead Code & Complexity**: remove unreachable/unused paths and flatten deep control flow.
+   - **Speed & Latency**: eliminate N+1 queries/subprocesses, lock contention, sync loop I/O, and missing indexes.
+   - **Power & Wakeups**: backoff idle polling, pause hidden UI timers, cut redundant timer/healthcheck churn.
+   - **Bugs & Edge Cases**: fix race/TOCTOU, pipe/SIGPIPE, null/bool coercion, truncation, and partial-failure paths.
+   - **Security & Secrets**: enforce least-privilege roles/CORS/CSRF/headers, safe path/tar/argv bounds, zero secret exposure.
+   - **Memory & Storage**: bound caches/queues/buffers/log rotation, precompile runtime artifacts, vacuum DB growth.
+   - **Latest Stable**: align runtimes/containers/CI actions/libraries to current stable releases, dropping unrequested legacy shims.
+   Shard local scans (`<=8` files or `<=3,000` lines/child) with identical frozen-contract prefixes for KV-cache efficiency.
+2. **Contract-First Parallel Refactor & Tiered Verify**: freeze cross-file contracts up front, dispatch disjoint worker batches, run fast scoped checks (`-q`) per batch, and run one full validation suite per wave.
 3. **Strict Pass Token**: emit `ZERO_REMAINING_ISSUES` only when zero reproducible defects or high-impact improvements remain.
-4. **Pre-Freeze Regression Sweep & Live Proof**: before freezing Round 2+, sweep sibling OS/lifecycle paths, bidirectional transitions, and every newly edited branch for: twin-surface parity (`.sh`/`.ps1`, producer/consumer, API/MCP/CLI, `git`/fallback, `sync`/`validate`, IPv4/IPv6), strict type/empty/EOF/wraparound coercion (no `bool`-as-`int`, `bool("false")`, whitespace-as-key, or fail-open empty hash/wildcard), validate-all-before-mutate preservation on partial/re-run/dry-run/error paths, bounded timeouts/buffers/KDF/SQL projections with secret/auth guards on every endpoint, and non-starvation across idle/continuous-wake/mixed-mode queues. When runtime hosts are in scope, deploy and re-measure live telemetry before re-auditing.
-5. **Diff-First Converge**: on Round 2+, audit diff-first against `<audited_sha>` (plus touched callers/modules and test summary, expanding to full-surface scan only where scope grew); repeat fresh dual audits on the unmodified tree until both return `ZERO_REMAINING_ISSUES`.
+4. **Pre-Freeze Regression Sweep & Live Proof**: sweep twin parity, strict type/empty/EOF coercion, validate-all-before-mutate, bounded buffers/KDF, and non-starvation; re-measure live host telemetry when in scope.
+5. **Diff-First Converge**: on Round 2+, audit diff-first against `<audited_sha>` until fresh dual audits return `ZERO_REMAINING_ISSUES`.

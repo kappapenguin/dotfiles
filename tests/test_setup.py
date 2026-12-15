@@ -1,4 +1,4 @@
-"""Unit tests for the single-file setup.py CLI (Python 3.8+, stdlib only)."""
+"""Unit tests for the setup.py facade / dotsetup package CLI (Python 3.12+, stdlib only)."""
 
 import ast
 import contextlib
@@ -640,6 +640,22 @@ class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
                 {"modules": ["nvim"]}, json.loads(sf.read_text(encoding="utf-8"))
             )
 
+    def test_write_saved_state_preserves_unknown_keys_and_warns(self):
+        sf = self.make_temp_dir() / "state.json"
+        sf.write_text(
+            json.dumps({"modules": ["nvim"], "custom": "keep", "skip_claude": True}),
+            encoding="utf-8",
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(SETUP, "STATE_FILE", sf):
+            with contextlib.redirect_stderr(stderr):
+                SETUP.write_saved_state(["nvim"], False, True)
+        self.assertEqual(
+            {"modules": ["nvim"], "custom": "keep", "skip_hook": True},
+            json.loads(sf.read_text(encoding="utf-8")),
+        )
+        self.assertEqual(1, stderr.getvalue().count("custom"))
+
     def _run_main(self, argv, initial_state, fail_mods=()):
         root = self.make_temp_dir()
         mods = [
@@ -1273,7 +1289,7 @@ class GeminiInstructionsTests(_TempWorkspaceMixin, unittest.TestCase):
 
 
 class BackupRotationTests(_TempWorkspaceMixin, unittest.TestCase):
-    def test_sync_text_file_without_backup_removes_stale_backups(self):
+    def test_sync_text_file_without_backup_preserves_existing_backups(self):
         root = self.make_temp_dir()
         target = root / "config.txt"
         target.write_text("old\n", encoding="utf-8")
@@ -1282,12 +1298,11 @@ class BackupRotationTests(_TempWorkspaceMixin, unittest.TestCase):
         row = SETUP.sync_text_file("Demo", target, "new\n", False, backup=False)
         self.assertEqual("[UPDATED]", row[2])
         self.assertEqual("new\n", target.read_text(encoding="utf-8"))
-        self.assertEqual([], list(root.glob("config.txt.bak.*")))
+        self.assertEqual([stale], list(root.glob("config.txt.bak.*")))
 
-        stale.write_text("stale\n", encoding="utf-8")
         row = SETUP.sync_text_file("Demo", target, "new\n", False, backup=False)
         self.assertEqual("[OK]", row[2])
-        self.assertEqual([], list(root.glob("config.txt.bak.*")))
+        self.assertEqual([stale], list(root.glob("config.txt.bak.*")))
 
     def test_prune_old_backups_keeps_newest_five(self):
         root = self.make_temp_dir()
@@ -1319,8 +1334,22 @@ class BackupRotationTests(_TempWorkspaceMixin, unittest.TestCase):
         missing = types.SimpleNamespace(
             name="gone.bak", stat=mock.Mock(side_effect=OSError("missing"))
         )
-        self.assertEqual((5.0, "good.bak"), SETUP._backup_sort_key(good))
-        self.assertEqual((0.0, "gone.bak"), SETUP._backup_sort_key(missing))
+        self.assertEqual((5.0, 0, "good.bak"), SETUP._backup_sort_key(good))
+        self.assertEqual((0.0, 0, "gone.bak"), SETUP._backup_sort_key(missing))
+
+    def test_backup_sort_key_orders_numeric_suffixes(self):
+        def key_for(name):
+            path = types.SimpleNamespace(
+                name=name, stat=lambda: types.SimpleNamespace(st_mtime=5.0)
+            )
+            return SETUP._backup_sort_key(path)
+
+        self.assertGreater(
+            key_for("x.bak.20200101-000000-10"), key_for("x.bak.20200101-000000-2")
+        )
+        self.assertGreater(
+            key_for("x.bak.20200101-000000-1"), key_for("x.bak.20200101-000000")
+        )
 
 
 class BackupAndWorktreeTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -2225,10 +2254,10 @@ class PythonAstHygieneTests(_TempWorkspaceMixin, unittest.TestCase):
         failures = self._hygiene("def _unused():\n    return 1\n", subdir="tests")
         self.assertFalse(any("private helper" in m for m in failures), failures)
 
-    def test_python_310_match_syntax_is_rejected(self):
+    def test_invalid_python_syntax_is_rejected(self):
         root = self.make_temp_dir()
-        modern = root / "modern.py"
-        modern.write_text("match value:\n    case 1:\n        pass\n", encoding="utf-8")
+        broken = root / "broken.py"
+        broken.write_bytes(b"def broken(:\n    pass\n")
         failures = []
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
@@ -2238,35 +2267,19 @@ class PythonAstHygieneTests(_TempWorkspaceMixin, unittest.TestCase):
             )
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             SETUP._validate_encodings_and_git(
-                [modern], lambda cond, msg: failures.append(msg) if not cond else None
+                [broken], lambda cond, msg: failures.append(msg) if not cond else None
             )
         self.assertTrue(
-            any("modern.py: syntax/encoding error" in m for m in failures), failures
+            any("broken.py: syntax/encoding error" in m for m in failures), failures
         )
 
-    def test_parenthesized_with_is_rejected(self):
-        src = (
-            "import contextlib\n\nwith (\n    contextlib.nullcontext(),\n):\n    pass\n"
-        )
-        root = self.make_temp_dir()
-        target = root / "paren.py"
-        target.write_text(src, encoding="utf-8")
-        failures = []
-        SETUP._check_python_ast_hygiene(
-            target,
-            ast.parse(src),
-            lambda cond, msg: failures.append(msg) if not cond else None,
-            source_text=src,
-        )
-        self.assertTrue(
-            any("parenthesized 'with (...)'" in m for m in failures), failures
-        )
-
-    def test_valid_38_single_paren_with_and_docstring_are_allowed(self):
+    def test_valid_python312_and_parenthesized_with_are_allowed(self):
         src = (
             '"""Example:\nwith (\n    multi\n):\n"""\n'
             "import contextlib\n\n"
-            "with (contextlib.nullcontext()) as val:\n"
+            "with (\n"
+            "    contextlib.nullcontext() as val,\n"
+            "):\n"
             "    _ = val\n"
         )
         root = self.make_temp_dir()
@@ -2444,10 +2457,15 @@ class GitExecModeAndCliParseTests(unittest.TestCase):
         self.assertIn("Unknown option: --bogus-flag", stderr.getvalue())
 
     def test_target_file_mode_guards_zero_mode_for_opencode(self):
+        umask = os.umask(0)
+        os.umask(umask)
+        expected_new = 0o666 & ~umask
         self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0))
         self.assertEqual(0o600, SETUP._target_file_mode(Path("opencode.jsonc"), 0o644))
         self.assertEqual(0o644, SETUP._target_file_mode(Path("other.json"), 0o644))
-        self.assertEqual(0o644, SETUP._target_file_mode(Path("other.json"), None))
+        self.assertEqual(
+            expected_new, SETUP._target_file_mode(Path("other.json"), None)
+        )
         self.assertEqual(
             0o600,
             SETUP._target_file_mode(
@@ -2476,7 +2494,7 @@ class GitExecModeAndCliParseTests(unittest.TestCase):
 
     def test_ast_hygiene_flags_self_recursive_unused_function(self):
         src = "def _lonely(n):\n    return _lonely(n - 1) if n else 0\n"
-        tree = SETUP.ast.parse(src, filename="sample.py", feature_version=(3, 8))
+        tree = SETUP.ast.parse(src, filename="sample.py")
         results = []
         SETUP._check_python_ast_hygiene(
             SETUP.REPO_ROOT / "sample.py",
@@ -2675,29 +2693,6 @@ class ManagedBlockMergeTests(unittest.TestCase):
         self.assertEqual("before\nline\n" + block + "after\nline\n", merged)
 
 
-class Python310WithSyntaxTests(unittest.TestCase):
-    def test_detects_parenthesized_with_forms(self):
-        for src in (
-            "with (a, b):\n    pass\n",
-            "with (open('x') as a, open('y') as b):\n    pass\n",
-            "with \\\n    (a, b):\n    pass\n",
-            "with (\n    a as x,\n):\n    pass\n",
-        ):
-            with self.subTest(src=src):
-                self.assertTrue(SETUP._has_python310_paren_with(src))
-
-    def test_rejects_non_parenthesized_with_and_comment_mentions(self):
-        for src in (
-            "with open('x') as handle:\n    pass\n",
-            "with \\\n    open('x') as a, open('y') as b:\n    pass\n",
-            "# with (a, b)\nvalue = 1\n",
-            "x = 1  # with (a, b)\n",
-            "with (a):\n    pass\n",
-        ):
-            with self.subTest(src=src):
-                self.assertFalse(SETUP._has_python310_paren_with(src))
-
-
 class DefaultsLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_load_dotagents_defaults_valid_cached_and_errors(self):
         root = self.make_temp_dir()
@@ -2786,6 +2781,143 @@ class Wave3RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
             active, managed = SETUP._resolve_active_mcp_servers(make_mcp())
         self.assertEqual(["demo-local"], list(active))
         self.assertEqual(["demo-local", "demo-remote"], managed)
+
+
+class AstHygieneGroupTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_facade_exports_key_symbols_in_all(self):
+        for name in (
+            "REPO_ROOT",
+            "STATE_FILE",
+            "MODULES",
+            "MODULE_MAP",
+            "IS_WINDOWS",
+            "_run_git",
+            "_read_windows_user_env",
+            "_target_file_mode",
+            "create_dir_link",
+            "remove_link",
+            "is_link_or_junction",
+            "main",
+            "shutil",
+            "subprocess",
+        ):
+            self.assertIn(name, SETUP.__all__)
+
+    def _hygiene(self, source, filename="sample.py"):
+        root = self.make_temp_dir()
+        target = root / filename
+        target.write_text(source, encoding="utf-8", newline="\n")
+        failures = []
+        SETUP._check_python_ast_hygiene(
+            target,
+            ast.parse(source),
+            lambda cond, msg: failures.append(msg) if not cond else None,
+            source_text=source,
+        )
+        return failures
+
+    def test_all_reexports_excuse_unused_imports(self):
+        src = 'from math import sqrt\n\n__all__ = ["sqrt"]\n'
+        self.assertEqual([], self._hygiene(src))
+
+    def test_dotsetup_group_allows_cross_module_helper_usage(self):
+        root = self.make_temp_dir()
+        setup_py = root / "setup.py"
+        setup_py.write_text(
+            'from dotsetup.a import helper\n\n__all__ = ["helper"]\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        pkg = root / "dotsetup"
+        pkg.mkdir()
+        init_py = pkg / "__init__.py"
+        init_py.write_text("", encoding="utf-8", newline="\n")
+        mod_a = pkg / "a.py"
+        mod_a.write_text(
+            "def helper():\n    return 1\n", encoding="utf-8", newline="\n"
+        )
+        mod_b = pkg / "b.py"
+        mod_b.write_text(
+            "from .a import helper\n\nvalue = helper()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        files = [setup_py, init_py, mod_a, mod_b]
+        failures = []
+        with mock.patch.object(SETUP, "REPO_ROOT", root):
+            SETUP._validate_python_files(
+                files,
+                setup_py,
+                lambda cond, msg: failures.append(msg) if not cond else None,
+            )
+        self.assertEqual([], failures)
+
+    def test_dotsetup_group_flags_cross_file_duplicate_defs(self):
+        root = self.make_temp_dir()
+        setup_py = root / "setup.py"
+        setup_py.write_text("", encoding="utf-8", newline="\n")
+        pkg = root / "dotsetup"
+        pkg.mkdir()
+        init_py = pkg / "__init__.py"
+        init_py.write_text("", encoding="utf-8", newline="\n")
+        mod_a = pkg / "a.py"
+        mod_a.write_text("def dup():\n    return 1\n", encoding="utf-8", newline="\n")
+        mod_b = pkg / "b.py"
+        mod_b.write_text("def dup():\n    return 2\n", encoding="utf-8", newline="\n")
+        files = [setup_py, init_py, mod_a, mod_b]
+        failures = []
+        with mock.patch.object(SETUP, "REPO_ROOT", root):
+            SETUP._validate_python_files(
+                files,
+                setup_py,
+                lambda cond, msg: failures.append(msg) if not cond else None,
+            )
+        self.assertTrue(
+            any("duplicate top-level definition 'dup'" in m for m in failures),
+            failures,
+        )
+
+
+class HandoffSecretScanTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_handoff_secret_is_flagged_but_remains_excluded(self):
+        root = self.make_temp_dir()
+        (root / "HANDOFF.md").write_text(
+            "token " + "ghp_" + "A" * 24 + "\n", encoding="utf-8"
+        )
+        failures = []
+        with mock.patch.object(SETUP, "REPO_ROOT", root):
+            with contextlib.redirect_stdout(io.StringIO()):
+                SETUP._validate_portability_and_secrets(
+                    [],
+                    lambda cond, msg: failures.append(msg) if not cond else None,
+                )
+        self.assertTrue(
+            any("HANDOFF.md" in m and "secret" in m.lower() for m in failures),
+            failures,
+        )
+
+    def test_opencode_json_shadow_makes_check_fail(self):
+        root, home = self.make_dotagents_workspace()
+        with self.dotagents_env(root, home):
+            with self.captured_stdio():
+                ok, rows = SETUP.sync_dotagents(
+                    home, check_only=False, skip_claude=True
+                )
+        self.assertTrue(ok, msg=rows)
+        opencode_json = home / ".config" / "opencode" / "opencode.json"
+        opencode_json.write_text("{}\n", encoding="utf-8")
+        mod = SETUP.MODULE_MAP["dotagents"]
+        result = self.run_main(
+            ["--check"],
+            root,
+            [mod],
+            state={"modules": ["dotagents"]},
+            home=home,
+            patch_root=True,
+        )
+        self.assertEqual(1, result.code)
+        self.assertIn("[PENDING]", result.stdout)
+        self.assertIn("opencode.json shadows", result.stdout)
 
 
 class Wave2ReviewRegressionTests(_TempWorkspaceMixin, unittest.TestCase):

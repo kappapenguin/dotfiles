@@ -1,0 +1,409 @@
+"""Global home wiring validation for synced modules."""
+
+import os
+import re
+import sys
+
+from . import runtime
+from .bytesio import _backup_sort_key, _read_checked_text
+from .jsonc import _json_equal, _load_validated_json_object, get_json_state
+from .links import link_points_to
+from .manifests import (
+    _is_auto_model,
+    load_dotagents_defaults,
+    load_dotagents_mcp,
+    load_dotagents_models,
+    load_opencode_rule_paths,
+)
+from .opencode import _managed_oc_prefixes, _merge_opencode_config
+from .paths import (
+    _path_cmp,
+    get_gemini_instructions_path,
+    get_generated_mode_path,
+    get_opencode_config_path,
+    resolve_user_path,
+    to_slash,
+)
+from .targets import (
+    _build_managed_instructions_block,
+    _build_opencode_mode_text,
+    _iter_gemini_mcp_targets,
+    _merge_managed_block,
+)
+
+
+def _validate_global_json_file(assert_true, label: str, path):
+    return _load_validated_json_object(path, label, assert_true, check_permissions=True)
+
+
+def _validate_generated_mode(
+    home, assert_true, models: dict = None, models_err: str = ""
+):
+    mode_path = get_generated_mode_path(home)
+    assert_true(mode_path.is_file(), "Generated agent mode exists")
+    if not mode_path.is_file():
+        return
+    text = _read_checked_text(
+        mode_path, "Generated agent mode", assert_true, require_utf8=False
+    )
+    if text is None:
+        return
+    if isinstance(models, dict) and not models_err:
+        assert_true(
+            text == _build_opencode_mode_text(models),
+            "Generated agent mode matches resolved models.json",
+        )
+
+
+def _validate_global_links(home, assert_true, saved_opts: dict):
+    dot_root = runtime.repo_root() / "dotagents"
+    skills_target = dot_root / ".agents" / "skills"
+    ag_link = home / ".agents" / "skills"
+    assert_true(
+        link_points_to(ag_link, skills_target),
+        "~/.agents/skills link points to dotagents/.agents/skills",
+    )
+    cl_link = home / ".claude" / "skills"
+    if saved_opts.get("skip_claude"):
+        print("[SKIP] ~/.claude/skills check skipped (skip_claude)")
+    else:
+        assert_true(
+            link_points_to(cl_link, skills_target),
+            "~/.claude/skills link points to dotagents/.agents/skills",
+        )
+
+
+def _validate_oc_provider_drift(assert_true, oc: dict, oc_path):
+    if "provider" in oc or "providers" in oc:
+        return
+    bak_candidates = sorted(
+        [p for p in oc_path.parent.glob(f"{oc_path.name}.bak*") if p.is_file()],
+        key=_backup_sort_key,
+        reverse=True,
+    )
+    if not bak_candidates:
+        return
+    bst = get_json_state(bak_candidates[0])
+    if not (bst["obj"] and ("provider" in bst["obj"] or "providers" in bst["obj"])):
+        return
+    try:
+        within_5s = (
+            abs(oc_path.stat().st_mtime - bak_candidates[0].stat().st_mtime) <= 5
+        )
+    except OSError:
+        within_5s = False
+    if within_5s:
+        assert_true(False, "Global opencode.jsonc lost the 'provider'/'providers' key")
+    else:
+        print(
+            f"[WARN] Global opencode.jsonc no longer has 'provider'/'providers' compared to older backup {bak_candidates[0].name}",
+            file=sys.stderr,
+        )
+
+
+def _validate_oc_instructions(
+    assert_true,
+    home,
+    oc: dict,
+    desired_instructions: list,
+    rule_err: str,
+    managed_roots: list,
+):
+    instr = oc.get("instructions")
+    norm_set = (
+        {_path_cmp(to_slash(x)) for x in instr} if isinstance(instr, list) else set()
+    )
+    if rule_err:
+        assert_true(False, f"OpenCode rules resolve cleanly ({rule_err})")
+        has_all = False
+    else:
+        has_all = all(_path_cmp(p) in norm_set for p in desired_instructions)
+    assert_true(
+        isinstance(instr, list) and has_all,
+        "Global opencode.jsonc instructions include always_on rules and generated mode",
+    )
+    if not isinstance(instr, list):
+        return
+    managed_prefixes = _managed_oc_prefixes(managed_roots)
+    for raw_i in instr:
+        if raw_i is None:
+            continue
+        s_i = str(raw_i).strip()
+        if (
+            (not s_i)
+            or re.match(r"^https?://", s_i)
+            or any(ch in s_i for ch in ("*", "?", "["))
+        ):
+            continue
+        is_user_rel = s_i.startswith(("~/", "~\\"))
+        if (not is_user_rel) and (not os.path.isabs(s_i)):
+            continue
+        user_p = resolve_user_path(s_i, home)
+        resolved_slash = _path_cmp(to_slash(user_p))
+        real_slash = _path_cmp(to_slash(os.path.realpath(str(user_p))))
+        if any(
+            rk.startswith(pfx)
+            for rk in (resolved_slash, real_slash)
+            for pfx in managed_prefixes
+        ):
+            assert_true(
+                user_p.is_file(),
+                f"Global opencode.jsonc instruction '{s_i}' exists",
+            )
+        elif not user_p.is_file():
+            print(
+                f"[WARN] Non-managed OpenCode instruction path does not exist: {s_i}",
+                file=sys.stderr,
+            )
+
+
+def _validate_oc_model_fields(
+    assert_true,
+    oc: dict,
+    defaults: dict,
+    expected: dict,
+    models: dict = None,
+    models_active: bool = False,
+):
+    if models_active:
+        worker_model = (models.get("worker") or {}).get("model")
+        worker_auto = _is_auto_model(worker_model)
+        assert_true(
+            ("model" in oc) == ("model" in expected)
+            if worker_auto
+            else _json_equal(oc.get("model"), expected.get("model")),
+            "Global opencode.jsonc omits 'model' when worker.model is auto"
+            if worker_auto
+            else "Global opencode.jsonc 'model' matches models.json",
+        )
+    elif "model" in defaults:
+        assert_true(
+            _json_equal(oc.get("model"), expected.get("model")),
+            "Global opencode.jsonc 'model' matches defaults",
+        )
+    for key in ("formatter", "tool_output"):
+        assert_true(
+            _json_equal(oc.get(key), expected.get(key)),
+            f"Global opencode.jsonc '{key}' matches defaults",
+        )
+
+
+def _validate_oc_agents(
+    assert_true,
+    oc: dict,
+    defaults: dict,
+    expected: dict,
+    models: dict = None,
+    models_active: bool = False,
+):
+    oc_agents = oc.get("agents")
+    assert_true(
+        oc_agents is None or isinstance(oc_agents, dict),
+        "Global opencode.jsonc 'agents' is an object when present",
+    )
+    expected_agents = (
+        expected.get("agents") if isinstance(expected.get("agents"), dict) else {}
+    )
+    defaults_agents = defaults.get("agents")
+    if isinstance(defaults_agents, dict):
+        for k in defaults_agents:
+            if k == "title" and models_active:
+                continue
+            assert_true(
+                isinstance(oc_agents, dict)
+                and _json_equal(oc_agents.get(k), expected_agents.get(k)),
+                f"Global opencode.jsonc 'agents.{k}' matches defaults",
+            )
+    if not models_active:
+        return
+    title_model = (models.get("title") or {}).get("model")
+    title_auto = _is_auto_model(title_model)
+    actual_title = (
+        ((oc_agents or {}).get("title") or {}).get("model")
+        if isinstance(oc_agents, dict) and isinstance(oc_agents.get("title"), dict)
+        else None
+    )
+    expected_title = (
+        (expected_agents.get("title") or {}).get("model")
+        if isinstance(expected_agents.get("title"), dict)
+        else None
+    )
+    assert_true(
+        actual_title is None
+        if title_auto
+        else _json_equal(actual_title, expected_title),
+        "Global opencode.jsonc omits 'agents.title.model' when title.model is auto"
+        if title_auto
+        else "Global opencode.jsonc 'agents.title.model' matches models.json",
+    )
+
+
+def _validate_oc_commands(assert_true, oc: dict, defaults: dict, expected: dict):
+    defaults_commands = defaults.get("commands")
+    if not isinstance(defaults_commands, dict):
+        return
+    oc_commands = oc.get("commands")
+    assert_true(
+        isinstance(oc_commands, dict),
+        "Global opencode.jsonc 'commands' is an object",
+    )
+    expected_commands = (
+        expected.get("commands") if isinstance(expected.get("commands"), dict) else {}
+    )
+    for k in defaults_commands:
+        assert_true(
+            isinstance(oc_commands, dict)
+            and _json_equal(oc_commands.get(k), expected_commands.get(k)),
+            f"Global opencode.jsonc 'commands.{k}' matches defaults",
+        )
+
+
+def _validate_oc_defaults(
+    assert_true,
+    oc: dict,
+    defaults: dict,
+    expected: dict,
+    models: dict = None,
+    models_active: bool = False,
+):
+    _validate_oc_model_fields(
+        assert_true, oc, defaults, expected, models=models, models_active=models_active
+    )
+    _validate_oc_agents(
+        assert_true, oc, defaults, expected, models=models, models_active=models_active
+    )
+    _validate_oc_commands(assert_true, oc, defaults, expected)
+
+
+def _validate_oc_mcp(assert_true, oc: dict, expected: dict, mcp: dict = None):
+    if isinstance(mcp, dict):
+        assert_true(
+            _json_equal(oc.get("mcp"), expected.get("mcp")),
+            "Global opencode.jsonc 'mcp' matches dotagents/.agents/mcp.json",
+        )
+
+
+def _validate_global_opencode(
+    home,
+    assert_true,
+    dot_root,
+    models: dict = None,
+    models_err: str = "",
+    mcp: dict = None,
+):
+    oc_path = get_opencode_config_path(home)
+    oc = _validate_global_json_file(assert_true, "Global opencode.jsonc", oc_path)
+    if oc is None:
+        return
+    _validate_oc_provider_drift(assert_true, oc, oc_path)
+
+    mode_path = get_generated_mode_path(home)
+    managed_roots = [dot_root / ".agents", mode_path.parent]
+    rule_paths, _skipped, oc_rule_err = load_opencode_rule_paths(dot_root)
+    desired_instructions = [] if oc_rule_err else rule_paths + [to_slash(mode_path)]
+    _validate_oc_instructions(
+        assert_true, home, oc, desired_instructions, oc_rule_err, managed_roots
+    )
+
+    defaults, defaults_err = load_dotagents_defaults(dot_root)
+    if defaults_err:
+        assert_true(
+            False,
+            f"Could not load opencode.defaults.json for global comparison: {defaults_err}",
+        )
+        return
+
+    models_active = isinstance(models, dict) and not models_err
+    expected = _merge_opencode_config(
+        oc,
+        defaults,
+        desired_instructions,
+        managed_roots,
+        home,
+        models=models if models_active else None,
+        mcp=mcp,
+    )
+    _validate_oc_defaults(
+        assert_true,
+        oc,
+        defaults,
+        expected,
+        models=models,
+        models_active=models_active,
+    )
+    _validate_oc_mcp(assert_true, oc, expected, mcp)
+
+
+def _validate_gemini_mcp(home, assert_true, mcp: dict = None, mcp_err: str = ""):
+    if mcp_err or not isinstance(mcp, dict):
+        return
+    for label, target_path, gate_dir, merge_fn, match_msg in _iter_gemini_mcp_targets(
+        home
+    ):
+        if not (gate_dir.is_dir() or target_path.is_file()):
+            continue
+        # Empty files parse as {} and are compared against the merged expectation.
+        obj = _validate_global_json_file(assert_true, label, target_path)
+        if obj is not None:
+            expected = merge_fn(obj, mcp)
+            assert_true(
+                _json_equal(obj.get("mcpServers"), expected.get("mcpServers")),
+                match_msg,
+            )
+
+
+def _validate_gemini_instructions(
+    home,
+    dot_root,
+    assert_true,
+    models: dict = None,
+    models_err: str = "",
+):
+    gemini_path = get_gemini_instructions_path(home)
+    if not (gemini_path.parent.is_dir() or gemini_path.is_file()):
+        return
+    assert_true(gemini_path.is_file(), "Gemini global instructions exists")
+    if not gemini_path.is_file():
+        return
+    gemini_text = _read_checked_text(
+        gemini_path, "Gemini global instructions", assert_true, require_utf8=False
+    )
+    if gemini_text is None:
+        return
+    if isinstance(models, dict) and not models_err:
+        block_text, rule_err = _build_managed_instructions_block(dot_root, models)
+        assert_true(
+            (not rule_err)
+            and (gemini_text == _merge_managed_block(gemini_text, block_text)),
+            "Gemini global instructions managed block matches SSOT",
+        )
+
+
+def validate_global_dotagents(home, assert_true, saved_opts: dict = None):
+    saved_opts = saved_opts or {}
+    dot_root = runtime.repo_root() / "dotagents"
+    models, models_err = load_dotagents_models(dot_root)
+    assert_true(
+        not models_err,
+        runtime.label_with_detail("Model configuration resolves cleanly", models_err),
+    )
+    mcp, mcp_err = load_dotagents_mcp(dot_root)
+    assert_true(
+        not mcp_err,
+        runtime.label_with_detail("MCP configuration resolves cleanly", mcp_err),
+    )
+
+    _validate_global_links(home, assert_true, saved_opts)
+    _validate_generated_mode(home, assert_true, models=models, models_err=models_err)
+    _validate_gemini_instructions(
+        home, dot_root, assert_true, models=models, models_err=models_err
+    )
+    _validate_gemini_mcp(home, assert_true, mcp=mcp, mcp_err=mcp_err)
+    _validate_global_opencode(
+        home,
+        assert_true,
+        dot_root,
+        models=models,
+        models_err=models_err,
+        mcp=mcp,
+    )

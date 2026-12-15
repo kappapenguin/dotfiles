@@ -1,25 +1,26 @@
 # dotfiles
 
 Windows / Linux の好きな場所にクローンし、対話選択または 1 コマンド (`./setup`) でセットアップできるクロスプラットフォーム dotfiles リポジトリです。
-本体ロジックは単一ファイル [setup.py](setup.py)（Python 3.8+ 標準ライブラリのみ）に集約し、`setup` / `setup.cmd` は薄いランチャーとして動作します。リンク接続によりクローン先の編集が即座に反映され、`git pull` で自動更新も行えます。
+本体ロジックは [dotsetup/](dotsetup/) パッケージ（Python 3.12+ 標準ライブラリのみ）に分割し、[setup.py](setup.py) は薄いファサード、`setup` / `setup.cmd` は薄いランチャーとして動作します。リンク接続によりクローン先の編集が即座に反映され、`git pull` で自動更新も行えます。
 
 ## 構成
 
 ```text
 dotfiles/
-├─ setup.py     # 統一セットアップ / 同期 / 更新 / 検証本体 (単一ファイル)
+├─ setup.py     # 統一セットアップ / 同期 / 更新 / 検証の薄いファサード
+├─ dotsetup/    # setup.py 本体 (Python 3.12+ 標準ライブラリのみ)
 ├─ setup        # POSIX (Linux/macOS/WSL/Git Bash) 用ランチャー
 ├─ setup.cmd    # Windows (PowerShell/cmd) から ./setup (.\setup) で呼ぶランチャー
 ├─ dotagents/   # AI エージェント共通ルール・スキル・モデル/MCP 設定
 ├─ nvim/        # LazyVim ベースの Neovim 設定
-├─ tests/       # setup.py 単体・E2E テスト
+├─ tests/       # setup / dotsetup 単体・E2E テスト
 ├─ .githooks/   # 自動検証 (pre-commit / pre-push) と pull 後自動再同期
 └─ .github/     # クロスプラットフォーム CI ワークフロー
 ```
 
 ## 前提条件と 1 コマンドセットアップ
 
-- **Python 3.8+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.15`）。
+- **Python 3.12+** が必要です（未導入の Windows では `winget install -e --id Python.Python.3.15`）。
 - **Neovim 0.11.2+** が必要です（`nvim` モジュール）。外部 CLI フォーマッタ・リンタは言語ごとの任意依存です。
 
 ```bash
@@ -56,4 +57,4 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 ## 更新とモジュールの追加
 
 - **編集の即時反映 / 自動同期 / フック検証**: リンク先はクローン先を直接参照します。セットアップ時に `core.hooksPath = .githooks` と `.dotfiles-state.json` が設定されるため、`git pull`（または `./setup --update`）では `post-merge` が保存済みモジュールを自動再同期し、コミット時の `pre-commit` は `--validate --skip-global`、プッシュ時の `pre-push` は `--test` を実行します（`DOTFILES_SKIP_HOOK=1` で一時スキップ可）。
-- **モジュールの追加**: 直下にディレクトリを追加し、`<name>/README.md` と `<name>/AGENTS.md` を作成したうえで、`setup.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。
+- **モジュールの追加**: 直下にディレクトリを追加し、`<name>/README.md` と `<name>/AGENTS.md` を作成したうえで、`dotsetup/registry.py` の `MODULES` へ `make_dir_link_module(...)` を 1 行追加します。
