@@ -1780,7 +1780,7 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(
             "opencode-go/deepseek-v4.1-flash", repo_models["worker"]["model"]
         )
-        self.assertEqual("high", repo_models["review"]["variant"])
+        self.assertEqual("low", repo_models["review"]["variant"])
 
         root, home = self._workspace()
         legacy = home / ".config" / "dotagents" / "models.local.json"

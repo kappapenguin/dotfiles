@@ -8,7 +8,7 @@
   "review": {
     "provider": "opencode",
     "model": "opencode-go/deepseek-v4.1-flash",
-    "variant": "high"
+    "variant": "low"
   },
   "title": {
     "model": "opencode/deepseek-v4.1-flash-free"
