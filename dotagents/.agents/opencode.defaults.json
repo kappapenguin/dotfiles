@@ -2,7 +2,7 @@
   "formatter": true,
   "tool_output": {
     "max_lines": 500,
-    "max_bytes": 20480
+    "max_bytes": 32768
   },
   "commands": {
     "learn": {

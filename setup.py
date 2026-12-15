@@ -231,7 +231,7 @@ def _find_git_shell(name: str):
 
 
 def _find_stylua():
-    exe = shutil.which("stylua")
+    exe = _which_cached("stylua")
     if exe:
         return exe
     candidates = []
@@ -285,6 +285,16 @@ def _run_git(args: list, **kwargs):
     return subprocess.run([git_exe, "-C", str(REPO_ROOT), *args], **kwargs)
 
 
+def _is_excluded_repo_file(path: Path) -> bool:
+    if path == STATE_FILE:
+        return True
+    if re.search(r"\.bak($|\.)", path.name):
+        return True
+    if path.name.endswith((".pyc", ".tmp")):
+        return True
+    return path.name in {".DS_Store", "Thumbs.db", "HANDOFF.md"}
+
+
 def get_repo_files() -> list:
     res = _run_git(
         [
@@ -304,11 +314,7 @@ def get_repo_files() -> list:
             if not raw_rel:
                 continue
             p = REPO_ROOT / raw_rel.decode("utf-8", errors="surrogateescape")
-            if (
-                p.is_file()
-                and p != STATE_FILE
-                and not re.search(r"\.bak($|\.)", p.name)
-            ):
+            if p.is_file() and not _is_excluded_repo_file(p):
                 files.append(p)
         if any(p.is_symlink() for p in files):
             tracked_res = _run_git(
@@ -339,15 +345,7 @@ def get_repo_files() -> list:
         dirs[:] = sorted(d for d in dirs if d not in ignored_dirs)
         for fn in sorted(files):
             candidate = Path(root) / fn
-            if candidate == STATE_FILE:
-                continue
-            if candidate.is_symlink():
-                continue
-            if re.search(r"\.bak($|\.)", fn):
-                continue
-            if fn.endswith((".pyc", ".tmp")):
-                continue
-            if fn in {".DS_Store", "Thumbs.db", "HANDOFF.md"}:
+            if candidate.is_symlink() or _is_excluded_repo_file(candidate):
                 continue
             found.append(candidate)
     return sorted(found)
@@ -372,6 +370,23 @@ def has_bom(path: Path) -> bool:
 
 def _is_crlf(raw: bytes) -> bool:
     return (b"\r\n" in raw) and (b"\n" not in raw.replace(b"\r\n", b""))
+
+
+def _assert_utf8_no_bom_lf(
+    raw: bytes,
+    assert_true,
+    encoding_msg: str,
+    lf_msg: str,
+    require_utf8: bool = True,
+):
+    valid = not raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"))
+    if valid and require_utf8:
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            valid = False
+    assert_true(valid, encoding_msg)
+    assert_true(b"\r" not in raw, lf_msg)
 
 
 def read_utf8(path: Path) -> str:
@@ -531,6 +546,15 @@ def remove_jsonc_extras(text: str) -> str:
     )
 
 
+def _json_object_from_raw(raw: bytes):
+    cleaned = remove_jsonc_extras(raw.decode("utf-8-sig"))
+    parsed = json.loads(cleaned) if cleaned.strip() else {}
+    parsed = {} if parsed is None else parsed
+    if not isinstance(parsed, dict):
+        raise ValueError("Top-level JSON value must be an object")
+    return parsed
+
+
 def get_json_state(path: Path) -> dict:
     state = {"exists": False, "has_bom": False, "obj": None, "error": ""}
     if not path.is_file():
@@ -539,13 +563,7 @@ def get_json_state(path: Path) -> dict:
     try:
         raw = path.read_bytes()
         state["has_bom"] = raw.startswith(b"\xef\xbb\xbf")
-        cleaned = remove_jsonc_extras(raw.decode("utf-8-sig"))
-        parsed = json.loads(cleaned) if cleaned.strip() else {}
-        parsed = {} if parsed is None else parsed
-        if not isinstance(parsed, dict):
-            state["error"] = "Top-level JSON value must be an object"
-        else:
-            state["obj"] = parsed
+        state["obj"] = _json_object_from_raw(raw)
     except Exception as exc:
         state["error"] = str(exc)
     return state
@@ -605,6 +623,37 @@ def _check_sync_file_status(
     return None
 
 
+def _tighten_json_permissions(component: str, path: Path, check_only: bool, row):
+    if IS_WINDOWS or (not _is_sensitive_config_name(path.name)) or row[2] != "[OK]":
+        return row
+    try:
+        existing_mode = stat.S_IMODE(os.stat(path).st_mode)
+        target_mode = _target_file_mode(path, existing_mode)
+        if existing_mode == target_mode:
+            return row
+        if check_only:
+            return _row(
+                component,
+                path,
+                "[PENDING]",
+                f"Would tighten permissions to {target_mode:04o}",
+            )
+        os.chmod(path, target_mode)
+        return _row(
+            component,
+            path,
+            "[UPDATED]",
+            f"Permissions tightened to {target_mode:04o}",
+        )
+    except OSError as exc:
+        return _row(
+            component,
+            path,
+            "[ERROR]",
+            f"Failed to set permissions: {exc}",
+        )
+
+
 def sync_json_object(
     component: str,
     path: Path,
@@ -633,38 +682,7 @@ def sync_json_object(
         ok_detail,
     )
     if row is not None:
-        if (
-            exists
-            and (not IS_WINDOWS)
-            and _is_sensitive_config_name(path.name)
-            and row[2] == "[OK]"
-        ):
-            try:
-                existing_mode = stat.S_IMODE(os.stat(path).st_mode)
-                target_mode = _target_file_mode(path, existing_mode)
-                if existing_mode != target_mode:
-                    if check_only:
-                        row = _row(
-                            component,
-                            path,
-                            "[PENDING]",
-                            f"Would tighten permissions to {target_mode:04o}",
-                        )
-                    else:
-                        os.chmod(path, target_mode)
-                        row = _row(
-                            component,
-                            path,
-                            "[UPDATED]",
-                            f"Permissions tightened to {target_mode:04o}",
-                        )
-            except OSError as exc:
-                return _row(
-                    component,
-                    path,
-                    "[ERROR]",
-                    f"Failed to set permissions: {exc}",
-                )
+        row = _tighten_json_permissions(component, path, check_only, row)
         if not check_only:
             _prune_old_backups(path, MAX_FILE_BACKUPS)
         return row
@@ -803,84 +821,77 @@ def backup_real_path(link_path: Path) -> Path:
     return bak
 
 
-def sync_link(component: str, link_path: Path, target_path: Path, check_only: bool):
-    kind = "Junction" if IS_WINDOWS else "Symlink"
-    if not target_path.is_dir():
-        return _row(component, link_path, "[ERROR]", f"Source missing: {target_path}")
-    expected = normalize_path(target_path)
-
-    if not os.path.lexists(link_path):
-        if check_only:
-            return _row(component, link_path, "[PENDING]", f"{kind} missing")
-        try:
-            create_dir_link(target_path, link_path)
-            return _row(component, link_path, "[UPDATED]", f"{kind} -> {target_path}")
-        except OSError as exc:
-            return _row(
-                component,
-                link_path,
-                "[ERROR]",
-                f"Failed to create {kind.lower()}: {exc}",
-            )
-
-    if not is_link_or_junction(link_path):
-        if check_only:
-            return _row(
-                component,
-                link_path,
-                "[PENDING]",
-                "Real directory/file exists; will back up to *.bak.<timestamp> and link",
-            )
-        bak_path = None
-        try:
-            bak_path = backup_real_path(link_path)
-            create_dir_link(target_path, link_path)
-            return _row(
-                component,
-                link_path,
-                "[UPDATED]",
-                f"Backed up to {bak_path}; {kind} -> {target_path}",
-            )
-        except OSError as exc:
-            if (
-                bak_path is not None
-                and os.path.lexists(bak_path)
-                and not os.path.lexists(link_path)
-            ):
-                try:
-                    os.rename(bak_path, link_path)
-                    return _row(
-                        component,
-                        link_path,
-                        "[ERROR]",
-                        f"Failed to create {kind.lower()} (original restored): {exc}",
-                    )
-                except OSError as rb_exc:
-                    return _row(
-                        component,
-                        link_path,
-                        "[ERROR]",
-                        f"Failed to create {kind.lower()} and rollback failed (backup remains at {bak_path}): {exc}; rollback: {rb_exc}",
-                    )
-            return _row(
-                component,
-                link_path,
-                "[ERROR]",
-                f"Failed to back up and create {kind.lower()} (close any open terminal/editor using it): {exc}",
-            )
-
-    current = get_link_target_normalized(link_path)
-    if current == expected:
-        return _row(component, link_path, "[OK]", f"{kind} points to target")
+def _sync_missing_link(
+    component: str, link_path: Path, target_path: Path, kind: str, check_only: bool
+):
     if check_only:
+        return _row(component, link_path, "[PENDING]", f"{kind} missing")
+    try:
+        create_dir_link(target_path, link_path)
+        return _row(component, link_path, "[UPDATED]", f"{kind} -> {target_path}")
+    except OSError as exc:
         return _row(
             component,
             link_path,
-            "[PENDING]",
-            f"{kind} points elsewhere: {current}"
-            if current
-            else f"{kind} points elsewhere",
+            "[ERROR]",
+            f"Failed to create {kind.lower()}: {exc}",
         )
+
+
+def _create_link_backing_up_path(
+    component: str, link_path: Path, target_path: Path, kind: str
+):
+    bak_path = None
+    try:
+        bak_path = backup_real_path(link_path)
+        create_dir_link(target_path, link_path)
+        return _row(
+            component,
+            link_path,
+            "[UPDATED]",
+            f"Backed up to {bak_path}; {kind} -> {target_path}",
+        )
+    except OSError as exc:
+        if (
+            bak_path is not None
+            and os.path.lexists(bak_path)
+            and not os.path.lexists(link_path)
+        ):
+            try:
+                os.rename(bak_path, link_path)
+                return _row(
+                    component,
+                    link_path,
+                    "[ERROR]",
+                    f"Failed to create {kind.lower()} (original restored): {exc}",
+                )
+            except OSError as rb_exc:
+                return _row(
+                    component,
+                    link_path,
+                    "[ERROR]",
+                    f"Failed to create {kind.lower()} and rollback failed (backup remains at {bak_path}): {exc}; rollback: {rb_exc}",
+                )
+        return _row(
+            component,
+            link_path,
+            "[ERROR]",
+            f"Failed to back up and create {kind.lower()} (close any open terminal/editor using it): {exc}",
+        )
+
+
+def _restore_raw_link(old_raw: str, link_path: Path):
+    if IS_WINDOWS:
+        old_clean = strip_win_prefix(old_raw)
+        old_path = Path(old_clean)
+        if not old_path.is_absolute():
+            old_path = (link_path.parent / old_clean).resolve()
+        create_dir_link(old_path, link_path)
+    else:
+        os.symlink(old_raw, str(link_path))
+
+
+def _replace_link_target(component: str, link_path: Path, target_path: Path, kind: str):
     try:
         old_raw = os.readlink(link_path)
     except OSError:
@@ -892,14 +903,7 @@ def sync_link(component: str, link_path: Path, target_path: Path, check_only: bo
     except OSError as exc:
         if old_raw and not os.path.lexists(link_path):
             try:
-                if IS_WINDOWS:
-                    old_clean = strip_win_prefix(old_raw)
-                    old_path = Path(old_clean)
-                    if not old_path.is_absolute():
-                        old_path = (link_path.parent / old_clean).resolve()
-                    create_dir_link(old_path, link_path)
-                else:
-                    os.symlink(old_raw, str(link_path))
+                _restore_raw_link(old_raw, link_path)
                 return _row(
                     component,
                     link_path,
@@ -919,6 +923,40 @@ def sync_link(component: str, link_path: Path, target_path: Path, check_only: bo
             "[ERROR]",
             f"Failed to replace {kind.lower()}: {exc}",
         )
+
+
+def sync_link(component: str, link_path: Path, target_path: Path, check_only: bool):
+    kind = "Junction" if IS_WINDOWS else "Symlink"
+    if not target_path.is_dir():
+        return _row(component, link_path, "[ERROR]", f"Source missing: {target_path}")
+    expected = normalize_path(target_path)
+
+    if not os.path.lexists(link_path):
+        return _sync_missing_link(component, link_path, target_path, kind, check_only)
+
+    if not is_link_or_junction(link_path):
+        if check_only:
+            return _row(
+                component,
+                link_path,
+                "[PENDING]",
+                "Real directory/file exists; will back up to *.bak.<timestamp> and link",
+            )
+        return _create_link_backing_up_path(component, link_path, target_path, kind)
+
+    current = get_link_target_normalized(link_path)
+    if current == expected:
+        return _row(component, link_path, "[OK]", f"{kind} points to target")
+    if check_only:
+        return _row(
+            component,
+            link_path,
+            "[PENDING]",
+            f"{kind} points elsewhere: {current}"
+            if current
+            else f"{kind} points elsewhere",
+        )
+    return _replace_link_target(component, link_path, target_path, kind)
 
 
 # --- Frontmatter, rule loaders & merge helpers ---
@@ -1073,29 +1111,45 @@ def _validate_models_schema(obj, label: str) -> list:
     return errs
 
 
-def load_dotagents_models(dot_root: Path):
-    base_path = dot_root / ".agents" / "models.json"
+def _load_cached_manifest(
+    path: Path,
+    cache_bucket: str,
+    missing_msg: str,
+    invalid_prefix: str,
+    validate_fn,
+):
     cache = _VALIDATION_CACHE
-    cache_key = str(base_path)
+    cache_key = str(path)
     if cache is not None:
-        hit = cache["models"].get(cache_key)
+        hit = cache[cache_bucket].get(cache_key)
         if hit is not None:
             obj, err = hit
             return (copy.deepcopy(obj), err) if obj is not None else (None, err)
-    if not base_path.is_file():
-        result = (None, f"Missing models manifest: {to_slash(base_path)}")
+    if not path.is_file():
+        result = (None, missing_msg)
     else:
         try:
-            base_obj = json.loads(read_utf8(base_path))
+            obj = json.loads(read_utf8(path))
         except Exception as exc:
-            result = (None, f"Invalid JSON in {to_slash(base_path)}: {exc}")
+            result = (None, f"{invalid_prefix}: {exc}")
         else:
-            errs = _validate_models_schema(base_obj, "dotagents/.agents/models.json")
-            result = (None, "; ".join(errs)) if errs else (base_obj, "")
+            errs = validate_fn(obj)
+            result = (None, "; ".join(errs)) if errs else (obj, "")
     if cache is not None:
-        cache["models"][cache_key] = result
+        cache[cache_bucket][cache_key] = result
     obj, err = result
     return (copy.deepcopy(obj), err) if obj is not None else (None, err)
+
+
+def load_dotagents_models(dot_root: Path):
+    base_path = dot_root / ".agents" / "models.json"
+    return _load_cached_manifest(
+        base_path,
+        "models",
+        f"Missing models manifest: {to_slash(base_path)}",
+        f"Invalid JSON in {to_slash(base_path)}",
+        lambda obj: _validate_models_schema(obj, "dotagents/.agents/models.json"),
+    )
 
 
 def _validate_str_map(value, label: str) -> list:
@@ -1182,57 +1236,28 @@ def _validate_mcp_schema(obj, label: str) -> list:
 
 def load_dotagents_mcp(dot_root: Path):
     path = dot_root / ".agents" / "mcp.json"
-    cache = _VALIDATION_CACHE
-    cache_key = str(path)
-    if cache is not None:
-        hit = cache["mcp"].get(cache_key)
-        if hit is not None:
-            obj, err = hit
-            return (copy.deepcopy(obj), err) if obj is not None else (None, err)
-    if not path.is_file():
-        result = (None, f"Missing MCP manifest: {to_slash(path)}")
-    else:
-        try:
-            obj = json.loads(read_utf8(path))
-        except Exception as exc:
-            result = (None, f"Invalid JSON in {to_slash(path)}: {exc}")
-        else:
-            errs = _validate_mcp_schema(obj, "dotagents/.agents/mcp.json")
-            result = (None, "; ".join(errs)) if errs else (obj, "")
-    if cache is not None:
-        cache["mcp"][cache_key] = result
-    obj, err = result
-    return (copy.deepcopy(obj), err) if obj is not None else (None, err)
+    return _load_cached_manifest(
+        path,
+        "mcp",
+        f"Missing MCP manifest: {to_slash(path)}",
+        f"Invalid JSON in {to_slash(path)}",
+        lambda obj: _validate_mcp_schema(obj, "dotagents/.agents/mcp.json"),
+    )
 
 
 def load_dotagents_defaults(dot_root: Path):
     path = dot_root / ".agents" / "opencode.defaults.json"
-    cache = _VALIDATION_CACHE
-    cache_key = str(path)
-    if cache is not None:
-        hit = cache["defaults"].get(cache_key)
-        if hit is not None:
-            obj, err = hit
-            return (copy.deepcopy(obj), err) if obj is not None else (None, err)
-    if not path.is_file():
-        result = (None, f"Missing defaults manifest: {to_slash(path)}")
-    else:
-        try:
-            obj = json.loads(read_utf8(path))
-        except Exception as exc:
-            result = (None, f"Invalid JSON: {exc}")
-        else:
-            if isinstance(obj, dict):
-                result = (obj, "")
-            else:
-                result = (
-                    None,
-                    "opencode.defaults.json top-level value must be an object",
-                )
-    if cache is not None:
-        cache["defaults"][cache_key] = result
-    obj, err = result
-    return (copy.deepcopy(obj), err) if obj is not None else (None, err)
+    return _load_cached_manifest(
+        path,
+        "defaults",
+        f"Missing defaults manifest: {to_slash(path)}",
+        "Invalid JSON",
+        lambda obj: (
+            []
+            if isinstance(obj, dict)
+            else ["opencode.defaults.json top-level value must be an object"]
+        ),
+    )
 
 
 def _read_windows_user_env() -> dict:
@@ -1600,6 +1625,59 @@ def _merge_gemini_mcp_config(base: dict, mcp_obj: dict) -> dict:
 # --- Module handlers & declarative registry ---
 
 
+def _prepare_opencode_sync(
+    rows: list,
+    dot_root: Path,
+    oc_path: Path,
+    mode_path: Path,
+    models: dict,
+    models_err: str,
+    mcp: dict,
+    mcp_err: str,
+):
+    if models_err or not isinstance(models, dict):
+        detail = models_err or "Model configuration is missing"
+        rows.append(_row("Generated agent mode", mode_path, "[ERROR]", detail))
+        rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", detail))
+        return None
+    if mcp_err or not isinstance(mcp, dict):
+        detail = mcp_err or "MCP configuration is missing"
+        rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", detail))
+        return None
+
+    rule_paths, skipped_rules, rule_err = load_opencode_rule_paths(dot_root)
+    if rule_err:
+        rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", rule_err))
+        return None
+    if skipped_rules:
+        print(
+            f"[WARN] Skipping non-always_on rule(s) for OpenCode instructions: {', '.join(skipped_rules)}",
+            file=sys.stderr,
+        )
+    if oc_path.with_suffix(".json").is_file() and not oc_path.is_file():
+        print(
+            f"[WARN] Existing opencode.json found at {oc_path.with_suffix('.json')}; setup writes opencode.jsonc separately.",
+            file=sys.stderr,
+        )
+    defaults, defaults_err = load_dotagents_defaults(dot_root)
+    if defaults_err:
+        defaults_path = dot_root / ".agents" / "opencode.defaults.json"
+        rows.append(_row("OpenCode defaults", defaults_path, "[ERROR]", defaults_err))
+        return None
+    oc_state = get_json_state(oc_path)
+    if oc_state["error"]:
+        rows.append(
+            _row(
+                "OpenCode instructions",
+                oc_path,
+                "[ERROR]",
+                f"Cannot parse existing JSONC: {oc_state['error']}",
+            )
+        )
+        return None
+    return rule_paths, defaults, oc_state
+
+
 def _sync_opencode_target(
     rows: list,
     home: Path,
@@ -1612,25 +1690,37 @@ def _sync_opencode_target(
 ):
     oc_path = get_opencode_config_path(home)
     mode_path = get_generated_mode_path(home)
-    if models_err or not isinstance(models, dict):
-        detail = models_err or "Model configuration is missing"
-        rows.append(("Generated agent mode", str(mode_path), "[ERROR]", detail))
-        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", detail))
+    prepared = _prepare_opencode_sync(
+        rows, dot_root, oc_path, mode_path, models, models_err, mcp, mcp_err
+    )
+    if prepared is None:
         return
-    if mcp_err or not isinstance(mcp, dict):
-        detail = mcp_err or "MCP configuration is missing"
-        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", detail))
-        return
-
-    rule_paths, skipped_rules, rule_err = load_opencode_rule_paths(dot_root)
-    if rule_err:
-        rows.append(("OpenCode instructions", str(oc_path), "[ERROR]", rule_err))
-        return
-    if skipped_rules:
-        print(
-            f"[WARN] Skipping non-always_on rule(s) for OpenCode instructions: {', '.join(skipped_rules)}",
-            file=sys.stderr,
+    rule_paths, defaults, oc_state = prepared
+    base = (
+        copy.deepcopy(oc_state["obj"])
+        if oc_state["obj"] is not None
+        else {"$schema": "https://opencode.ai/config.json"}
+    )
+    try:
+        oc_desired = _merge_opencode_config(
+            base,
+            defaults,
+            rule_paths + [to_slash(mode_path)],
+            [dot_root / ".agents", mode_path.parent],
+            home,
+            models=models,
+            mcp=mcp,
         )
+    except Exception as exc:
+        rows.append(
+            _row(
+                "OpenCode instructions",
+                oc_path,
+                "[ERROR]",
+                f"Failed to build JSON: {exc}",
+            )
+        )
+        return
     rows.append(
         sync_text_file(
             "Generated agent mode",
@@ -1643,65 +1733,38 @@ def _sync_opencode_target(
             backup=False,
         )
     )
-
-    if oc_path.with_suffix(".json").is_file() and not oc_path.is_file():
-        print(
-            f"[WARN] Existing opencode.json found at {oc_path.with_suffix('.json')}; setup writes opencode.jsonc separately.",
-            file=sys.stderr,
+    rows.append(
+        sync_json_object(
+            "OpenCode instructions",
+            oc_path,
+            oc_desired,
+            oc_state,
+            check_only,
+            ok_detail="defaults/instructions already current",
+            create_detail="Created with defaults, rules, and generated mode",
+            update_detail="Updated defaults, rules, and generated mode",
         )
-    defaults_path = dot_root / ".agents" / "opencode.defaults.json"
-    defaults, defaults_err = load_dotagents_defaults(dot_root)
-    if defaults_err:
-        rows.append(("OpenCode defaults", str(defaults_path), "[ERROR]", defaults_err))
-        return
-    oc_state = get_json_state(oc_path)
-    if oc_state["error"]:
-        rows.append(
-            (
-                "OpenCode instructions",
-                str(oc_path),
-                "[ERROR]",
-                f"Cannot parse existing JSONC: {oc_state['error']}",
-            )
-        )
-        return
-    base = (
-        copy.deepcopy(oc_state["obj"])
-        if oc_state["obj"] is not None
-        else {"$schema": "https://opencode.ai/config.json"}
     )
-    try:
-        desired_instructions = rule_paths + [to_slash(mode_path)]
-        oc_desired = _merge_opencode_config(
-            base,
-            defaults,
-            desired_instructions,
-            [dot_root / ".agents", mode_path.parent],
-            home,
-            models=models,
-            mcp=mcp,
-        )
-        rows.append(
-            sync_json_object(
-                "OpenCode instructions",
-                oc_path,
-                oc_desired,
-                oc_state,
-                check_only,
-                ok_detail="defaults/instructions already current",
-                create_detail="Created with defaults, rules, and generated mode",
-                update_detail="Updated defaults, rules, and generated mode",
-            )
-        )
-    except Exception as exc:
-        rows.append(
-            (
-                "OpenCode instructions",
-                str(oc_path),
-                "[ERROR]",
-                f"Failed to build JSON: {exc}",
-            )
-        )
+
+
+def _gemini_mcp_target_specs(home: Path):
+    gemini_dir = home / ".gemini"
+    return (
+        (
+            "Gemini MCP settings",
+            get_gemini_settings_path(home),
+            gemini_dir,
+            _merge_gemini_settings_mcp,
+            "Gemini MCP settings 'mcpServers' matches dotagents/.agents/mcp.json",
+        ),
+        (
+            "Gemini global MCP config",
+            get_gemini_mcp_config_path(home),
+            gemini_dir / "config",
+            _merge_gemini_mcp_config,
+            "Gemini global MCP config 'mcpServers' matches dotagents/.agents/mcp.json",
+        ),
+    )
 
 
 def _sync_gemini_mcp_targets(
@@ -1711,22 +1774,9 @@ def _sync_gemini_mcp_targets(
     mcp: dict = None,
     mcp_err: str = "",
 ):
-    gemini_dir = home / ".gemini"
-    targets = (
-        (
-            "Gemini MCP settings",
-            get_gemini_settings_path(home),
-            gemini_dir,
-            _merge_gemini_settings_mcp,
-        ),
-        (
-            "Gemini global MCP config",
-            get_gemini_mcp_config_path(home),
-            gemini_dir / "config",
-            _merge_gemini_mcp_config,
-        ),
-    )
-    for label, target_path, gate_dir, merge_fn in targets:
+    for label, target_path, gate_dir, merge_fn, _match_msg in _gemini_mcp_target_specs(
+        home
+    ):
         if not (gate_dir.is_dir() or target_path.is_file()):
             continue
         if mcp_err or not isinstance(mcp, dict):
@@ -1740,8 +1790,18 @@ def _sync_gemini_mcp_targets(
             )
             continue
         # get_json_state maps an empty/whitespace-only file to {} so 0-byte
-        # Gemini configs stay valid instead of raising a parse error.
+        # configs stay valid instead of raising a parse error.
         state = get_json_state(target_path)
+        if state["error"]:
+            rows.append(
+                _row(
+                    label,
+                    target_path,
+                    "[ERROR]",
+                    f"Cannot parse existing JSON: {state['error']}",
+                )
+            )
+            continue
         base = copy.deepcopy(state["obj"]) if isinstance(state["obj"], dict) else {}
         rows.append(
             sync_json_object(
@@ -1853,22 +1913,35 @@ def sync_dotagents(home: Path, check_only: bool, skip_claude: bool):
     return all(r[2] != "[ERROR]" for r in rows), rows
 
 
-def _validate_global_json_file(assert_true, label: str, path: Path):
+def _load_validated_json_object(
+    path: Path, label: str, assert_true, check_permissions: bool = False
+):
     if not path.is_file():
         assert_true(False, f"{label} exists")
         return None
-    assert_true(not has_bom(path), f"{label} has no BOM")
-    if (not IS_WINDOWS) and _is_sensitive_config_name(path.name):
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        assert_true(False, f"{label} is readable: {exc}")
+        return None
+    assert_true(not raw.startswith(b"\xef\xbb\xbf"), f"{label} has no BOM")
+    if check_permissions and (not IS_WINDOWS) and _is_sensitive_config_name(path.name):
         mode = stat.S_IMODE(os.stat(path).st_mode)
         assert_true(
             (mode & 0o077) == 0,
             f"{label} has restrictive permissions ({mode:04o})",
         )
-    st = get_json_state(path)
-    assert_true(
-        (not st["error"]) and (st["obj"] is not None), f"{label} parses cleanly"
-    )
-    return st["obj"]
+    try:
+        obj = _json_object_from_raw(raw)
+    except Exception:
+        assert_true(False, f"{label} parses cleanly")
+        return None
+    assert_true(True, f"{label} parses cleanly")
+    return obj
+
+
+def _validate_global_json_file(assert_true, label: str, path: Path):
+    return _load_validated_json_object(path, label, assert_true, check_permissions=True)
 
 
 def _validate_generated_mode(
@@ -1883,8 +1956,13 @@ def _validate_generated_mode(
     except OSError as exc:
         assert_true(False, f"Generated agent mode is readable: {exc}")
         return
-    assert_true(not raw.startswith(b"\xef\xbb\xbf"), "Generated agent mode has no BOM")
-    assert_true(b"\r" not in raw, "Generated agent mode uses LF line endings")
+    _assert_utf8_no_bom_lf(
+        raw,
+        assert_true,
+        "Generated agent mode has no BOM",
+        "Generated agent mode uses LF line endings",
+        require_utf8=False,
+    )
     text = raw.decode("utf-8", errors="replace")
     if isinstance(models, dict) and not models_err:
         assert_true(
@@ -1999,7 +2077,7 @@ def _validate_oc_instructions(
             )
 
 
-def _validate_oc_defaults(
+def _validate_oc_model_fields(
     assert_true,
     oc: dict,
     defaults: dict,
@@ -2029,6 +2107,15 @@ def _validate_oc_defaults(
             f"Global opencode.jsonc '{key}' matches defaults",
         )
 
+
+def _validate_oc_agents(
+    assert_true,
+    oc: dict,
+    defaults: dict,
+    expected: dict,
+    models: dict = None,
+    models_active: bool = False,
+):
     oc_agents = oc.get("agents")
     assert_true(
         oc_agents is None or isinstance(oc_agents, dict),
@@ -2047,46 +2134,65 @@ def _validate_oc_defaults(
                 and _json_equal(oc_agents.get(k), expected_agents.get(k)),
                 f"Global opencode.jsonc 'agents.{k}' matches defaults",
             )
-    if models_active:
-        title_model = (models.get("title") or {}).get("model")
-        title_auto = _is_auto_model(title_model)
-        actual_title = (
-            ((oc_agents or {}).get("title") or {}).get("model")
-            if isinstance(oc_agents, dict) and isinstance(oc_agents.get("title"), dict)
-            else None
-        )
-        expected_title = (
-            (expected_agents.get("title") or {}).get("model")
-            if isinstance(expected_agents.get("title"), dict)
-            else None
-        )
+    if not models_active:
+        return
+    title_model = (models.get("title") or {}).get("model")
+    title_auto = _is_auto_model(title_model)
+    actual_title = (
+        ((oc_agents or {}).get("title") or {}).get("model")
+        if isinstance(oc_agents, dict) and isinstance(oc_agents.get("title"), dict)
+        else None
+    )
+    expected_title = (
+        (expected_agents.get("title") or {}).get("model")
+        if isinstance(expected_agents.get("title"), dict)
+        else None
+    )
+    assert_true(
+        actual_title is None
+        if title_auto
+        else _json_equal(actual_title, expected_title),
+        "Global opencode.jsonc omits 'agents.title.model' when title.model is auto"
+        if title_auto
+        else "Global opencode.jsonc 'agents.title.model' matches models.json",
+    )
+
+
+def _validate_oc_commands(assert_true, oc: dict, defaults: dict, expected: dict):
+    defaults_commands = defaults.get("commands")
+    if not isinstance(defaults_commands, dict):
+        return
+    oc_commands = oc.get("commands")
+    assert_true(
+        isinstance(oc_commands, dict),
+        "Global opencode.jsonc 'commands' is an object",
+    )
+    expected_commands = (
+        expected.get("commands") if isinstance(expected.get("commands"), dict) else {}
+    )
+    for k in defaults_commands:
         assert_true(
-            actual_title is None
-            if title_auto
-            else _json_equal(actual_title, expected_title),
-            "Global opencode.jsonc omits 'agents.title.model' when title.model is auto"
-            if title_auto
-            else "Global opencode.jsonc 'agents.title.model' matches models.json",
+            isinstance(oc_commands, dict)
+            and _json_equal(oc_commands.get(k), expected_commands.get(k)),
+            f"Global opencode.jsonc 'commands.{k}' matches defaults",
         )
 
-    defaults_commands = defaults.get("commands")
-    if isinstance(defaults_commands, dict):
-        oc_commands = oc.get("commands")
-        assert_true(
-            isinstance(oc_commands, dict),
-            "Global opencode.jsonc 'commands' is an object",
-        )
-        expected_commands = (
-            expected.get("commands")
-            if isinstance(expected.get("commands"), dict)
-            else {}
-        )
-        for k in defaults_commands:
-            assert_true(
-                isinstance(oc_commands, dict)
-                and _json_equal(oc_commands.get(k), expected_commands.get(k)),
-                f"Global opencode.jsonc 'commands.{k}' matches defaults",
-            )
+
+def _validate_oc_defaults(
+    assert_true,
+    oc: dict,
+    defaults: dict,
+    expected: dict,
+    models: dict = None,
+    models_active: bool = False,
+):
+    _validate_oc_model_fields(
+        assert_true, oc, defaults, expected, models=models, models_active=models_active
+    )
+    _validate_oc_agents(
+        assert_true, oc, defaults, expected, models=models, models_active=models_active
+    )
+    _validate_oc_commands(assert_true, oc, defaults, expected)
 
 
 def _validate_oc_mcp(assert_true, oc: dict, expected: dict, mcp: dict = None):
@@ -2151,31 +2257,54 @@ def _validate_global_opencode(
 def _validate_gemini_mcp(home: Path, assert_true, mcp: dict = None, mcp_err: str = ""):
     if mcp_err or not isinstance(mcp, dict):
         return
-    gemini_dir = home / ".gemini"
-    settings_path = get_gemini_settings_path(home)
-    if gemini_dir.is_dir() or settings_path.is_file():
-        # Empty Gemini files parse as {} via get_json_state and are compared
-        # against the merged expectation like any other JSON object.
-        obj = _validate_global_json_file(
-            assert_true, "Gemini MCP settings", settings_path
-        )
+    for label, target_path, gate_dir, merge_fn, match_msg in _gemini_mcp_target_specs(
+        home
+    ):
+        if not (gate_dir.is_dir() or target_path.is_file()):
+            continue
+        # Empty files parse as {} and are compared against the merged expectation.
+        obj = _validate_global_json_file(assert_true, label, target_path)
         if obj is not None:
-            expected = _merge_gemini_settings_mcp(obj, mcp)
+            expected = merge_fn(obj, mcp)
             assert_true(
                 _json_equal(obj.get("mcpServers"), expected.get("mcpServers")),
-                "Gemini MCP settings 'mcpServers' matches dotagents/.agents/mcp.json",
+                match_msg,
             )
-    config_path = get_gemini_mcp_config_path(home)
-    if (gemini_dir / "config").is_dir() or config_path.is_file():
-        obj = _validate_global_json_file(
-            assert_true, "Gemini global MCP config", config_path
+
+
+def _validate_gemini_instructions(
+    home: Path,
+    dot_root: Path,
+    assert_true,
+    models: dict = None,
+    models_err: str = "",
+):
+    gemini_path = get_gemini_instructions_path(home)
+    if not (gemini_path.parent.is_dir() or gemini_path.is_file()):
+        return
+    assert_true(gemini_path.is_file(), "Gemini global instructions exists")
+    if not gemini_path.is_file():
+        return
+    try:
+        raw_gemini = gemini_path.read_bytes()
+    except OSError as exc:
+        assert_true(False, f"Gemini global instructions is readable: {exc}")
+        return
+    _assert_utf8_no_bom_lf(
+        raw_gemini,
+        assert_true,
+        "Gemini global instructions has no BOM",
+        "Gemini global instructions uses LF line endings",
+        require_utf8=False,
+    )
+    gemini_text = raw_gemini.decode("utf-8", errors="replace")
+    if isinstance(models, dict) and not models_err:
+        block_text, rule_err = _build_managed_instructions_block(dot_root, models)
+        assert_true(
+            (not rule_err)
+            and (gemini_text == _merge_managed_block(gemini_text, block_text)),
+            "Gemini global instructions managed block matches SSOT",
         )
-        if obj is not None:
-            expected = _merge_gemini_mcp_config(obj, mcp)
-            assert_true(
-                _json_equal(obj.get("mcpServers"), expected.get("mcpServers")),
-                "Gemini global MCP config 'mcpServers' matches dotagents/.agents/mcp.json",
-            )
 
 
 def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
@@ -2194,36 +2323,10 @@ def validate_global_dotagents(home: Path, assert_true, saved_opts: dict = None):
 
     _validate_global_links(home, assert_true, saved_opts)
     _validate_generated_mode(home, assert_true, models=models, models_err=models_err)
-
-    gemini_path = get_gemini_instructions_path(home)
-    if gemini_path.parent.is_dir() or gemini_path.is_file():
-        assert_true(gemini_path.is_file(), "Gemini global instructions exists")
-        if gemini_path.is_file():
-            try:
-                raw_gemini = gemini_path.read_bytes()
-            except OSError as exc:
-                assert_true(False, f"Gemini global instructions is readable: {exc}")
-            else:
-                assert_true(
-                    not raw_gemini.startswith(b"\xef\xbb\xbf"),
-                    "Gemini global instructions has no BOM",
-                )
-                assert_true(
-                    b"\r" not in raw_gemini,
-                    "Gemini global instructions uses LF line endings",
-                )
-                gemini_text = raw_gemini.decode("utf-8", errors="replace")
-                if isinstance(models, dict) and not models_err:
-                    block_text, rule_err = _build_managed_instructions_block(
-                        dot_root, models
-                    )
-                    assert_true(
-                        (not rule_err) and (block_text.strip() in gemini_text),
-                        "Gemini global instructions managed block matches SSOT",
-                    )
-
+    _validate_gemini_instructions(
+        home, dot_root, assert_true, models=models, models_err=models_err
+    )
     _validate_gemini_mcp(home, assert_true, mcp=mcp, mcp_err=mcp_err)
-
     _validate_global_opencode(
         home,
         assert_true,
@@ -2301,14 +2404,21 @@ def _strip_md_code(text: str) -> str:
 
 def _validate_md_links(doc_path: Path, text: str, label: str, assert_true):
     for lm in MD_LINK_RE.finditer(_strip_md_code(text)):
-        lt = lm.group(1).strip()
-        if lt.startswith("<") and ">" in lt:
-            lt = lt[1 : lt.index(">")]
-        lt = re.sub(r"#.*$", "", lt.split()[0] if lt.split() else "")
-        if lt and not re.match(r"^(https?://|#|mailto:)", lt) and not os.path.isabs(lt):
+        raw_target = lm.group(1).strip()
+        if raw_target.startswith("<") and ">" in raw_target:
+            target = raw_target[1 : raw_target.index(">")]
+        else:
+            parts = raw_target.split()
+            target = parts[0] if parts else ""
+        target = re.sub(r"#.*$", "", target)
+        if (
+            target
+            and not re.match(r"^(https?://|#|mailto:)", target)
+            and not os.path.isabs(target)
+        ):
             assert_true(
-                (doc_path.parent / unquote(lt)).exists(),
-                f"{label}: link '{lt}' resolves",
+                (doc_path.parent / unquote(target)).exists(),
+                f"{label}: link '{target}' resolves",
             )
 
 
@@ -2489,11 +2599,14 @@ def _validate_markdownlint_config(assert_true):
     )
     if not ml_cfg.is_file():
         return
-    ml_st = get_json_state(ml_cfg)
-    assert_true(
-        (not ml_st["error"]) and (not ml_st["has_bom"]) and (ml_st["obj"] is not None),
-        "nvim/.markdownlint.json is valid UTF-8 JSON without BOM",
-    )
+    try:
+        raw = ml_cfg.read_bytes()
+        valid = not raw.startswith(b"\xef\xbb\xbf")
+        if valid:
+            _json_object_from_raw(raw)
+    except Exception:
+        valid = False
+    assert_true(valid, "nvim/.markdownlint.json is valid UTF-8 JSON without BOM")
 
 
 def _validate_manifests(dot_root: Path, assert_true):
@@ -2542,12 +2655,7 @@ def _has_python310_paren_with(source_text: str) -> bool:
     return False
 
 
-def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = ""):
-    rel = (
-        to_slash(pyf.relative_to(REPO_ROOT))
-        if is_subpath(pyf, REPO_ROOT)
-        else to_slash(pyf)
-    )
+def _collect_python_ast_facts(tree):
     imported, loaded = set(), set()
     name_stmt_counts = {}
     seen_defs, dup_defs = set(), []
@@ -2581,7 +2689,10 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
                 stmt, (ast.FunctionDef, ast.AsyncFunctionDef)
             ) and not stmt.name.startswith("__"):
                 top_fn_entries.append((stmt.name, s_loads))
+    return imported, loaded, name_stmt_counts, seen_defs, dup_defs, top_fn_entries
 
+
+def _check_python_import_hygiene(rel: str, imported: set, loaded: set, assert_true):
     unused_imports = sorted(imported - loaded)
     if unused_imports:
         for name in unused_imports:
@@ -2589,6 +2700,8 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
     elif imported:
         assert_true(True, f"{rel}: all {len(imported)} imports are used")
 
+
+def _check_python_dup_defs(rel: str, seen_defs: set, dup_defs: list, assert_true):
     if dup_defs:
         for name in dup_defs:
             assert_true(False, f"{rel}: no duplicate top-level definition '{name}'")
@@ -2597,17 +2710,10 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
             True, f"{rel}: no duplicate top-level definitions ({len(seen_defs)})"
         )
 
-    if source_text:
-        if _has_python310_paren_with(source_text):
-            assert_true(
-                False,
-                f"{rel}: Python 3.8 compatibility forbids parenthesized 'with (...)'",
-            )
-        else:
-            assert_true(True, f"{rel}: no Python 3.10+ parenthesized with")
 
-    if pyf.parent.name == "tests":
-        return
+def _check_python_dead_functions(
+    rel: str, top_fn_entries: list, name_stmt_counts: dict, assert_true
+):
     dead_fns = [
         name
         for name, s_loads in top_fn_entries
@@ -2623,6 +2729,35 @@ def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = "
         assert_true(
             True, f"{rel}: all {len(top_fn_entries)} top-level functions are used"
         )
+
+
+def _check_python_ast_hygiene(pyf: Path, tree, assert_true, source_text: str = ""):
+    rel = (
+        to_slash(pyf.relative_to(REPO_ROOT))
+        if is_subpath(pyf, REPO_ROOT)
+        else to_slash(pyf)
+    )
+    (
+        imported,
+        loaded,
+        name_stmt_counts,
+        seen_defs,
+        dup_defs,
+        top_fn_entries,
+    ) = _collect_python_ast_facts(tree)
+    _check_python_import_hygiene(rel, imported, loaded, assert_true)
+    _check_python_dup_defs(rel, seen_defs, dup_defs, assert_true)
+    if source_text:
+        if _has_python310_paren_with(source_text):
+            assert_true(
+                False,
+                f"{rel}: Python 3.8 compatibility forbids parenthesized 'with (...)'",
+            )
+        else:
+            assert_true(True, f"{rel}: no Python 3.10+ parenthesized with")
+    if pyf.parent.name == "tests":
+        return
+    _check_python_dead_functions(rel, top_fn_entries, name_stmt_counts, assert_true)
 
 
 def _validate_doc_file(
@@ -2731,10 +2866,13 @@ def _validate_python_files(
     for pyf in py_files:
         rel_py = to_slash(pyf.relative_to(REPO_ROOT))
         raw_py = _read_cached_bytes(pyf, raw_cache)
-        assert_true(
-            not raw_py.startswith(b"\xef\xbb\xbf"), f"{rel_py}: UTF-8 without BOM"
+        _assert_utf8_no_bom_lf(
+            raw_py,
+            assert_true,
+            f"{rel_py}: UTF-8 without BOM",
+            f"{rel_py}: LF line endings (no CR)",
+            require_utf8=False,
         )
-        assert_true(b"\r" not in raw_py, f"{rel_py}: LF line endings (no CR)")
         try:
             source_py = raw_py.decode("utf-8")
             tree = ast.parse(source_py, filename=str(pyf), feature_version=(3, 8))
@@ -2744,7 +2882,7 @@ def _validate_python_files(
             assert_true(False, f"{rel_py}: syntax/encoding error: {exc}")
 
 
-def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = None):
+def _validate_setup_cmd(assert_true, raw_cache: dict = None):
     setup_cmd = REPO_ROOT / "setup.cmd"
     assert_true(setup_cmd.is_file(), "setup.cmd exists")
     if setup_cmd.is_file():
@@ -2754,6 +2892,38 @@ def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = Non
         )
         assert_true(_is_crlf(raw_cmd), "setup.cmd: CRLF line endings")
 
+
+def _check_shell_batch(checker: str, items: list, assert_true):
+    if len(items) == 1:
+        sf, rel = items[0]
+        ok = (
+            subprocess.run([checker, "-n", str(sf)], capture_output=True).returncode
+            == 0
+        )
+        assert_true(ok, f"{rel}: passes {Path(checker).name} -n")
+        return
+    # Batch syntax checks in a single shell invocation; report per-file status.
+    script = 'for f in "$@"; do if "$0" -n "$f" 2>/dev/null; then printf "OK\\t%s\\n" "$f"; else printf "FAIL\\t%s\\n" "$f"; fi; done'
+    res = subprocess.run(
+        [checker, "-c", script, checker] + [str(sf) for sf, _ in items],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    statuses = {}
+    for line in res.stdout.splitlines():
+        if "\t" in line:
+            st, path_str = line.split("\t", 1)
+            statuses[path_str] = st == "OK"
+    for sf, rel in items:
+        assert_true(
+            statuses.get(str(sf), False),
+            f"{rel}: passes {Path(checker).name} -n",
+        )
+
+
+def _validate_shell_files(repo_files: list, assert_true, raw_cache: dict = None):
     sh_exe, bash_exe = find_posix_sh(), find_posix_bash()
     shell_files = _shell_files(repo_files)
     assert_true(len(shell_files) > 0, f"Found {len(shell_files)} shell/hook files")
@@ -2761,8 +2931,13 @@ def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = Non
     for sf in shell_files:
         rel = to_slash(sf.relative_to(REPO_ROOT))
         raw = _read_cached_bytes(sf, raw_cache)
-        assert_true(not raw.startswith(b"\xef\xbb\xbf"), f"{rel}: UTF-8 without BOM")
-        assert_true(b"\r" not in raw, f"{rel}: LF line endings (no CR)")
+        _assert_utf8_no_bom_lf(
+            raw,
+            assert_true,
+            f"{rel}: UTF-8 without BOM",
+            f"{rel}: LF line endings (no CR)",
+            require_utf8=False,
+        )
         first_line = (
             raw.splitlines()[0].decode("utf-8", errors="replace") if raw else ""
         )
@@ -2770,34 +2945,39 @@ def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = Non
         if checker:
             shell_batches.setdefault(checker, []).append((sf, rel))
     for checker, items in shell_batches.items():
-        if len(items) == 1:
-            sf, rel = items[0]
-            ok = (
-                subprocess.run([checker, "-n", str(sf)], capture_output=True).returncode
-                == 0
-            )
-            assert_true(ok, f"{rel}: passes {Path(checker).name} -n")
-        else:
-            # Batch syntax checks in a single shell invocation; report per-file status.
-            script = 'for f in "$@"; do if "$0" -n "$f" 2>/dev/null; then printf "OK\\t%s\\n" "$f"; else printf "FAIL\\t%s\\n" "$f"; fi; done'
-            res = subprocess.run(
-                [checker, "-c", script, checker] + [str(sf) for sf, _ in items],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            statuses = {}
-            for line in res.stdout.splitlines():
-                if "\t" in line:
-                    st, path_str = line.split("\t", 1)
-                    statuses[path_str] = st == "OK"
-            for sf, rel in items:
-                assert_true(
-                    statuses.get(str(sf), False),
-                    f"{rel}: passes {Path(checker).name} -n",
-                )
+        _check_shell_batch(checker, items, assert_true)
 
+
+def _parse_ps1_files(ps1_to_parse: list, ps_exe: str, assert_true):
+    env = os.environ.copy()
+    env["DOTFILES_PS1_FILES"] = json.dumps([str(pf) for pf, _ in ps1_to_parse])
+    cmd = (
+        "$files = ConvertFrom-Json $env:DOTFILES_PS1_FILES; "
+        "foreach ($f in $files) { "
+        "$t=$null;$e=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile($f,[ref]$t,[ref]$e); "
+        'Write-Output ((@($e).Count -eq 0).ToString() + "`t" + $f) }'
+    )
+    res = subprocess.run(
+        [ps_exe, "-NoProfile", "-Command", cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    ps_statuses = {}
+    for line in res.stdout.splitlines():
+        if "\t" in line:
+            st, path_str = line.split("\t", 1)
+            ps_statuses[path_str] = st.strip().lower() == "true"
+    for pf, rel in ps1_to_parse:
+        assert_true(
+            res.returncode == 0 and ps_statuses.get(str(pf), False),
+            f"{rel}: parses without errors",
+        )
+
+
+def _validate_ps1_files(repo_files: list, assert_true, raw_cache: dict = None):
     ps_exe = shutil.which("powershell.exe") if IS_WINDOWS else None
     ps1_files = [p for p in repo_files if p.suffix == ".ps1"]
     ps1_to_parse = []
@@ -2809,32 +2989,13 @@ def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = Non
         if ps_exe:
             ps1_to_parse.append((pf, rel))
     if ps1_to_parse and ps_exe:
-        env = os.environ.copy()
-        env["DOTFILES_PS1_FILES"] = json.dumps([str(pf) for pf, _ in ps1_to_parse])
-        cmd = (
-            "$files = ConvertFrom-Json $env:DOTFILES_PS1_FILES; "
-            "foreach ($f in $files) { "
-            "$t=$null;$e=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile($f,[ref]$t,[ref]$e); "
-            'Write-Output ((@($e).Count -eq 0).ToString() + "`t" + $f) }'
-        )
-        res = subprocess.run(
-            [ps_exe, "-NoProfile", "-Command", cmd],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-        ps_statuses = {}
-        for line in res.stdout.splitlines():
-            if "\t" in line:
-                st, path_str = line.split("\t", 1)
-                ps_statuses[path_str] = st.strip().lower() == "true"
-        for pf, rel in ps1_to_parse:
-            assert_true(
-                res.returncode == 0 and ps_statuses.get(str(pf), False),
-                f"{rel}: parses without errors",
-            )
+        _parse_ps1_files(ps1_to_parse, ps_exe, assert_true)
+
+
+def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = None):
+    _validate_setup_cmd(assert_true, raw_cache=raw_cache)
+    _validate_shell_files(repo_files, assert_true, raw_cache=raw_cache)
+    _validate_ps1_files(repo_files, assert_true, raw_cache=raw_cache)
 
 
 LUA_SYNTAX_SCRIPT = (
@@ -2928,9 +3089,7 @@ def _run_stylua_check(
     return []
 
 
-def _validate_text_and_lua_files(
-    repo_files: list, assert_true, raw_cache: dict = None, printer=print
-):
+def _validate_text_files(repo_files: list, assert_true, raw_cache: dict = None):
     for nf in [
         p
         for p in repo_files
@@ -2939,16 +3098,12 @@ def _validate_text_and_lua_files(
     ]:
         rel = to_slash(nf.relative_to(REPO_ROOT))
         raw_nf = _read_cached_bytes(nf, raw_cache)
-        valid_utf8_no_bom = not raw_nf.startswith(
-            (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
+        _assert_utf8_no_bom_lf(
+            raw_nf,
+            assert_true,
+            f"{rel}: UTF-8 without BOM",
+            f"{rel}: LF line endings (no CR)",
         )
-        if valid_utf8_no_bom:
-            try:
-                raw_nf.decode("utf-8")
-            except UnicodeDecodeError:
-                valid_utf8_no_bom = False
-        assert_true(valid_utf8_no_bom, f"{rel}: UTF-8 without BOM")
-        assert_true(b"\r" not in raw_nf, f"{rel}: LF line endings (no CR)")
         if nf.suffix == ".json":
             try:
                 json.loads(raw_nf.decode("utf-8"))
@@ -2956,21 +3111,13 @@ def _validate_text_and_lua_files(
             except ValueError as exc:
                 assert_true(False, f"{rel}: JSON syntax error: {exc}")
 
-    lua_files = [p for p in repo_files if p.suffix == ".lua"]
-    nvim_dir = REPO_ROOT / "nvim"
-    stylua_cfg = nvim_dir / "stylua.toml"
-    stylua_exe = _find_stylua()
 
-    with ThreadPoolExecutor(max_workers=2) as lua_pool:
-        f_syn = lua_pool.submit(_validate_lua_files, lua_files)
-        f_sty = lua_pool.submit(
-            _run_stylua_check, lua_files, stylua_exe, stylua_cfg, nvim_dir
-        )
-        for item in f_syn.result() + f_sty.result():
-            if item[0] == "assert":
-                assert_true(item[1], item[2])
-            else:
-                printer(item[1])
+def _emit_validation_events(events: list, assert_true, printer):
+    for item in events:
+        if item[0] == "assert":
+            assert_true(item[1], item[2])
+        else:
+            printer(item[1])
 
 
 def _validate_portability_and_secrets(
@@ -3107,13 +3254,19 @@ def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict =
         fn(_buf_assert, _buf_print)
         return events
 
+    lua_files = [p for p in repo_files if p.suffix == ".lua"]
+    nvim_dir = REPO_ROOT / "nvim"
+    stylua_cfg = nvim_dir / "stylua.toml"
+    stylua_exe = _find_stylua()
     stages = [
         lambda a, _p: _validate_python_files(
             repo_files, setup_py, a, raw_cache=raw_cache
         ),
         lambda a, _p: _validate_shell_and_ps1(repo_files, a, raw_cache=raw_cache),
-        lambda a, p: _validate_text_and_lua_files(
-            repo_files, a, raw_cache=raw_cache, printer=p
+        lambda a, _p: _validate_text_files(repo_files, a, raw_cache=raw_cache),
+        lambda a, p: _emit_validation_events(_validate_lua_files(lua_files), a, p),
+        lambda a, p: _emit_validation_events(
+            _run_stylua_check(lua_files, stylua_exe, stylua_cfg, nvim_dir), a, p
         ),
         lambda a, p: _validate_portability_and_secrets(
             repo_files, a, raw_cache=raw_cache, printer=p
@@ -3151,6 +3304,7 @@ def run_validate(skip_global: bool) -> int:
         _validate_manifests(dot_root, assert_true)
         _validate_repo_docs_and_structure(assert_true)
         _validate_encodings_and_git(repo_files, assert_true, raw_cache=val_cache["raw"])
+        val_cache["raw"] = {}
 
         print("\n== Global wiring ==")
         if skip_global:
@@ -3225,10 +3379,17 @@ def read_saved_state():
                         f"[WARN] Ignoring unknown saved module '{tok}' in {STATE_FILE}",
                         file=sys.stderr,
                     )
-        opts = {
-            "skip_claude": bool(data.get("skip_claude", False)),
-            "skip_hook": bool(data.get("skip_hook", False)),
-        }
+        opts = {}
+        for key in ("skip_claude", "skip_hook"):
+            val = data.get(key, False)
+            if isinstance(val, bool):
+                opts[key] = val
+            else:
+                print(
+                    f"[WARN] Ignoring non-boolean saved option '{key}' in {STATE_FILE}",
+                    file=sys.stderr,
+                )
+                opts[key] = False
         return (len(mods) > 0), mods, opts
     except Exception as exc:
         print(f"[WARN] Could not read {STATE_FILE}: {exc}", file=sys.stderr)
@@ -3548,67 +3709,138 @@ def _sync_git_hooks_path(
                 print("[WARN] Failed to unset git core.hooksPath", file=sys.stderr)
 
 
-def main(argv: list) -> int:
-    opts, raw_tokens, parse_err = _parse_cli_args(argv)
-    if parse_err is not None:
-        return parse_err
-
-    if opts["help"]:
-        show_help()
-        return 0
-    if opts["test"]:
-        test_conflicts = [
-            flag
-            for key, flag in CANONICAL_FLAGS.items()
-            if key not in {"help", "test"} and opts[key]
+def _run_test_mode(opts: dict, raw_tokens: list) -> int:
+    test_conflicts = [
+        flag
+        for key, flag in CANONICAL_FLAGS.items()
+        if key not in {"help", "test"} and opts[key]
+    ]
+    if test_conflicts or raw_tokens:
+        print(
+            f"Cannot combine --test with setup flags or module arguments ({', '.join(test_conflicts) or 'module names'}).",
+            file=sys.stderr,
+        )
+        return 1
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            str(REPO_ROOT / "tests"),
         ]
-        if test_conflicts or raw_tokens:
-            print(
-                f"Cannot combine --test with setup flags or module arguments ({', '.join(test_conflicts) or 'module names'}).",
-                file=sys.stderr,
-            )
-            return 1
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "unittest",
-                "discover",
-                "-s",
-                str(REPO_ROOT / "tests"),
-            ]
-        ).returncode
+    ).returncode
 
-    flag_err = _validate_cli_flags(opts, raw_tokens)
-    if flag_err is not None:
-        return flag_err
-    if opts["validate"]:
-        return run_validate(opts["skip_global"])
 
-    explicit = None
+def _resolve_explicit_modules(opts: dict, raw_tokens: list):
     if opts["all"]:
-        explicit = list(MODULE_MAP)
-    elif raw_tokens:
-        try:
-            explicit = resolve_modules(raw_tokens)
-            if not explicit:
-                print("No valid modules specified.", file=sys.stderr)
-                return 1
-        except ValueError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
+        return list(MODULE_MAP), None
+    if not raw_tokens:
+        return None, None
+    try:
+        explicit = resolve_modules(raw_tokens)
+        if not explicit:
+            print("No valid modules specified.", file=sys.stderr)
+            return None, 1
+        return explicit, None
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return None, 1
 
-    in_worktree = is_linked_git_worktree()
+
+def _worktree_guard_error(opts: dict, in_worktree: bool):
     if in_worktree and (not opts["check"]) and (not opts["allow_worktree"]):
         print(
             f"[ERROR] Refusing to apply global links/configs from a linked git worktree ({REPO_ROOT}). Run from the main checkout or pass --allow-worktree.",
             file=sys.stderr,
         )
         return 1
+    return None
 
+
+def _effective_skip_flag(cli_skip: bool, cli_no_skip: bool, saved: bool) -> bool:
+    if cli_skip:
+        return True
+    if cli_no_skip:
+        return False
+    return saved
+
+
+def _apply_modules(
+    selected_modules: list,
+    home: Path,
+    check_only: bool,
+    effective_skip_claude: bool,
+):
+    all_rows, all_ok, succeeded_modules = [], True, []
+    for mod in selected_modules:
+        ok, rows = MODULE_MAP[mod]["sync"](home, check_only, effective_skip_claude)
+        all_rows.extend(rows)
+        all_ok = all_ok and ok
+        if ok:
+            succeeded_modules.append(mod)
+    return all_rows, all_ok, succeeded_modules
+
+
+def _finalize_apply(
+    opts: dict,
+    saved: list,
+    selected_modules: list,
+    succeeded_modules: list,
+    all_ok: bool,
+    is_full_selection: bool,
+    is_explicit_subset: bool,
+    effective_skip_claude: bool,
+    effective_skip_hook: bool,
+):
+    if succeeded_modules:
+        to_save = _selection_to_save(
+            opts,
+            saved,
+            selected_modules,
+            succeeded_modules,
+            all_ok,
+            is_full_selection,
+            is_explicit_subset,
+        )
+        if to_save is not None:
+            try:
+                write_saved_state(to_save, effective_skip_claude, effective_skip_hook)
+            except OSError as exc:
+                print(
+                    f"[ERROR] Failed to write {STATE_FILE}: {exc}",
+                    file=sys.stderr,
+                )
+                all_ok = False
+    _sync_git_hooks_path(opts, effective_skip_hook, succeeded_modules)
+    return all_ok
+
+
+def main(argv: list) -> int:
+    opts, raw_tokens, parse_err = _parse_cli_args(argv)
+    if parse_err is not None:
+        return parse_err
+    if opts["help"]:
+        show_help()
+        return 0
+    if opts["test"]:
+        return _run_test_mode(opts, raw_tokens)
+    flag_err = _validate_cli_flags(opts, raw_tokens)
+    if flag_err is not None:
+        return flag_err
+    if opts["validate"]:
+        return run_validate(opts["skip_global"])
+
+    explicit, explicit_err = _resolve_explicit_modules(opts, raw_tokens)
+    if explicit_err is not None:
+        return explicit_err
+    in_worktree = is_linked_git_worktree()
+    guard_err = _worktree_guard_error(opts, in_worktree)
+    if guard_err is not None:
+        return guard_err
     if opts["update"]:
         return _run_update_mode(opts, explicit, raw_tokens)
-
     if in_worktree and (not opts["check"]):
         print(
             f"[WARN] Running setup from a linked git worktree ({REPO_ROOT}); global links and configs will point to this worktree.",
@@ -3616,61 +3848,38 @@ def main(argv: list) -> int:
         )
 
     found_saved, saved, saved_opts = read_saved_state()
-    effective_skip_claude = (
-        True
-        if opts["skip_claude"]
-        else (False if opts["no_skip_claude"] else saved_opts["skip_claude"])
+    effective_skip_claude = _effective_skip_flag(
+        opts["skip_claude"], opts["no_skip_claude"], saved_opts["skip_claude"]
     )
-    effective_skip_hook = (
-        True
-        if opts["skip_hook"]
-        else (False if opts["no_skip_hook"] else saved_opts["skip_hook"])
+    effective_skip_hook = _effective_skip_flag(
+        opts["skip_hook"], opts["no_skip_hook"], saved_opts["skip_hook"]
     )
-
     is_full_selection = opts["all"] or (
         explicit is None and not opts["sync_saved"] and not opts["check"]
     )
     is_explicit_subset = (explicit is not None) and (not opts["all"])
-
     selected_modules, selection_err = _resolve_selection(
         opts, found_saved, saved, explicit
     )
     if selected_modules is None:
         return selection_err
 
-    home, all_rows, all_ok, succeeded_modules = get_home_dir(), [], True, []
-
-    for mod in selected_modules:
-        ok, rows = MODULE_MAP[mod]["sync"](home, opts["check"], effective_skip_claude)
-        all_rows.extend(rows)
-        all_ok = all_ok and ok
-        if ok:
-            succeeded_modules.append(mod)
-
+    home = get_home_dir()
+    all_rows, all_ok, succeeded_modules = _apply_modules(
+        selected_modules, home, opts["check"], effective_skip_claude
+    )
     if not opts["check"]:
-        if succeeded_modules:
-            to_save = _selection_to_save(
-                opts,
-                saved,
-                selected_modules,
-                succeeded_modules,
-                all_ok,
-                is_full_selection,
-                is_explicit_subset,
-            )
-            if to_save is not None:
-                try:
-                    write_saved_state(
-                        to_save, effective_skip_claude, effective_skip_hook
-                    )
-                except OSError as exc:
-                    print(
-                        f"[ERROR] Failed to write {STATE_FILE}: {exc}",
-                        file=sys.stderr,
-                    )
-                    all_ok = False
-        _sync_git_hooks_path(opts, effective_skip_hook, succeeded_modules)
-
+        all_ok = _finalize_apply(
+            opts,
+            saved,
+            selected_modules,
+            succeeded_modules,
+            all_ok,
+            is_full_selection,
+            is_explicit_subset,
+            effective_skip_claude,
+            effective_skip_hook,
+        )
     print_table(
         f"Dotfiles setup summary ({'check-only' if opts['check'] else 'apply'}) - modules: {', '.join(selected_modules)}",
         all_rows,

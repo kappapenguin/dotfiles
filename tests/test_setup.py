@@ -119,6 +119,18 @@ class _TempWorkspaceMixin:
     def xdg_env(self, home):
         return mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")})
 
+    @contextlib.contextmanager
+    def dotagents_env(self, root, home):
+        with mock.patch.object(SETUP, "REPO_ROOT", root):
+            with self.xdg_env(home):
+                yield
+
+    @contextlib.contextmanager
+    def captured_stdio(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            yield stdout, stderr
+
     def make_dotagents_workspace(self, models_obj=None, mcp_obj=None):
         base = self.make_temp_dir()
         root = base / "repo"
@@ -550,6 +562,28 @@ class SavedStateTests(_TempWorkspaceMixin, unittest.TestCase):
                     (False, [], {"skip_claude": False, "skip_hook": False}),
                     SETUP.read_saved_state(),
                 )
+
+    def test_non_bool_saved_skip_flags_warn_and_default_false(self):
+        sf = self.make_temp_dir() / "state.json"
+        sf.write_text(
+            json.dumps(
+                {
+                    "modules": ["nvim"],
+                    "skip_claude": "false",
+                    "skip_hook": "true",
+                }
+            ),
+            encoding="utf-8",
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(SETUP, "STATE_FILE", sf):
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(
+                    (True, ["nvim"], {"skip_claude": False, "skip_hook": False}),
+                    SETUP.read_saved_state(),
+                )
+        self.assertIn("non-boolean saved option 'skip_claude'", stderr.getvalue())
+        self.assertIn("non-boolean saved option 'skip_hook'", stderr.getvalue())
 
     def test_unknown_module_is_ignored_while_preserving_valid_modules_and_flags(self):
         sf = self.make_temp_dir() / "state.json"
@@ -1177,7 +1211,7 @@ class DotagentsSyncE2ETests(_TempWorkspaceMixin, unittest.TestCase):
 
 class GeminiInstructionsTests(_TempWorkspaceMixin, unittest.TestCase):
     def _sync(self, root, home):
-        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
+        with self.dotagents_env(root, home):
             with contextlib.redirect_stderr(io.StringIO()):
                 ok, rows = SETUP.sync_dotagents(
                     home, check_only=False, skip_claude=True
@@ -1187,7 +1221,7 @@ class GeminiInstructionsTests(_TempWorkspaceMixin, unittest.TestCase):
 
     def _validate(self, root, home):
         failures = []
-        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
+        with self.dotagents_env(root, home):
             with contextlib.redirect_stdout(io.StringIO()):
                 SETUP.validate_global_dotagents(
                     home,
@@ -1222,6 +1256,20 @@ class GeminiInstructionsTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn(SETUP.MANAGED_BLOCK_END, text)
         self.assertGreater(text.index("below"), text.index(SETUP.MANAGED_BLOCK_END))
         self.assertEqual([], self._validate(root, home))
+
+    def test_duplicate_managed_blocks_fail_validation(self):
+        root, home = self.make_dotagents_workspace()
+        gemini_path = SETUP.get_gemini_instructions_path(home)
+        gemini_path.parent.mkdir()
+        gemini_path.write_text("# Custom\n", encoding="utf-8")
+        self._sync(root, home)
+        text = gemini_path.read_text(encoding="utf-8")
+        duplicate = text[text.index(SETUP.MANAGED_BLOCK_START) :]
+        gemini_path.write_text(text + "\n" + duplicate, encoding="utf-8")
+        failures = self._validate(root, home)
+        self.assertTrue(
+            any("managed block matches SSOT" in m for m in failures), failures
+        )
 
 
 class BackupRotationTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -1630,6 +1678,32 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("README.md", files)
         self.assertIn("keep.txt", files)
         self.assertNotIn("HANDOFF.md", files)
+
+    def test_git_listing_excludes_untracked_temp_and_metadata_files(self):
+        root = self.make_temp_dir()
+        names = (
+            "keep.md",
+            "notes.tmp",
+            ".DS_Store",
+            "Thumbs.db",
+            "HANDOFF.md",
+            "cache.pyc",
+        )
+        for name in names:
+            (root / name).write_text("x\n", encoding="utf-8")
+        listing = b"\x00".join(name.encode("utf-8") for name in names)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
+            stack.enter_context(
+                mock.patch.object(SETUP, "STATE_FILE", root / ".dots.json")
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP, "_run_git", return_value=_proc_result(stdout=listing)
+                )
+            )
+            files = {p.name for p in SETUP.get_repo_files()}
+        self.assertEqual({"keep.md"}, files)
 
 
 class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -2097,6 +2171,15 @@ class RepoDocsStructureTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertTrue(
             any("link 'missing.md' resolves" in m for m in self._failures(root))
         )
+
+    def test_angle_bracket_link_with_spaces_resolves(self):
+        root = self._make_repo()
+        docs = root / "docs"
+        docs.mkdir()
+        (docs / "my file.md").write_text("# doc\n", encoding="utf-8")
+        with open(root / "README.md", "a", encoding="utf-8", newline="\n") as f:
+            f.write("[doc](<docs/my file.md>)\n[sec](<docs/my file.md#part>)\n")
+        self.assertEqual([], self._failures(root))
 
 
 class PythonAstHygieneTests(_TempWorkspaceMixin, unittest.TestCase):
@@ -2652,6 +2735,59 @@ class DefaultsLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("Missing defaults manifest", err)
 
 
+class Wave3RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_opencode_preparation_errors_leave_generated_mode_untouched(self):
+        for case in ("corrupt_json", "invalid_defaults"):
+            with self.subTest(case=case):
+                root, home = self.make_dotagents_workspace()
+                mode_path = home / ".config" / SETUP.GENERATED_MODE_REL
+                mode_path.parent.mkdir(parents=True)
+                mode_path.write_text("stale\n", encoding="utf-8")
+                oc_path = home / ".config" / "opencode" / "opencode.jsonc"
+                oc_path.parent.mkdir(parents=True, exist_ok=True)
+                if case == "corrupt_json":
+                    oc_path.write_text("{bad json\n", encoding="utf-8")
+                else:
+                    defaults_path = (
+                        root / "dotagents" / ".agents" / "opencode.defaults.json"
+                    )
+                    defaults_path.write_text("[]\n", encoding="utf-8")
+                with self.dotagents_env(root, home):
+                    with self.captured_stdio():
+                        ok, rows = SETUP.sync_dotagents(
+                            home, check_only=False, skip_claude=True
+                        )
+                self.assertFalse(ok)
+                self.assertEqual("stale\n", mode_path.read_text(encoding="utf-8"))
+                if case == "corrupt_json":
+                    self.assertEqual("{bad json\n", oc_path.read_text(encoding="utf-8"))
+                    expected_components = {"OpenCode instructions"}
+                else:
+                    self.assertFalse(oc_path.exists())
+                    expected_components = {"OpenCode defaults"}
+                self.assertTrue(
+                    any(
+                        r[0] in expected_components and r[2] == "[ERROR]" for r in rows
+                    ),
+                    rows,
+                )
+
+    def test_windows_registry_env_resolves_mcp_requirements(self):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP,
+                    "_read_windows_user_env",
+                    return_value={"TEST_DEMO_MCP_TOKEN": "token"},
+                )
+            )
+            stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
+            stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", True))
+            active, managed = SETUP._resolve_active_mcp_servers(make_mcp())
+        self.assertEqual(["demo-local"], list(active))
+        self.assertEqual(["demo-local", "demo-remote"], managed)
+
+
 class Wave2ReviewRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_sync_json_object_check_only_flags_permissive_sensitive_mode(self):
         root = self.make_temp_dir()
@@ -2665,9 +2801,12 @@ class Wave2ReviewRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
             "error": None,
         }
         fake_stat = types.SimpleNamespace(st_mode=0o100644)
-        with mock.patch.object(SETUP, "IS_WINDOWS", False), mock.patch.object(
-            SETUP.os, "stat", return_value=fake_stat
-        ), mock.patch.object(SETUP.os, "chmod") as mock_chmod:
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", False))
+            stack.enter_context(
+                mock.patch.object(SETUP.os, "stat", return_value=fake_stat)
+            )
+            mock_chmod = stack.enter_context(mock.patch.object(SETUP.os, "chmod"))
             row = SETUP.sync_json_object(
                 "opencode", path, desired, state, check_only=True
             )

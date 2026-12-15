@@ -53,6 +53,15 @@ vim.opt.tabstop = 2
 vim.opt.shiftwidth = 2
 vim.opt.expandtab = true
 
+local function apply_win_options(buf)
+  -- Window-local options must be applied to every window displaying the buffer.
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    vim.wo[win].spell = false
+    vim.wo[win].wrap = true
+    vim.wo[win].breakindent = true
+  end
+end
+
 local function options(ev, expandtab)
   local buf = ev and ev.buf or 0
   local bo = vim.bo[buf]
@@ -66,12 +75,7 @@ local function options(ev, expandtab)
   bo.shiftwidth = 2
   bo.expandtab = expandtab
 
-  -- Window-local options must be applied to every window displaying the buffer.
-  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-    vim.wo[win].spell = false
-    vim.wo[win].wrap = true
-    vim.wo[win].breakindent = true
-  end
+  apply_win_options(buf)
 end
 
 local tab_filetypes = {
@@ -94,9 +98,7 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
   pattern = "*",
   callback = function(ev)
     if vim.bo[ev.buf].buftype == "" then
-      vim.wo[0].spell = false
-      vim.wo[0].wrap = true
-      vim.wo[0].breakindent = true
+      apply_win_options(ev.buf)
     end
   end,
 })

@@ -10,10 +10,8 @@ return {
       vim.api.nvim_create_autocmd("BufWritePost", {
         group = dioxus_cache_group,
         pattern = "Dioxus.toml",
-        callback = function(ev)
-          if vim.fs.basename(ev.file) == "Dioxus.toml" then
-            dioxus_cache = {}
-          end
+        callback = function()
+          dioxus_cache = {}
         end,
       })
       vim.api.nvim_create_autocmd("DirChanged", {
@@ -31,7 +29,7 @@ return {
         end
         local found = vim.fs.find("Dioxus.toml", {
           upward = true,
-          path = ctx.filename,
+          path = dir or ctx.filename,
           stop = home_stop,
         })[1] ~= nil
         if dir then
