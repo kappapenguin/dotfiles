@@ -36,6 +36,14 @@ def get_generated_mode_path(home: Path) -> Path:
     return get_xdg_config_dir(home) / runtime.GENERATED_MODE_REL
 
 
+def get_generated_local_mode_path(home: Path) -> Path:
+    return get_xdg_config_dir(home) / runtime.GENERATED_LOCAL_MODE_REL
+
+
+def get_generated_local_opencode_config_path(home: Path) -> Path:
+    return get_xdg_config_dir(home) / runtime.GENERATED_LOCAL_OPENCODE_REL
+
+
 def get_gemini_instructions_path(home: Path) -> Path:
     return home / ".gemini" / "GEMINI.md"
 
@@ -120,6 +128,44 @@ def _is_excluded_repo_file(path: Path) -> bool:
     return path.name in {".DS_Store", "Thumbs.db", "HANDOFF.md"}
 
 
+def _filter_git_files(root, files, run_git):
+    if not any(p.is_symlink() for p in files):
+        return files
+    tracked_res = run_git(
+        ["-c", "core.quotepath=false", "ls-files", "-z", "--cached"],
+        capture_output=True,
+    )
+    tracked = set()
+    if tracked_res is not None and tracked_res.returncode == 0:
+        tracked = {
+            root / raw.decode("utf-8", errors="surrogateescape")
+            for raw in tracked_res.stdout.split(b"\x00")
+            if raw
+        }
+    return [p for p in files if (not p.is_symlink()) or p in tracked]
+
+
+def _walk_repo_files(root):
+    ignored_dirs = {
+        ".git",
+        "__pycache__",
+        ".ruff_cache",
+        "tmp",
+        "logs",
+        ".venv",
+        "venv",
+    }
+    found = []
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in ignored_dirs)
+        for fn in sorted(files):
+            candidate = Path(dirpath) / fn
+            if candidate.is_symlink() or _is_excluded_repo_file(candidate):
+                continue
+            found.append(candidate)
+    return sorted(found)
+
+
 def get_repo_files() -> list:
     root = runtime.repo_root()
     run_git = runtime.core()._run_git
@@ -143,39 +189,8 @@ def get_repo_files() -> list:
             p = root / raw_rel.decode("utf-8", errors="surrogateescape")
             if p.is_file() and not _is_excluded_repo_file(p):
                 files.append(p)
-        if any(p.is_symlink() for p in files):
-            tracked_res = run_git(
-                ["-c", "core.quotepath=false", "ls-files", "-z", "--cached"],
-                capture_output=True,
-            )
-            tracked = set()
-            if tracked_res is not None and tracked_res.returncode == 0:
-                tracked = {
-                    root / raw.decode("utf-8", errors="surrogateescape")
-                    for raw in tracked_res.stdout.split(b"\x00")
-                    if raw
-                }
-            files = [p for p in files if (not p.is_symlink()) or p in tracked]
-        return sorted(set(files))
-
-    ignored_dirs = {
-        ".git",
-        "__pycache__",
-        ".ruff_cache",
-        "tmp",
-        "logs",
-        ".venv",
-        "venv",
-    }
-    found = []
-    for dirpath, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in ignored_dirs)
-        for fn in sorted(files):
-            candidate = Path(dirpath) / fn
-            if candidate.is_symlink() or _is_excluded_repo_file(candidate):
-                continue
-            found.append(candidate)
-    return sorted(found)
+        return sorted(set(_filter_git_files(root, files, run_git)))
+    return _walk_repo_files(root)
 
 
 def _shell_files(repo_files: list) -> list:

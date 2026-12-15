@@ -5,10 +5,12 @@ from .bytesio import _read_cached_bytes, has_bom, has_bom_bytes
 from .jsonc import _json_object_from_raw
 from .manifests import (
     load_dotagents_defaults,
+    load_dotagents_local_models,
+    load_dotagents_local_prompts,
     load_dotagents_mcp,
     load_dotagents_models,
 )
-from .targets import _build_opencode_mode_text
+from .targets import _build_local_opencode_mode_text, _build_opencode_mode_text
 
 
 def _validate_manifest_absence(agents_dir, assert_true):
@@ -98,13 +100,80 @@ def _validate_markdownlint_config(assert_true):
     assert_true(valid, "nvim/.markdownlint.json is valid UTF-8 JSON without BOM")
 
 
+def _validate_local_models_manifest(dot_root, assert_true):
+    label = "dotagents/.agents/models.local.json"
+    path = dot_root / ".agents" / "models.local.json"
+    if not path.is_file():
+        return
+    obj, err = load_dotagents_local_models(dot_root)
+    assert_true(not err, runtime.label_with_detail(f"{label} is valid", err))
+    if obj is not None:
+        text = _build_local_opencode_mode_text(obj)
+        assert_true(text.endswith("\n"), "Generated local mode ends with LF")
+        assert_true(
+            "- **Orchestrator slot**:" in text, "Generated local mode has orchestrator"
+        )
+    _prompts, perr = load_dotagents_local_prompts(dot_root)
+    assert_true(
+        not perr, runtime.label_with_detail("Local prompts resolve cleanly", perr)
+    )
+    for launcher in ("local-dev.sh", "local-dev.ps1"):
+        assert_true(
+            (dot_root / launcher).is_file(),
+            f"Local launcher exists: dotagents/{launcher}",
+        )
+
+
 def _validate_manifests(dot_root, assert_true):
     print("\n== Local manifests ==")
     _validate_manifest_absence(dot_root / ".agents", assert_true)
     _validate_models_manifest(dot_root, assert_true)
+    _validate_local_models_manifest(dot_root, assert_true)
     _validate_mcp_manifest(dot_root, assert_true)
     _validate_defaults_manifest(dot_root, assert_true)
     _validate_markdownlint_config(assert_true)
+
+
+def _validate_global_wiring(assert_true, skip_global: bool):
+    print("\n== Global wiring ==")
+    state_path = runtime.state_file()
+    if skip_global:
+        print("[SKIP] Global wiring checks skipped (--skip-global)")
+        return
+    if not state_path.is_file():
+        print("[SKIP] .dotfiles-state.json not present yet (run ./setup)")
+        return
+    assert_true(not has_bom(state_path), ".dotfiles-state.json has no BOM")
+    found_state, saved_mods, saved_opts = registry.read_saved_state()
+    assert_true(found_state, ".dotfiles-state.json has valid modules")
+    if saved_opts.get("skip_hook"):
+        print("[SKIP] git core.hooksPath check skipped (skip_hook)")
+    else:
+        hp = runtime.core()._run_git(
+            ["config", "--local", "--get", "core.hooksPath"],
+            capture_output=True,
+            text=True,
+        )
+        if hp is not None:
+            assert_true(
+                hp.stdout.strip() == ".githooks",
+                "git config --local core.hooksPath is .githooks",
+            )
+    home = runtime.core().get_home_dir()
+    for mod in saved_mods:
+        runtime.module_map()[mod]["validate"](home, assert_true, saved_opts)
+
+
+def _run_repo_validations(dot_root, repo_files, val_cache, assert_true):
+    skill_names = validate_docs._validate_skills(dot_root, assert_true)
+    validate_docs._validate_rules(dot_root, assert_true)
+    validate_docs._validate_dotagents_docs(dot_root, skill_names, assert_true)
+    _validate_manifests(dot_root, assert_true)
+    validate_docs._validate_repo_docs_and_structure(assert_true)
+    validate_repo._validate_encodings_and_git(
+        repo_files, assert_true, raw_cache=val_cache["raw"]
+    )
+    val_cache["raw"] = {}
 
 
 def run_validate(skip_global: bool) -> int:
@@ -122,42 +191,8 @@ def run_validate(skip_global: bool) -> int:
     val_cache = validate_repo._begin_validation_cache(repo_files)
     dot_root = runtime.repo_root() / "dotagents"
     try:
-        skill_names = validate_docs._validate_skills(dot_root, assert_true)
-        validate_docs._validate_rules(dot_root, assert_true)
-        validate_docs._validate_dotagents_docs(dot_root, skill_names, assert_true)
-        _validate_manifests(dot_root, assert_true)
-        validate_docs._validate_repo_docs_and_structure(assert_true)
-        validate_repo._validate_encodings_and_git(
-            repo_files, assert_true, raw_cache=val_cache["raw"]
-        )
-        val_cache["raw"] = {}
-
-        print("\n== Global wiring ==")
-        state_path = runtime.state_file()
-        if skip_global:
-            print("[SKIP] Global wiring checks skipped (--skip-global)")
-        elif not state_path.is_file():
-            print("[SKIP] .dotfiles-state.json not present yet (run ./setup)")
-        else:
-            assert_true(not has_bom(state_path), ".dotfiles-state.json has no BOM")
-            found_state, saved_mods, saved_opts = registry.read_saved_state()
-            assert_true(found_state, ".dotfiles-state.json has valid modules")
-            if saved_opts.get("skip_hook"):
-                print("[SKIP] git core.hooksPath check skipped (skip_hook)")
-            else:
-                hp = runtime.core()._run_git(
-                    ["config", "--local", "--get", "core.hooksPath"],
-                    capture_output=True,
-                    text=True,
-                )
-                if hp is not None:
-                    assert_true(
-                        hp.stdout.strip() == ".githooks",
-                        "git config --local core.hooksPath is .githooks",
-                    )
-            home = runtime.core().get_home_dir()
-            for mod in saved_mods:
-                runtime.module_map()[mod]["validate"](home, assert_true, saved_opts)
+        _run_repo_validations(dot_root, repo_files, val_cache, assert_true)
+        _validate_global_wiring(assert_true, skip_global)
     finally:
         validate_repo._end_validation_cache()
 

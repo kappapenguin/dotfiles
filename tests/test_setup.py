@@ -166,6 +166,47 @@ class _TempWorkspaceMixin:
             except OSError:
                 pass
 
+    def _enter_run_main_patches(
+        self,
+        stack,
+        root,
+        state_path,
+        home,
+        which,
+        run_git,
+        run_subprocess,
+        mods,
+        patch_root,
+    ):
+        stack.enter_context(mock.patch.object(SETUP, "STATE_FILE", state_path))
+        if patch_root:
+            stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
+        if mods is not None:
+            stack.enter_context(mock.patch.object(SETUP, "MODULES", mods))
+            stack.enter_context(
+                mock.patch.object(SETUP, "MODULE_MAP", {m["name"]: m for m in mods})
+            )
+        stack.enter_context(
+            mock.patch.object(
+                SETUP, "get_home_dir", return_value=root if home is _UNSET else home
+            )
+        )
+        if which is not _UNSET:
+            stack.enter_context(
+                mock.patch.object(SETUP.shutil, "which", return_value=which)
+            )
+        if run_git is not _UNSET:
+            side = (
+                {"side_effect": run_git}
+                if callable(run_git)
+                else {"return_value": run_git}
+            )
+            stack.enter_context(mock.patch.object(SETUP, "_run_git", **side))
+        if run_subprocess is not _UNSET:
+            stack.enter_context(
+                mock.patch.object(SETUP.subprocess, "run", side_effect=run_subprocess)
+            )
+
     def run_main(
         self,
         argv,
@@ -184,38 +225,17 @@ class _TempWorkspaceMixin:
             state_path.write_text(json.dumps(state), encoding="utf-8")
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "STATE_FILE", state_path))
-            if patch_root:
-                stack.enter_context(mock.patch.object(SETUP, "REPO_ROOT", root))
-            if mods is not None:
-                stack.enter_context(mock.patch.object(SETUP, "MODULES", mods))
-                stack.enter_context(
-                    mock.patch.object(SETUP, "MODULE_MAP", {m["name"]: m for m in mods})
-                )
-            stack.enter_context(
-                mock.patch.object(
-                    SETUP, "get_home_dir", return_value=root if home is _UNSET else home
-                )
+            self._enter_run_main_patches(
+                stack,
+                root,
+                state_path,
+                home,
+                which,
+                run_git,
+                run_subprocess,
+                mods,
+                patch_root,
             )
-            if which is not _UNSET:
-                stack.enter_context(
-                    mock.patch.object(SETUP.shutil, "which", return_value=which)
-                )
-            if run_git is not _UNSET:
-                if callable(run_git):
-                    stack.enter_context(
-                        mock.patch.object(SETUP, "_run_git", side_effect=run_git)
-                    )
-                else:
-                    stack.enter_context(
-                        mock.patch.object(SETUP, "_run_git", return_value=run_git)
-                    )
-            if run_subprocess is not _UNSET:
-                stack.enter_context(
-                    mock.patch.object(
-                        SETUP.subprocess, "run", side_effect=run_subprocess
-                    )
-                )
             stack.enter_context(contextlib.redirect_stdout(stdout))
             stack.enter_context(contextlib.redirect_stderr(stderr))
             code = SETUP.main(argv)
@@ -780,24 +800,16 @@ class SyncLinkRollbackTests(_TempWorkspaceMixin, unittest.TestCase):
             SETUP.get_link_target_normalized(link_path),
         )
 
-    def test_replace_relative_windows_link_rollback_resolves_relative_target(self):
-        root = self.make_temp_dir()
-        old_target, new_target = root / "old_t", root / "new_t"
-        old_target.mkdir()
-        new_target.mkdir()
-        link_path = root / "sub" / "link"
-        link_path.parent.mkdir()
-        old_raw = os.path.relpath(old_target, link_path.parent)
-        create_calls = []
+    def _patch_relative_link_rollback(
+        self, stack, link_path, old_raw, new_target, create_calls
+    ):
+        real_readlink, real_lexists = os.readlink, os.path.lexists
+        lexists_seq = iter([True, False])
 
         def fake_create(target, lp):
             create_calls.append(target)
             if SETUP.normalize_path(target) == SETUP.normalize_path(new_target):
                 raise OSError("synthetic replace failure")
-
-        real_readlink = os.readlink
-        real_lexists = os.path.lexists
-        lexists_seq = iter([True, False])
 
         def fake_readlink(path, *args, **kwargs):
             if Path(path) == link_path:
@@ -809,25 +821,38 @@ class SyncLinkRollbackTests(_TempWorkspaceMixin, unittest.TestCase):
                 return next(lexists_seq)
             return real_lexists(path)
 
+        stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", True))
+        stack.enter_context(
+            mock.patch.object(SETUP, "is_link_or_junction", return_value=True)
+        )
+        stack.enter_context(
+            mock.patch.object(
+                SETUP, "get_link_target_normalized", return_value="elsewhere"
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(SETUP.os, "readlink", side_effect=fake_readlink)
+        )
+        stack.enter_context(mock.patch.object(SETUP, "remove_link"))
+        stack.enter_context(
+            mock.patch.object(SETUP.os.path, "lexists", side_effect=fake_lexists)
+        )
+        stack.enter_context(
+            mock.patch.object(SETUP, "create_dir_link", side_effect=fake_create)
+        )
+
+    def test_replace_relative_windows_link_rollback_resolves_relative_target(self):
+        root = self.make_temp_dir()
+        old_target, new_target = root / "old_t", root / "new_t"
+        old_target.mkdir()
+        new_target.mkdir()
+        link_path = root / "sub" / "link"
+        link_path.parent.mkdir()
+        old_raw = os.path.relpath(old_target, link_path.parent)
+        create_calls = []
         with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.object(SETUP, "IS_WINDOWS", True))
-            stack.enter_context(
-                mock.patch.object(SETUP, "is_link_or_junction", return_value=True)
-            )
-            stack.enter_context(
-                mock.patch.object(
-                    SETUP, "get_link_target_normalized", return_value="elsewhere"
-                )
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP.os, "readlink", side_effect=fake_readlink)
-            )
-            stack.enter_context(mock.patch.object(SETUP, "remove_link"))
-            stack.enter_context(
-                mock.patch.object(SETUP.os.path, "lexists", side_effect=fake_lexists)
-            )
-            stack.enter_context(
-                mock.patch.object(SETUP, "create_dir_link", side_effect=fake_create)
+            self._patch_relative_link_rollback(
+                stack, link_path, old_raw, new_target, create_calls
             )
             row = SETUP.sync_link("Demo", link_path, new_target, False)
         self.assertEqual("[ERROR]", row[2])
@@ -2953,6 +2978,447 @@ class Wave2ReviewRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("opts.formatters = opts.formatters or {}", content)
         self.assertNotIn("opts.formatters_by_ft = {", content)
         self.assertNotIn("opts.formatters = {", content)
+
+
+class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_local_models_manifest_validates_and_rejects_bad_types(self):
+        dot_root = REPO_ROOT / "dotagents"
+        obj, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        self.assertIsInstance(obj, dict)
+        self.assertEqual("basalt", obj["runtime"]["engine"])
+        bad = json.loads(json.dumps(obj))
+        bad["orchestrator"]["num_ctx"] = True
+        bad["orchestrator"]["reasoning_effort"] = "turbo"
+        bad["worker"]["model"] = "opencode-go/deepseek-v4.1-flash"
+        bad["runtime"]["api_host"] = "http://remote.example:8080"
+        bad["runtime"]["ollama_host"] = "http://remote.example:11434"
+        bad["forbidden"] = ["[unclosed"]
+        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        self.assertTrue(any("num_ctx" in e for e in errs))
+        self.assertTrue(any("reasoning_effort" in e for e in errs))
+        self.assertTrue(any("local provider prefix" in e for e in errs))
+        self.assertTrue(any("api_host" in e and "loopback URL" in e for e in errs))
+        self.assertTrue(any("ollama_host" in e and "loopback URL" in e for e in errs))
+        self.assertTrue(any("valid regex" in e for e in errs))
+
+    def _build_repo_local_config(self):
+        dot_root = REPO_ROOT / "dotagents"
+        local_models, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        prompts, perr = SETUP.load_dotagents_local_prompts(dot_root)
+        self.assertEqual("", perr)
+        base_oc = {
+            "provider": {
+                "ollama": {
+                    "options": {"baseURL": "http://localhost:11434/v1"},
+                    "models": {},
+                },
+                "opencode-go": {"options": {"baseURL": "https://cloud.example/v1"}},
+            },
+            "mcp": {"chrome-devtools": {"type": "local", "enabled": True}},
+        }
+        cfg = SETUP._build_local_opencode_config(
+            base_oc,
+            local_models,
+            prompts,
+            ["rules/a.md", "generated/opencode-local-mode.md"],
+        )
+        return cfg
+
+    def test_build_local_opencode_config_blocks_cloud_and_mcp(self):
+        cfg = self._build_repo_local_config()
+        self.assertFalse(cfg["autoupdate"])
+        self.assertEqual(["basalt"], cfg["enabled_providers"])
+        self.assertIn(
+            {"action": "websearch", "resource": "*", "effect": "deny"},
+            cfg["permissions"],
+        )
+        basalt_prov = cfg["provider"]["basalt"]
+        self.assertEqual("http://127.0.0.1:8080/v1", basalt_prov["options"]["baseURL"])
+        self.assertEqual("@ai-sdk/openai-compatible", basalt_prov["npm"])
+        fast_m = basalt_prov["models"]["local-qwen4-fast"]
+        coder_m = basalt_prov["models"]["local-qwen4-coder"]
+        self.assertEqual("qwen4-35b-a3b", fast_m["id"])
+        self.assertEqual("reasoning_content", fast_m["compatibility"]["reasoningField"])
+        self.assertEqual("none", fast_m["options"]["reasoningEffort"])
+        self.assertEqual("high", coder_m["options"]["reasoningEffort"])
+        self.assertEqual(131072, coder_m["limit"]["context"])
+        self.assertEqual(
+            {
+                "chrome-devtools": {
+                    "type": "local",
+                    "enabled": False,
+                    "command": ["true"],
+                }
+            },
+            cfg["mcp"],
+        )
+        self.assertEqual("local-orchestrator", cfg["default_agent"])
+        self.assertEqual("basalt/local-qwen4-fast", cfg["model"])
+        self.assertEqual("basalt/local-qwen4-fast", cfg["small_model"])
+        self.assertNotIn("opencode-go", cfg["provider"])
+
+    def test_build_local_opencode_config_isolates_agents_and_commands(self):
+        cfg = self._build_repo_local_config()
+        self.assertEqual(
+            "none", cfg["agents"]["local-orchestrator"]["options"]["reasoningEffort"]
+        )
+        self.assertEqual(
+            "high", cfg["agents"]["local-coder"]["options"]["reasoningEffort"]
+        )
+        rev_perms = cfg["agents"]["local-reviewer"]["permissions"]
+        self.assertIn({"action": "edit", "resource": "*", "effect": "deny"}, rev_perms)
+        self.assertIn("local-loop", cfg["commands"])
+        self.assertIn("local-audit", cfg["commands"])
+
+    def test_local_mode_build_modelfile_and_env(self):
+        slot = {
+            "base_model": "hf.co/example/primary:IQ4",
+            "fallback_base_model": "gemma4:12b",
+            "num_ctx": 24576,
+            "num_predict": 2048,
+            "temperature": 0.2,
+        }
+        mf = SETUP.build_modelfile(slot, use_fallback=False)
+        self.assertIn("FROM hf.co/example/primary:IQ4", mf)
+        self.assertIn("PARAMETER num_ctx 24576", mf)
+        fb = SETUP.build_modelfile(slot, use_fallback=True)
+        self.assertIn("FROM gemma4:12b", fb)
+        env = SETUP.build_ollama_env(
+            {
+                "runtime": {
+                    "ollama_host": "http://127.0.0.1:11434",
+                    "flash_attention": True,
+                    "kv_cache_type": "q8_0",
+                    "keep_alive": "30m",
+                    "max_loaded_models": 1,
+                    "num_parallel": 1,
+                }
+            },
+            base_env={},
+        )
+        self.assertEqual("1", env["OLLAMA_FLASH_ATTENTION"])
+        self.assertEqual("q8_0", env["OLLAMA_KV_CACHE_TYPE"])
+        self.assertEqual("30m", env["OLLAMA_KEEP_ALIVE"])
+
+    def test_local_mode_preflight_vram_guard(self):
+        low_vram = {
+            "total_vram_mib": 16303,
+            "free_vram_mib": 2048,
+            "used_vram_mib": 14255,
+        }
+        checks = SETUP._check_ollama_ps_and_vram(
+            low_vram, [], {"min_free_vram_mib": 13500}
+        )
+        self.assertFalse(checks[0][0])
+        manifest = {
+            "runtime": {
+                "engine": "basalt",
+                "api_host": "http://127.0.0.1:8080",
+                "max_vram_mib": 14800,
+                "min_steady_free_ram_mib": 1536,
+            }
+        }
+        vram = {
+            "total_vram_mib": 16303,
+            "free_vram_mib": 2000,
+            "used_vram_mib": 14000,
+        }
+        ram = {"free_ram_mib": 2500, "total_ram_mib": 32210}
+        with mock.patch.object(
+            SETUP.local_mode, "_http_json", return_value={"loaded": True}
+        ):
+            warm_ok = SETUP._check_external_engine_preflight(manifest, vram, ram, [])
+            self.assertTrue(all(ok for ok, _ in warm_ok), msg=warm_ok)
+            collision = SETUP._check_external_engine_preflight(
+                manifest, vram, ram, [{"name": "gemma4:12b"}]
+            )
+            self.assertTrue(
+                any((not ok) and "collision" in msg for ok, msg in collision)
+            )
+
+    def test_sync_dotagents_generates_local_files_without_mutating_default_cloud_slot(
+        self,
+    ):
+        home = self.make_temp_dir()
+        oc_path = SETUP.get_opencode_config_path(home)
+        oc_path.parent.mkdir(parents=True, exist_ok=True)
+        oc_path.write_text('{"provider": {"ollama": {"models": {}}}}', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")}):
+            ok, rows = SETUP.sync_dotagents(home, check_only=False, skip_claude=True)
+            self.assertTrue(ok, msg=rows)
+            cloud_oc = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertNotIn("local-orchestrator", cloud_oc.get("agents") or {})
+            local_cfg = SETUP.get_generated_local_opencode_config_path(home)
+            local_mode = SETUP.get_generated_local_mode_path(home)
+            self.assertTrue(local_cfg.is_file())
+            self.assertTrue(local_mode.is_file())
+            parsed = json.loads(local_cfg.read_text(encoding="utf-8"))
+            self.assertEqual("local-orchestrator", parsed["default_agent"])
+            oc_path.write_text("{corrupt", encoding="utf-8")
+            ok_bad, rows_bad = SETUP.sync_dotagents(
+                home, check_only=False, skip_claude=True
+            )
+            self.assertFalse(ok_bad)
+            self.assertTrue(
+                any(
+                    r[0] == "Generated local OpenCode config" and r[2] == "[ERROR]"
+                    for r in rows_bad
+                )
+            )
+
+
+class Wave6RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _local_models(self):
+        obj, err = SETUP.load_dotagents_local_models(REPO_ROOT / "dotagents")
+        self.assertEqual("", err)
+        return json.loads(json.dumps(obj))
+
+    def test_local_mcp_disabled_entries_are_v2_compatible(self):
+        out = SETUP._disabled_mcp_entries(
+            {
+                "local-no-type": {"command": ["x"]},
+                "remote-no-type": {"url": "https://example.test/mcp"},
+                "typed": {"type": "local", "command": ["y"], "enabled": True},
+            }
+        )
+        self.assertEqual("local", out["local-no-type"]["type"])
+        self.assertEqual(["x"], out["local-no-type"]["command"])
+        self.assertEqual("remote", out["remote-no-type"]["type"])
+        self.assertEqual("local", out["typed"]["type"])
+        self.assertEqual(["y"], out["typed"]["command"])
+        for entry in out.values():
+            self.assertIs(False, entry["enabled"])
+
+    def test_local_schema_rejects_llama_server_engine_mismatch_and_empty_alias(self):
+        bad = self._local_models()
+        bad["runtime"]["engine"] = "llama_server"
+        bad["worker"]["model"] = "llama_server/foo"
+        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        self.assertTrue(any("runtime.engine" in e for e in errs), errs)
+        self.assertTrue(any("local provider prefix" in e for e in errs), errs)
+        mixed = self._local_models()
+        mixed["runtime"]["engine"] = "ollama"
+        mixed["worker"]["provider"] = "ollama"
+        errs = SETUP._validate_local_models_schema(mixed, "models.local.json")
+        self.assertTrue(any("must match runtime.engine" in e for e in errs), errs)
+        empty = self._local_models()
+        empty["title"]["model"] = "basalt/"
+        errs = SETUP._validate_local_models_schema(empty, "models.local.json")
+        self.assertTrue(any("non-empty model alias" in e for e in errs), errs)
+
+    def test_strata_post_start_http_error_returns_failure(self):
+        manifest = {
+            "runtime": {
+                "engine": "strata",
+                "api_host": "http://127.0.0.1:8080",
+                "strata_profile": "qwen4-local",
+            }
+        }
+        res = types.SimpleNamespace(returncode=0)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP.local_mode,
+                    "_http_json",
+                    side_effect=[OSError("cold"), TimeoutError("post-start")],
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP.local_mode, "_evict_conflicting_vram")
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP.shutil, "which", return_value="strata")
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP.subprocess, "run", return_value=res)
+            )
+            ok, detail = SETUP._ensure_strata_server(manifest)
+        self.assertFalse(ok)
+        self.assertIn("unreachable after start", detail)
+
+    def test_provision_missing_fallback_base_model_is_explicit(self):
+        manifest = {
+            "runtime": {"engine": "ollama", "ollama_host": "http://127.0.0.1:11434"},
+            "orchestrator": {
+                "provider": "ollama",
+                "model": "ollama/fast",
+                "base_model": "qwen4",
+            },
+        }
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP.local_mode,
+                    "_ensure_ollama_server",
+                    return_value=(True, {"models": []}),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP.shutil, "which", return_value="ollama")
+            )
+            stdout, stderr = stack.enter_context(self.captured_stdio())
+            code = SETUP.provision_models(manifest, pull=False, use_fallback_root=True)
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout.getvalue())
+        self.assertIn("Missing fallback_base_model", stderr.getvalue())
+
+    def _provision_created_aliases(self, manifest):
+        res = types.SimpleNamespace(returncode=0)
+        calls = []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP.local_mode,
+                    "_ensure_ollama_server",
+                    return_value=(True, {"models": [{"name": "qwen4"}]}),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP.shutil, "which", return_value="ollama")
+            )
+            stack.enter_context(
+                mock.patch.object(SETUP.local_mode, "build_ollama_env", return_value={})
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP.local_mode, "_smoke_test_tool_call", return_value=(True, "ok")
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP.subprocess,
+                    "run",
+                    side_effect=lambda *a, **k: calls.append(a[0]) or res,
+                )
+            )
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            code = SETUP.provision_models(manifest, pull=False)
+        self.assertEqual(0, code)
+        return [cmd[2] for cmd in calls]
+
+    def test_provision_covers_all_unique_ollama_aliases(self):
+        aliases = []
+        for role, alias in (
+            ("orchestrator", "orch"),
+            ("worker", "worker"),
+            ("review", "review"),
+            ("title", "title"),
+        ):
+            aliases.append(
+                {
+                    "provider": "ollama",
+                    "model": f"ollama/{alias}",
+                    "base_model": "qwen4",
+                }
+            )
+        manifest = {
+            "runtime": {"engine": "ollama", "ollama_host": "http://127.0.0.1:11434"},
+            "orchestrator": aliases[0],
+            "worker": aliases[1],
+            "review": aliases[2],
+            "title": aliases[3],
+        }
+        self.assertEqual(
+            {"orch", "worker", "review", "title"},
+            set(self._provision_created_aliases(manifest)),
+        )
+        manifest["title"]["model"] = "ollama/orch"
+        manifest["review"]["model"] = "ollama/worker"
+        self.assertEqual(
+            {"orch", "worker"}, set(self._provision_created_aliases(manifest))
+        )
+
+    def _synced_local_workspace(self):
+        root, home = self.make_dotagents_workspace()
+        src = REPO_ROOT / "dotagents" / ".agents"
+        (root / "dotagents" / ".agents" / "models.local.json").write_bytes(
+            (src / "models.local.json").read_bytes()
+        )
+        shutil.copytree(src / "local", root / "dotagents" / ".agents" / "local")
+        with self.dotagents_env(root, home):
+            with contextlib.redirect_stderr(io.StringIO()):
+                ok, rows = SETUP.sync_dotagents(home, False, skip_claude=True)
+        self.assertTrue(ok, msg=rows)
+        return root, home
+
+    def _validate_local(self, root, home):
+        failures = []
+        with mock.patch.object(SETUP, "REPO_ROOT", root), self.xdg_env(home):
+            with contextlib.redirect_stdout(io.StringIO()):
+                SETUP.validate_global_dotagents(
+                    home,
+                    lambda cond, msg: failures.append(msg) if not cond else None,
+                    {"skip_claude": True},
+                )
+        return failures
+
+    def test_validate_local_generated_files_and_drift(self):
+        root, home = self._synced_local_workspace()
+        self.assertEqual([], self._validate_local(root, home))
+        mode_path = SETUP.get_generated_local_mode_path(home)
+        cfg_path = SETUP.get_generated_local_opencode_config_path(home)
+        self.assertTrue(mode_path.is_file())
+        self.assertTrue(cfg_path.is_file())
+        mode_raw, cfg_raw = mode_path.read_bytes(), cfg_path.read_bytes()
+        mode_path.unlink()
+        self.assertTrue(
+            any(
+                "Generated local agent mode exists" in m
+                for m in self._validate_local(root, home)
+            )
+        )
+        mode_path.write_bytes(mode_raw)
+        cfg_path.unlink()
+        self.assertTrue(
+            any(
+                "Generated local OpenCode config exists" in m
+                for m in self._validate_local(root, home)
+            )
+        )
+        cfg_path.write_bytes(cfg_raw)
+        mode_path.write_text("stale\n", encoding="utf-8")
+        failures = self._validate_local(root, home)
+        self.assertTrue(
+            any("Generated local agent mode matches" in m for m in failures)
+        )
+        mode_path.write_bytes(mode_raw)
+        drifted = json.loads(cfg_raw.decode("utf-8"))
+        drifted["default_agent"] = "broken"
+        cfg_path.write_text(json.dumps(drifted), encoding="utf-8")
+        failures = self._validate_local(root, home)
+        self.assertTrue(
+            any("Generated local OpenCode config matches" in m for m in failures)
+        )
+
+    def test_validate_local_generated_files_encoding_and_permissions(self):
+        root, home = self._synced_local_workspace()
+        mode_path = SETUP.get_generated_local_mode_path(home)
+        cfg_path = SETUP.get_generated_local_opencode_config_path(home)
+        cfg_raw = cfg_path.read_bytes()
+        mode_path.write_bytes(b"\xef\xbb\xbfstale\n")
+        failures = self._validate_local(root, home)
+        self.assertTrue(
+            any("Generated local agent mode has no BOM" in m for m in failures)
+        )
+        cfg_path.write_bytes(cfg_raw.replace(b"\n", b"\r\n"))
+        failures = self._validate_local(root, home)
+        self.assertTrue(
+            any("Generated local OpenCode config uses LF" in m for m in failures)
+        )
+        cfg_path.write_bytes(cfg_raw)
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            if Path(path) == cfg_path:
+                return types.SimpleNamespace(st_mode=0o100644)
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(SETUP, "IS_WINDOWS", False):
+            with mock.patch.object(SETUP.os, "stat", side_effect=fake_stat):
+                failures = self._validate_local(root, home)
+        self.assertTrue(any("restrictive permissions" in m for m in failures), failures)
 
 
 if __name__ == "__main__":

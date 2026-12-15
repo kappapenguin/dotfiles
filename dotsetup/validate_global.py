@@ -11,20 +11,29 @@ from .links import link_points_to
 from .manifests import (
     _is_auto_model,
     load_dotagents_defaults,
+    load_dotagents_local_models,
+    load_dotagents_local_prompts,
     load_dotagents_mcp,
     load_dotagents_models,
     load_opencode_rule_paths,
 )
-from .opencode import _managed_oc_prefixes, _merge_opencode_config
+from .opencode import (
+    _build_local_opencode_config,
+    _managed_oc_prefixes,
+    _merge_opencode_config,
+)
 from .paths import (
     _path_cmp,
     get_gemini_instructions_path,
+    get_generated_local_mode_path,
+    get_generated_local_opencode_config_path,
     get_generated_mode_path,
     get_opencode_config_path,
     resolve_user_path,
     to_slash,
 )
 from .targets import (
+    _build_local_opencode_mode_text,
     _build_managed_instructions_block,
     _build_opencode_mode_text,
     _iter_gemini_mcp_targets,
@@ -379,6 +388,74 @@ def _validate_gemini_instructions(
         )
 
 
+def _validate_local_mode_content(
+    home, dot_root, assert_true, local_models: dict, mode_path, cfg: dict
+):
+    prompts, pr_err = load_dotagents_local_prompts(dot_root)
+    assert_true(
+        not pr_err,
+        runtime.label_with_detail("Local prompts resolve cleanly", pr_err),
+    )
+    rule_paths, _skipped, rule_err = load_opencode_rule_paths(dot_root)
+    assert_true(
+        not rule_err,
+        runtime.label_with_detail(
+            "OpenCode rules resolve cleanly for local mode", rule_err
+        ),
+    )
+    if pr_err or rule_err or not isinstance(prompts, dict):
+        return
+    oc_path = get_opencode_config_path(home)
+    oc_state = get_json_state(oc_path)
+    base_oc = oc_state["obj"] if isinstance(oc_state.get("obj"), dict) else {}
+    expected = _build_local_opencode_config(
+        base_oc, local_models, prompts, rule_paths + [to_slash(mode_path)]
+    )
+    assert_true(
+        _json_equal(cfg, expected),
+        "Generated local OpenCode config matches resolved models.local.json",
+    )
+
+
+def _validate_local_mode_files(home, dot_root, assert_true):
+    if not (dot_root / ".agents" / "models.local.json").is_file():
+        return
+    local_models, lm_err = load_dotagents_local_models(dot_root)
+    assert_true(
+        not lm_err,
+        runtime.label_with_detail("Local model configuration resolves cleanly", lm_err),
+    )
+    if lm_err or not isinstance(local_models, dict):
+        return
+    mode_path = get_generated_local_mode_path(home)
+    assert_true(mode_path.is_file(), "Generated local agent mode exists")
+    if mode_path.is_file():
+        mode_text = _read_checked_text(
+            mode_path, "Generated local agent mode", assert_true, require_utf8=False
+        )
+        if mode_text is not None:
+            assert_true(
+                mode_text == _build_local_opencode_mode_text(local_models),
+                "Generated local agent mode matches resolved models.local.json",
+            )
+    cfg_path = get_generated_local_opencode_config_path(home)
+    cfg = _validate_global_json_file(
+        assert_true, "Generated local OpenCode config", cfg_path
+    )
+    if cfg is None:
+        return
+    try:
+        raw = cfg_path.read_bytes()
+    except OSError:
+        raw = b""
+    assert_true(
+        b"\r" not in raw, "Generated local OpenCode config uses LF line endings"
+    )
+    _validate_local_mode_content(
+        home, dot_root, assert_true, local_models, mode_path, cfg
+    )
+
+
 def validate_global_dotagents(home, assert_true, saved_opts: dict = None):
     saved_opts = saved_opts or {}
     dot_root = runtime.repo_root() / "dotagents"
@@ -395,6 +472,7 @@ def validate_global_dotagents(home, assert_true, saved_opts: dict = None):
 
     _validate_global_links(home, assert_true, saved_opts)
     _validate_generated_mode(home, assert_true, models=models, models_err=models_err)
+    _validate_local_mode_files(home, dot_root, assert_true)
     _validate_gemini_instructions(
         home, dot_root, assert_true, models=models, models_err=models_err
     )

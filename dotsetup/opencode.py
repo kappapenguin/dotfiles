@@ -225,3 +225,232 @@ def _merge_gemini_mcp_config(base: dict, mcp_obj: dict) -> dict:
     return _merge_gemini_mcp_base(
         base, mcp_obj, remote_url_key="url", allow_headers=False
     )
+
+
+_LOCAL_ALLOWED_PROVIDERS = ("basalt", "strata", "ollama")
+_LOCAL_PROVIDER_DISPLAY = {
+    "basalt": "Basalt Local (Blackwell)",
+    "strata": "Strata Local",
+    "ollama": "Ollama Local",
+}
+_LOCAL_COMMANDS = {
+    "local-loop": {
+        "description": "Run 100% local autonomous improvement loop until ZERO_REMAINING_ISSUES",
+        "template": (
+            "`local-autonomous-dev` スキルとオーケストレーター規約に従い、以下の課題に対して"
+            "計画→`local-coder`実装→検証(`./setup --validate` / `./setup --test`)→`local-reviewer`敵対的差分監査→修正の自律ループを実行し、"
+            "`ZERO_REMAINING_ISSUES` 収束まで完走せよ（最大5ラウンド・2回連続同一失敗時は停止）。課題: $ARGUMENTS"
+        ),
+    },
+    "local-audit": {
+        "description": "Run 100% local read-only 9-axis adversarial diff audit",
+        "template": (
+            "`local-reviewer` サブエージェントのみを用いて、`HEAD` または指定コミットに対する"
+            "読み取り専用 9 軸敵対的差分監査を実行し、根拠付き欠陥一覧または `ZERO_REMAINING_ISSUES` を報告せよ。対象: $ARGUMENTS"
+        ),
+    },
+}
+
+
+def _strip_provider_prefix(model_id: str) -> str:
+    return model_id.split("/", 1)[1] if "/" in model_id else model_id
+
+
+def _ensure_local_provider(
+    providers: dict, base_providers: dict, pname: str, api_host: str, ollama_host: str
+) -> dict:
+    if pname in providers:
+        return providers[pname]["models"]
+    existing = base_providers.get(pname)
+    prov = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+    prov.setdefault("npm", "@ai-sdk/openai-compatible")
+    prov.setdefault("name", _LOCAL_PROVIDER_DISPLAY.get(pname, pname))
+    opts = prov.get("options") if isinstance(prov.get("options"), dict) else {}
+    host = ollama_host if pname == "ollama" else api_host
+    opts["baseURL"] = f"{host}/v1"
+    if pname in ("basalt", "strata") and not opts.get("apiKey"):
+        opts["apiKey"] = "local"
+    prov["options"] = opts
+    prov["models"] = prov.get("models") if isinstance(prov.get("models"), dict) else {}
+    providers[pname] = prov
+    return prov["models"]
+
+
+def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str):
+    entry.setdefault("name", label)
+    entry["tool_call"] = True
+    if pname != "ollama" and cfg.get("base_model"):
+        entry["id"] = str(cfg["base_model"])
+        compat = (
+            copy.deepcopy(entry.get("compatibility"))
+            if isinstance(entry.get("compatibility"), dict)
+            else {}
+        )
+        compat.setdefault("reasoningField", "reasoning_content")
+        entry["compatibility"] = compat
+    if cfg.get("reasoning_effort"):
+        mopts = (
+            copy.deepcopy(entry.get("options"))
+            if isinstance(entry.get("options"), dict)
+            else {}
+        )
+        mopts["reasoningEffort"] = cfg["reasoning_effort"]
+        entry["options"] = mopts
+    limit = (
+        copy.deepcopy(entry.get("limit"))
+        if isinstance(entry.get("limit"), dict)
+        else {}
+    )
+    if cfg.get("num_ctx"):
+        limit["context"] = int(cfg["num_ctx"])
+    if cfg.get("num_predict"):
+        limit["output"] = int(cfg["num_predict"])
+    if limit:
+        entry["limit"] = limit
+
+
+def _ensure_local_providers(base_providers: dict, local_models: dict) -> dict:
+    rt = local_models.get("runtime") or {}
+    api_host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
+    ollama_host = str(rt.get("ollama_host") or "http://127.0.0.1:11434").rstrip("/")
+    slot_labels = (
+        ("orchestrator", "Local Root Orchestrator"),
+        ("worker", "Local SOTA Coder"),
+        ("review", "Local SOTA Reviewer"),
+        ("title", "Local Title"),
+    )
+    providers = {}
+    for slot, label in slot_labels:
+        cfg = local_models.get(slot) or {}
+        model_id = str(cfg.get("model") or "")
+        if "/" not in model_id:
+            continue
+        pname, alias = model_id.split("/", 1)
+        if pname not in _LOCAL_ALLOWED_PROVIDERS or not alias:
+            continue
+        models_map = _ensure_local_provider(
+            providers, base_providers, pname, api_host, ollama_host
+        )
+        entry = (
+            copy.deepcopy(models_map.get(alias))
+            if isinstance(models_map.get(alias), dict)
+            else {}
+        )
+        _configure_local_model_entry(entry, cfg, pname, label)
+        models_map[alias] = entry
+    return providers
+
+
+def _agent_runtime_overrides(slot_cfg: dict) -> dict:
+    extra = {}
+    if isinstance(slot_cfg, dict):
+        if slot_cfg.get("temperature") is not None:
+            extra["temperature"] = slot_cfg["temperature"]
+        if slot_cfg.get("reasoning_effort"):
+            extra["options"] = {"reasoningEffort": slot_cfg["reasoning_effort"]}
+    return extra
+
+
+def _build_local_agents(local_models: dict, prompts: dict) -> dict:
+    orch_cfg = local_models.get("orchestrator") or {}
+    work_cfg = local_models.get("worker") or {}
+    rev_cfg = local_models.get("review") or {}
+    title_cfg = local_models.get("title") or {}
+    root_model = str(orch_cfg.get("model") or "")
+    coder_model = str(work_cfg.get("model") or "")
+    review_model = str(rev_cfg.get("model") or coder_model)
+    title_model = str(title_cfg.get("model") or root_model)
+    steps = (local_models.get("runtime") or {}).get("steps") or {}
+    return {
+        "title": {
+            "model": title_model,
+            **_agent_runtime_overrides(title_cfg or orch_cfg),
+        },
+        "compaction": {"model": root_model, **_agent_runtime_overrides(orch_cfg)},
+        "summary": {"model": root_model, **_agent_runtime_overrides(orch_cfg)},
+        "local-orchestrator": {
+            "description": "100% local root orchestrator for Japanese communication and autonomous loops",
+            "mode": "primary",
+            "model": root_model,
+            "steps": int(steps.get("orchestrator", 40)),
+            "system": prompts["orchestrator"],
+            **_agent_runtime_overrides(orch_cfg),
+            "permissions": [
+                {"action": "subagent", "resource": "*", "effect": "deny"},
+                {"action": "subagent", "resource": "local-coder", "effect": "allow"},
+                {"action": "subagent", "resource": "local-reviewer", "effect": "allow"},
+            ],
+        },
+        "local-coder": {
+            "description": "100% local SOTA coding subagent for contract-first multi-file edits and tests",
+            "mode": "subagent",
+            "model": coder_model,
+            "steps": int(steps.get("worker", 30)),
+            "system": prompts["coder"],
+            **_agent_runtime_overrides(work_cfg),
+            "permissions": [{"action": "subagent", "resource": "*", "effect": "deny"}],
+        },
+        "local-reviewer": {
+            "description": "100% local SOTA read-only adversarial diff reviewer",
+            "mode": "subagent",
+            "model": review_model,
+            "steps": int(steps.get("review", 20)),
+            "system": prompts["reviewer"],
+            **_agent_runtime_overrides(rev_cfg or work_cfg),
+            "permissions": [
+                {"action": "edit", "resource": "*", "effect": "deny"},
+                {"action": "subagent", "resource": "*", "effect": "deny"},
+            ],
+        },
+    }
+
+
+def _build_local_opencode_config(
+    base_oc: dict,
+    local_models: dict,
+    prompts: dict,
+    desired_instructions: list,
+) -> dict:
+    root_model = str((local_models.get("orchestrator") or {}).get("model") or "")
+    rt = local_models.get("runtime") or {}
+    base_providers = (
+        base_oc.get("provider") if isinstance(base_oc.get("provider"), dict) else {}
+    )
+    providers = _ensure_local_providers(base_providers, local_models)
+    out = {
+        "$schema": "https://opencode.ai/config.json",
+        "autoupdate": False,
+        "enabled_providers": list(providers.keys()),
+        "permissions": [{"action": "websearch", "resource": "*", "effect": "deny"}],
+        "default_agent": "local-orchestrator",
+        "model": root_model,
+        "small_model": root_model,
+        "formatter": True,
+        "tool_output": copy.deepcopy(
+            rt.get("tool_output") or {"max_lines": 250, "max_bytes": 16384}
+        ),
+        "instructions": list(desired_instructions),
+        "provider": providers,
+        "agents": _build_local_agents(local_models, prompts),
+        "commands": copy.deepcopy(_LOCAL_COMMANDS),
+    }
+    if isinstance(base_oc.get("shell"), str) and base_oc["shell"].strip():
+        out["shell"] = base_oc["shell"]
+    base_mcp = base_oc.get("mcp")
+    if isinstance(base_mcp, dict) and base_mcp:
+        out["mcp"] = _disabled_mcp_entries(base_mcp)
+    return out
+
+
+def _disabled_mcp_entries(base_mcp: dict) -> dict:
+    """Build v2-compatible disabled MCP entries (type is required by OpenCode v2)."""
+    disabled = {}
+    for name, spec in base_mcp.items():
+        entry = copy.deepcopy(spec) if isinstance(spec, dict) else {}
+        entry["enabled"] = False
+        if not entry.get("type"):
+            entry["type"] = "remote" if entry.get("url") else "local"
+        if entry["type"] == "local" and not entry.get("command"):
+            entry["command"] = ["true"]
+        disabled[name] = entry
+    return disabled

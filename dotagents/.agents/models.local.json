@@ -1,0 +1,73 @@
+{
+  "mode_policy": "100% local-only mode (opt-in): Unified Qwen4-35B-A3B on Blackwell Basalt (reasoning_effort=none for fast Japanese orchestration, high for coding and adversarial review, 128K context for large codebases) with zero SSD pagefile write swap. Never call cloud providers.",
+  "orchestrator": {
+    "provider": "basalt",
+    "model": "basalt/local-qwen4-fast",
+    "base_model": "qwen4-35b-a3b",
+    "fallback_base_model": "qwen4-35b-a3b-compact",
+    "num_ctx": 131072,
+    "num_predict": 2048,
+    "temperature": 0.2,
+    "reasoning_effort": "none"
+  },
+  "worker": {
+    "provider": "basalt",
+    "model": "basalt/local-qwen4-coder",
+    "base_model": "qwen4-35b-a3b",
+    "fallback_base_model": "qwen4-35b-a3b-compact",
+    "num_ctx": 131072,
+    "num_predict": 16384,
+    "temperature": 0.1,
+    "reasoning_effort": "high"
+  },
+  "review": {
+    "provider": "basalt",
+    "model": "basalt/local-qwen4-coder",
+    "base_model": "qwen4-35b-a3b",
+    "num_ctx": 131072,
+    "num_predict": 8192,
+    "temperature": 0.1,
+    "reasoning_effort": "high"
+  },
+  "title": {
+    "provider": "basalt",
+    "model": "basalt/local-qwen4-fast",
+    "base_model": "qwen4-35b-a3b",
+    "num_predict": 256,
+    "temperature": 0.2,
+    "reasoning_effort": "none"
+  },
+  "runtime": {
+    "engine": "basalt",
+    "api_host": "http://127.0.0.1:8080",
+    "ollama_host": "http://127.0.0.1:11434",
+    "strata_profile": "qwen4-local",
+    "ple_io": "direct",
+    "drafter": "dflash2",
+    "max_loaded_models": 1,
+    "num_parallel": 1,
+    "flash_attention": true,
+    "kv_cache_type": "nvfp4",
+    "keep_alive": "30m",
+    "min_free_vram_mib": 13500,
+    "min_free_ram_mib": 12288,
+    "min_steady_free_ram_mib": 1536,
+    "max_vram_mib": 14800,
+    "tool_output": {
+      "max_lines": 250,
+      "max_bytes": 16384
+    },
+    "steps": {
+      "orchestrator": 40,
+      "worker": 30,
+      "review": 20
+    }
+  },
+  "forbidden": [
+    "^opencode(-go)?/",
+    "^anthropic/",
+    "^openai/",
+    "^google/",
+    "^antigravity/"
+  ]
+}

@@ -331,11 +331,7 @@ def _end_validation_cache():
     runtime.set_validation_cache(None)
 
 
-def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict = None):
-    print("\n== Scripts & encodings ==")
-    root = runtime.repo_root()
-    setup_py = root / "setup.py"
-    assert_true(setup_py.is_file(), "setup.py exists")
+def _resolve_raw_cache(repo_files: list, raw_cache):
     if raw_cache is None and runtime.validation_cache() is not None:
         raw_cache = runtime.validation_cache()["raw"]
     elif (
@@ -346,19 +342,28 @@ def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict =
         raw_cache = raw_cache["raw"]
     if raw_cache is None:
         raw_cache = _preload_repo_bytes(repo_files)
+    return raw_cache
 
-    def _run_buffered(fn):
-        events = []
 
-        def _buf_assert(cond: bool, msg: str):
-            events.append(("assert", cond, msg))
+def _run_buffered_stage(fn):
+    events = []
 
-        def _buf_print(msg: str):
-            events.append(("print", msg))
+    def _buf_assert(cond: bool, msg: str):
+        events.append(("assert", cond, msg))
 
-        fn(_buf_assert, _buf_print)
-        return events
+    def _buf_print(msg: str):
+        events.append(("print", msg))
 
+    fn(_buf_assert, _buf_print)
+    return events
+
+
+def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict = None):
+    print("\n== Scripts & encodings ==")
+    root = runtime.repo_root()
+    setup_py = root / "setup.py"
+    assert_true(setup_py.is_file(), "setup.py exists")
+    raw_cache = _resolve_raw_cache(repo_files, raw_cache)
     lua_files = [p for p in repo_files if p.suffix == ".lua"]
     nvim_dir = root / "nvim"
     stylua_cfg = nvim_dir / "stylua.toml"
@@ -379,7 +384,7 @@ def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict =
         lambda a, p: audit._validate_git_exec_modes(repo_files, setup_py, a, printer=p),
     ]
     with ThreadPoolExecutor(max_workers=min(_VALIDATION_WORKERS, len(stages))) as pool:
-        futures = [pool.submit(_run_buffered, st) for st in stages]
+        futures = [pool.submit(_run_buffered_stage, st) for st in stages]
         for fut in futures:
             for ev in fut.result():
                 if ev[0] == "assert":

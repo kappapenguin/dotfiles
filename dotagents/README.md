@@ -9,9 +9,12 @@ dotagents/
 ├─ .agents/
 │  ├─ rules/*.md              # 汎用 always_on ルール (全走査)
 │  ├─ skills/<id>/SKILL.md    # 汎用スキル
+│  ├─ local/*.md              # オプトイン 100% ローカル専用プロンプト
 │  ├─ models.json             # 既定モデルスロット / 方針
+│  ├─ models.local.json       # オプトイン 100% ローカル専用スロット / Zero-Swap 予算
 │  ├─ mcp.json                # 既定 MCP サーバー (stdio / remote)
 │  └─ opencode.defaults.json  # formatter · tool_output · commands
+├─ local-dev.sh · local-dev.ps1 # オプトイン 100% ローカル起動・検証・ベンチランチャー
 ├─ AGENTS.md · README.md
 ```
 
@@ -37,8 +40,8 @@ dotagents/
 
 ## モデルと MCP
 
-- **モデル**: [models.json](.agents/models.json) が既定の `worker` / `review` / `title` スロットと `mode_policy` を定義（プロジェクト別上書きなし）。
-- **MCP**: [mcp.json](.agents/mcp.json) が既定サーバーを定義（`command` (stdio) または `url` (remote) の一方必須。`enabled: false` と `requires_env` 未設定は除外）。
+- **モデル**: [models.json](.agents/models.json) が既定スロットを定義。[models.local.json](.agents/models.local.json) は指定時のみ起動する 100% ローカル構成（`./dotagents/local-dev.sh --provision --pull` / `--doctor` / `--loop "<課題>"` / `--bench`、Windows は `local-dev.ps1`）を定義し、既定設定を変更せずに `generated/opencode.local.jsonc` へ出力。
+- **MCP**: [mcp.json](.agents/mcp.json) が既定サーバーを定義（`command` または `url` の一方必須。`enabled: false` と `requires_env` 未設定は除外）。
 
 ## ルールとスキル
 
@@ -51,3 +54,4 @@ dotagents/
 | `adversarial-audit` | 9 評価軸（分解・重複・死コード・速度・電力・バグ・セキュリティ・メモリ/容量・最新安定版）の重複敵対監査と差分収束 |
 | `remote-audit` | 非同期リモートブリッジ経由のファイル単位スコープ・差分収束監査 |
 | `wave-refactor` | 棚卸し・ローカル/リモート9軸監査・互換境界バッチ改修・報告書作成・CI完了までの反復ウェーブ改善 |
+| `local-autonomous-dev` | オプトイン 100% ローカル自律改善ループ（計画・実装・検証・敵対的差分監査の収束） |

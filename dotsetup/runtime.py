@@ -6,6 +6,8 @@ from pathlib import Path
 
 VALID_TRIGGERS = {"always_on", "glob", "model_decision", "manual"}
 GENERATED_MODE_REL = Path("dotagents") / "generated" / "opencode-mode.md"
+GENERATED_LOCAL_MODE_REL = Path("dotagents") / "generated" / "opencode-local-mode.md"
+GENERATED_LOCAL_OPENCODE_REL = Path("dotagents") / "generated" / "opencode.local.jsonc"
 MAX_FILE_BACKUPS = 5
 BACKUP_SEQ_LIMIT = 1000
 BOM_BYTES = b"\xef\xbb\xbf"
