@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -3044,6 +3045,8 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("none", fast_m["options"]["reasoningEffort"])
         self.assertEqual("high", coder_m["options"]["reasoningEffort"])
         self.assertEqual(131072, coder_m["limit"]["context"])
+        self.assertEqual(2048, fast_m["limit"]["output"])
+        self.assertEqual(16384, coder_m["limit"]["output"])
         self.assertEqual(
             {
                 "chrome-devtools": {
@@ -3056,7 +3059,8 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         )
         self.assertEqual("local-orchestrator", cfg["default_agent"])
         self.assertEqual("basalt/local-qwen4-fast", cfg["model"])
-        self.assertEqual("basalt/local-qwen4-fast", cfg["small_model"])
+        self.assertEqual("basalt/local-qwen4-title", cfg["small_model"])
+        self.assertEqual(False, cfg["compaction"]["background"])
         self.assertNotIn("opencode-go", cfg["provider"])
 
     def test_build_local_opencode_config_isolates_agents_and_commands(self):
@@ -3126,9 +3130,13 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
             "used_vram_mib": 14000,
         }
         ram = {"free_ram_mib": 2500, "total_ram_mib": 32210}
-        with mock.patch.object(
-            SETUP.local_mode, "_http_json", return_value={"loaded": True}
-        ):
+
+        def fake_http(url, **kwargs):
+            if url.endswith("/health"):
+                return {"loaded": True}
+            return {"data": [{"id": "qwen4-35b-a3b"}]}
+
+        with mock.patch.object(SETUP.local_mode, "_http_json", side_effect=fake_http):
             warm_ok = SETUP._check_external_engine_preflight(manifest, vram, ram, [])
             self.assertTrue(all(ok for ok, _ in warm_ok), msg=warm_ok)
             collision = SETUP._check_external_engine_preflight(
@@ -3137,6 +3145,124 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
             self.assertTrue(
                 any((not ok) and "collision" in msg for ok, msg in collision)
             )
+
+    def test_local_mode_round3_hardening_regressions(self):
+        manifest = {"runtime": {"min_free_vram_mib": 13500, "min_free_ram_mib": 12288}}
+        with (
+            mock.patch.object(
+                SETUP.local_mode,
+                "query_gpu_vram_mib",
+                return_value={
+                    "total_vram_mib": 16303,
+                    "free_vram_mib": 15000,
+                    "used_vram_mib": 1300,
+                },
+            ),
+            mock.patch.object(
+                SETUP.local_mode,
+                "query_system_memory_mib",
+                return_value={
+                    "total_ram_mib": 32210,
+                    "free_ram_mib": 8000,
+                    "commit_used_mib": 24000,
+                },
+            ),
+        ):
+            ok, err = SETUP.local_mode._check_cold_memory_budget(
+                manifest, evicted=False
+            )
+            self.assertFalse(ok)
+            self.assertIn("SSD swap", err)
+        tmp = self.make_temp_dir()
+        (tmp / ".venv" / "lib" / "site-packages" / "basalt").mkdir(parents=True)
+        bin_file = tmp / "bin" / "basalt"
+        bin_file.parent.mkdir(parents=True)
+        bin_file.write_text("#!/bin/sh\n", encoding="utf-8")
+        with mock.patch.object(SETUP.local_mode.os, "access", return_value=True):
+            self.assertEqual(
+                bin_file, SETUP.local_mode._find_basalt_binary(tmp, "basalt")
+            )
+        self.assertTrue(
+            SETUP.local_mode._validate_ping_tool_calls(
+                [{"function": {"name": "ping", "arguments": '{"value":"ok"}'}}]
+            )
+        )
+        self.assertFalse(
+            SETUP.local_mode._validate_ping_tool_calls(
+                [{"function": {"name": "wrong", "arguments": '{"value":"ok"}'}}]
+            )
+        )
+        lines = [
+            b'data: {"choices":[{"delta":{"reasoning":"ok"}}],"usage":{"completion_tokens":8}}\n',
+            b"data: [DONE]\n",
+        ]
+        res = SETUP.local_mode._parse_sse_stream(lines, time.perf_counter() - 0.1)
+        self.assertEqual(8, res["tokens"])
+        self.assertGreater(res["tok_s"], 0)
+        self.assertLess(res["tok_s"], 500)
+
+    def test_build_basalt_config_and_idle_wake_and_auto_reclaim(self):
+        dot_root = REPO_ROOT / "dotagents"
+        manifest, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        cfg = SETUP.local_mode.build_basalt_config(
+            manifest,
+            existing_cfg={"models": [{"model": "models/custom.basalt", "gpu": 1}]},
+        )
+        self.assertEqual("models/custom.basalt", cfg["models"][0]["model"])
+        self.assertEqual(1, cfg["models"][0]["gpu"])
+        self.assertEqual(1152, cfg["engine"]["vram-reserve-mib"])
+        self.assertEqual(2, cfg["models"][0]["max-running"])
+        self.assertEqual(900, cfg["models"][0]["idle-unload"])
+        self.assertEqual(0.6, cfg["server"]["thinking-temperature"])
+        self.assertEqual(0.05, cfg["models"][0]["min-p"])
+        self.assertEqual("off", cfg["server"]["totals-file"])
+        # idle-unload wake via /v1/load without spawning Popen
+        with (
+            mock.patch.object(
+                SETUP.local_mode,
+                "_is_basalt_loaded",
+                side_effect=[(False, {"loaded": False}), (True, {"loaded": True})],
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_evict_conflicting_vram", return_value=[]
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_check_cold_memory_budget", return_value=(True, "")
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_http_json", return_value={"ok": True}
+            ) as mock_http,
+            mock.patch.object(SETUP.local_mode.subprocess, "Popen") as mock_popen,
+        ):
+            ok, _ = SETUP.local_mode._ensure_basalt_server(manifest)
+            self.assertTrue(ok)
+            mock_popen.assert_not_called()
+            self.assertTrue(
+                any("/v1/load" in str(c.args[0]) for c in mock_http.call_args_list)
+            )
+        # auto_reclaim stops owned process on exit, --keep-server preserves it
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4242
+        fake_proc.poll.return_value = None
+        lifecycle = {"owned": True, "proc": fake_proc}
+        with (
+            mock.patch.object(SETUP.local_mode.sys, "platform", "win32"),
+            mock.patch.object(SETUP.local_mode.subprocess, "run") as mock_run,
+            mock.patch.object(
+                SETUP.local_mode.os, "killpg", create=True
+            ) as mock_killpg,
+        ):
+            SETUP.local_mode._release_session_server(
+                manifest, lifecycle, keep_server=True
+            )
+            mock_run.assert_not_called()
+            SETUP.local_mode._release_session_server(
+                manifest, lifecycle, keep_server=False
+            )
+            mock_run.assert_called_once()
+            self.assertIn("taskkill", mock_run.call_args.args[0])
+            mock_killpg.assert_not_called()
 
     def test_sync_dotagents_generates_local_files_without_mutating_default_cloud_slot(
         self,
@@ -3223,6 +3349,18 @@ class Wave6RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
                     SETUP.local_mode,
                     "_http_json",
                     side_effect=[OSError("cold"), TimeoutError("post-start")],
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP.local_mode, "_is_basalt_loaded", return_value=(False, None)
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP.local_mode,
+                    "_check_cold_memory_budget",
+                    return_value=(True, ""),
                 )
             )
             stack.enter_context(
@@ -3419,6 +3557,163 @@ class Wave6RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
             with mock.patch.object(SETUP.os, "stat", side_effect=fake_stat):
                 failures = self._validate_local(root, home)
         self.assertTrue(any("restrictive permissions" in m for m in failures), failures)
+
+
+class Wave7RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _local_models(self):
+        obj, err = SETUP.load_dotagents_local_models(REPO_ROOT / "dotagents")
+        self.assertEqual("", err)
+        return json.loads(json.dumps(obj))
+
+    def test_release_session_server_posix_branch_uses_mocked_killpg(self):
+        manifest = {"runtime": {"engine": "basalt"}}
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4242
+        fake_proc.poll.return_value = None
+        lifecycle = {"owned": True, "proc": fake_proc}
+        with (
+            mock.patch.object(SETUP.local_mode.sys, "platform", "linux"),
+            mock.patch.object(SETUP.local_mode.subprocess, "run") as mock_run,
+            mock.patch.object(
+                SETUP.local_mode.os, "killpg", create=True
+            ) as mock_killpg,
+        ):
+            SETUP.local_mode._release_session_server(
+                manifest, lifecycle, keep_server=False
+            )
+            mock_run.assert_not_called()
+            mock_killpg.assert_called_once()
+            self.assertEqual(4242, mock_killpg.call_args.args[0])
+            self.assertEqual(signal.SIGTERM, mock_killpg.call_args.args[1])
+
+    def test_schema_rejects_unhashable_json_values_without_typeerror(self):
+        for path in (
+            ("runtime", "engine"),
+            ("runtime", "ple_io"),
+            ("runtime", "vision"),
+        ):
+            for bad_val in ([], {}):
+                with self.subTest(path=path, bad_val=bad_val):
+                    obj = self._local_models()
+                    obj[path[0]][path[1]] = bad_val
+                    errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                    self.assertTrue(any(f"runtime.{path[1]}" in e for e in errs), errs)
+        for bad_val in ([], {}):
+            with self.subTest(effort=bad_val):
+                obj = self._local_models()
+                obj["worker"]["reasoning_effort"] = bad_val
+                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                self.assertTrue(any("reasoning_effort" in e for e in errs), errs)
+
+    def test_schema_rejects_invalid_basalt_and_compaction_values(self):
+        bad_basalt = (
+            ("max_running", "x"),
+            ("max_running", None),
+            ("prefill_cpu_share", True),
+            ("vram_reserve_mib", -1),
+            ("force_call_on_reopen", "yes"),
+            ("totals_file", 5),
+            ("unknown_key", 1),
+        )
+        for key, val in bad_basalt:
+            with self.subTest(basalt=key, val=val):
+                obj = self._local_models()
+                obj["runtime"]["basalt"][key] = val
+                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                self.assertTrue(any("basalt" in e and key in e for e in errs), errs)
+        bad_compaction = (
+            ("auto", "yes"),
+            ("buffer", ""),
+            ("keep", "nope"),
+            ("keep", {"tokens": "x"}),
+            ("keep", {"tokens": None}),
+        )
+        for key, val in bad_compaction:
+            with self.subTest(compaction=key, val=val):
+                obj = self._local_models()
+                obj["runtime"]["compaction"][key] = val
+                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                self.assertTrue(any("compaction" in e for e in errs), errs)
+        self.assertEqual(
+            [], SETUP._validate_local_models_schema(self._local_models(), "m.json")
+        )
+
+    def test_build_basalt_config_tolerates_unexpected_existing_models_shape(self):
+        manifest = self._local_models()
+        for existing in (
+            None,
+            {},
+            {"models": []},
+            {"models": {}},
+            {"models": ["str"]},
+            {"models": [None]},
+            {"models": "bad"},
+            {"models": 5},
+        ):
+            with self.subTest(existing=existing):
+                cfg = SETUP.local_mode.build_basalt_config(
+                    manifest, existing_cfg=existing
+                )
+                self.assertEqual(1, len(cfg["models"]))
+                self.assertEqual(0, cfg["models"][0]["gpu"])
+                self.assertTrue(cfg["models"][0]["model"].endswith(".basalt"))
+
+    def test_resolve_basalt_paths_resolves_relative_env_paths(self):
+        tmp = self.make_temp_dir()
+        sub = tmp / "workdir"
+        sub.mkdir()
+        (sub / "basalt.bin").write_text("#!/bin/sh\n", encoding="utf-8")
+        (sub / "basalt_config.json").write_text("{}\n", encoding="utf-8")
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(sub)
+            with mock.patch.dict(
+                os.environ,
+                {"BASALT_BIN": "basalt.bin", "BASALT_CONFIG": "basalt_config.json"},
+                clear=False,
+            ):
+                exe, cfg = SETUP.local_mode._resolve_basalt_paths()
+        finally:
+            os.chdir(old_cwd)
+        self.assertTrue(exe.is_absolute())
+        self.assertEqual((sub / "basalt.bin").resolve(), exe)
+        self.assertTrue(cfg.is_absolute())
+        self.assertEqual((sub / "basalt_config.json").resolve(), cfg)
+
+    def test_basalt_loaded_but_models_failure_records_failed_check(self):
+        manifest = {
+            "runtime": {
+                "engine": "basalt",
+                "api_host": "http://127.0.0.1:8080",
+                "max_vram_mib": 14800,
+                "min_steady_free_ram_mib": 1536,
+            },
+            "worker": {"base_model": "qwen4-35b-a3b"},
+        }
+        vram = {"used_vram_mib": 1200, "free_vram_mib": 14000}
+        ram = {"free_ram_mib": 8000}
+        for models_resp in (OSError("models down"), {"data": []}):
+            with self.subTest(models_resp=models_resp):
+                with mock.patch.object(
+                    SETUP.local_mode,
+                    "_http_json",
+                    side_effect=[{"loaded": True}, models_resp],
+                ):
+                    checks = SETUP.local_mode._check_external_engine_preflight(
+                        manifest, vram, ram, []
+                    )
+                self.assertTrue(
+                    any(not ok and "/v1/models failed" in msg for ok, msg in checks),
+                    checks,
+                )
+                self.assertTrue(
+                    any(
+                        not ok and "wire model exposed: qwen4-35b-a3b" in msg
+                        for ok, msg in checks
+                    ),
+                    checks,
+                )
+                self.assertFalse(all(ok for ok, _ in checks))
 
 
 if __name__ == "__main__":

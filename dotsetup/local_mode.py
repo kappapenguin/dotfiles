@@ -164,14 +164,111 @@ def _detached_kwargs(env: dict) -> dict:
     return kwargs
 
 
+def _basalt_model_section(rt: dict, basalt: dict, work: dict, existing_m: dict) -> dict:
+    model_entry = {
+        "model": str(
+            existing_m.get("model") or "models/Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt"
+        ),
+        "alias": str(work.get("base_model") or "qwen4-35b-a3b"),
+        "gpu": existing_m.get("gpu", 0),
+        "kv": str(rt.get("kv_cache_type") or "nvfp4"),
+        "max-context": int(work.get("num_ctx") or 131072),
+        "ple-io": str(rt.get("ple_io") or "direct"),
+        "drafter": str(rt.get("drafter") or "dflash2"),
+        "vision": str(rt.get("vision") or "off"),
+        "max-running": int(basalt.get("max_running", 2)),
+        "idle-unload": int(rt.get("idle_unload_sec", 900)),
+        "thinking-max-codeblocks": int(basalt.get("thinking_max_codeblocks", 6)),
+        "thinking-loop-tokens": int(basalt.get("thinking_loop_tokens", 192)),
+        "fit-max-tokens": bool(basalt.get("fit_max_tokens", True)),
+    }
+    for src_k, dst_k in (
+        ("temperature", "temperature"),
+        ("top_p", "top-p"),
+        ("top_k", "top-k"),
+        ("min_p", "min-p"),
+    ):
+        if work.get(src_k) is not None:
+            model_entry[dst_k] = work[src_k]
+    return model_entry
+
+
+def _existing_basalt_model(existing_cfg) -> dict:
+    if not isinstance(existing_cfg, dict):
+        return {}
+    models = existing_cfg.get("models")
+    if isinstance(models, list) and models and isinstance(models[0], dict):
+        return models[0]
+    return {}
+
+
+def build_basalt_config(manifest: dict, existing_cfg: dict = None) -> dict:
+    rt = manifest.get("runtime") or {}
+    basalt = rt.get("basalt") or {}
+    work = manifest.get("worker") or {}
+    existing_m = _existing_basalt_model(existing_cfg)
+    parsed = urllib.parse.urlparse(str(rt.get("api_host") or "http://127.0.0.1:8080"))
+    server_cfg = {
+        "host": parsed.hostname or "127.0.0.1",
+        "port": int(parsed.port or 8080),
+        "thinking-temperature": float(basalt.get("thinking_temperature", 0.6)),
+        "force-call-on-reopen": bool(basalt.get("force_call_on_reopen", True)),
+        "totals-file": str(basalt.get("totals_file") or "off"),
+    }
+    engine_cfg = {
+        "vram-reserve-mib": int(basalt.get("vram_reserve_mib", 1024)),
+        "ram-reserve-mib": int(basalt.get("ram_reserve_mib", 1536)),
+        "checkpoint-pool-mib": int(basalt.get("checkpoint_pool_mib", 1536)),
+        "prompt-cache": int(basalt.get("prompt_cache", 4)),
+        "ple-row-cache": int(basalt.get("ple_row_cache", 2097152)),
+        "prefill-cpu-share": float(basalt.get("prefill_cpu_share", 0.2)),
+        "adapt-every": int(basalt.get("adapt_every", 2)),
+    }
+    return {
+        "version": 2,
+        "server": server_cfg,
+        "engine": engine_cfg,
+        "models": [_basalt_model_section(rt, basalt, work, existing_m)],
+    }
+
+
+def sync_basalt_config(manifest: dict, cfg_path: Path = None) -> tuple:
+    if cfg_path is None:
+        _, cfg_path = _resolve_basalt_paths()
+    existing = None
+    if cfg_path.is_file():
+        try:
+            existing = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            existing = None
+    desired = build_basalt_config(manifest, existing_cfg=existing)
+    if existing == desired:
+        return False, cfg_path
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    if cfg_path.is_file():
+        cfg_path.with_suffix(".json.bak").write_bytes(cfg_path.read_bytes())
+    tmp = cfg_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(desired, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(cfg_path)
+    return True, cfg_path
+
+
+def _is_basalt_loaded(host: str) -> tuple:
+    try:
+        h = _http_json(f"{host}/health", timeout=3)
+        return bool(h.get("loaded")), h
+    except (urllib.error.URLError, OSError, ValueError):
+        return False, None
+
+
 def _evict_conflicting_vram(manifest: dict) -> list:
     rt = manifest.get("runtime") or {}
     ollama_host = str(rt.get("ollama_host") or "http://127.0.0.1:11434").rstrip("/")
     unloaded = []
     try:
-        ps_models = _http_json(f"{ollama_host}/api/ps", timeout=3).get("models") or []
+        ps_models = _http_json(f"{ollama_host}/api/ps", timeout=1).get("models") or []
     except (urllib.error.URLError, OSError, ValueError):
-        return unloaded
+        ps_models = []
     for m in ps_models:
         name = m.get("name")
         if not name:
@@ -185,7 +282,75 @@ def _evict_conflicting_vram(manifest: dict) -> list:
             unloaded.append(name)
         except (urllib.error.URLError, OSError, ValueError):
             pass
+    if _engine_kind(manifest) == "basalt":
+        api_host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
+        basalt_ok, _ = _is_basalt_loaded(api_host)
+        if not basalt_ok:
+            try:
+                _http_json(f"{api_host}/v1/models", timeout=2)
+                strata_exe = shutil.which("strata")
+                if strata_exe:
+                    profile = str(rt.get("strata_profile") or "qwen4-local")
+                    subprocess.run(
+                        [strata_exe, "runtime", "stop", "--profile", profile],
+                        timeout=30,
+                    )
+                    unloaded.append(f"strata:{profile}")
+            except (
+                urllib.error.URLError,
+                OSError,
+                ValueError,
+                subprocess.TimeoutExpired,
+            ):
+                pass
     return unloaded
+
+
+def _check_cold_memory_budget(manifest: dict, evicted: bool = False) -> tuple:
+    rt = manifest.get("runtime") or {}
+    min_vram = int(rt.get("min_free_vram_mib", 13500))
+    min_ram = int(rt.get("min_free_ram_mib", 12288))
+    deadline = time.monotonic() + (2.0 if evicted else 0.0)
+    while True:
+        vram = query_gpu_vram_mib()
+        ram = query_system_memory_mib()
+        vram_ok = bool(vram) and vram["free_vram_mib"] >= min_vram
+        ram_ok = ram["free_ram_mib"] >= min_ram
+        if (vram_ok and ram_ok) or time.monotonic() >= deadline:
+            if not vram:
+                return (
+                    False,
+                    "Cold preflight failed: nvidia-smi not found or GPU unreadable",
+                )
+            if not vram_ok:
+                return (
+                    False,
+                    f"Cold preflight failed: free VRAM {vram['free_vram_mib']} MiB < {min_vram} MiB",
+                )
+            if not ram_ok:
+                return (
+                    False,
+                    f"Cold preflight failed: free RAM {ram['free_ram_mib']} MiB < {min_ram} MiB (would risk SSD swap)",
+                )
+            return True, ""
+        time.sleep(0.25)
+
+
+def _find_basalt_binary(base_dir: Path, name: str):
+    for direct in (base_dir / "bin" / name, base_dir / name):
+        if direct.is_file() and os.access(direct, os.X_OK):
+            return direct
+    hits = []
+    for root, dirs, files in os.walk(base_dir):
+        dirs[:] = [
+            d for d in dirs if d not in (".venv", "models", "__pycache__", ".git")
+        ]
+        if name in files:
+            cand = Path(root) / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                hits.append(cand)
+    hits.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return hits[0] if hits else None
 
 
 def _resolve_basalt_paths() -> tuple:
@@ -197,18 +362,21 @@ def _resolve_basalt_paths() -> tuple:
         if (sys.platform == "win32" and local_app)
         else (Path.home() / ".local" / "share" / "basalt")
     )
-    exe = Path(env_bin) if env_bin else None
-    if not exe or not exe.is_file():
-        found = shutil.which("basalt")
+    name = "basalt.exe" if sys.platform == "win32" else "basalt"
+    exe = None
+    if env_bin:
+        cand = Path(env_bin).resolve()
+        if cand.is_file():
+            exe = cand
+        elif shutil.which(env_bin):
+            exe = Path(shutil.which(env_bin)).resolve()
+    if not exe:
+        found = shutil.which(name) or shutil.which("basalt")
         if found:
-            exe = Path(found)
+            exe = Path(found).resolve()
         elif base_dir.is_dir():
-            name = "basalt.exe" if sys.platform == "win32" else "basalt"
-            hits = sorted(
-                base_dir.rglob(name), key=lambda p: p.stat().st_mtime, reverse=True
-            )
-            exe = hits[0] if hits else None
-    cfg = Path(env_cfg) if env_cfg else (base_dir / "basalt_config.json")
+            exe = _find_basalt_binary(base_dir, name)
+    cfg = (Path(env_cfg) if env_cfg else (base_dir / "basalt_config.json")).resolve()
     return exe, cfg
 
 
@@ -225,17 +393,48 @@ def _basalt_env() -> dict:
     return env
 
 
-def _ensure_basalt_server(manifest: dict, timeout_s: float = 120.0) -> tuple:
+def _wait_basalt_loaded(host: str, timeout_s: float, proc=None) -> tuple:
+    deadline = time.monotonic() + timeout_s
+    t_start = time.monotonic()
+    while time.monotonic() < deadline:
+        if proc is not None:
+            rc = proc.poll()
+            if rc is not None:
+                return False, f"basalt serve exited early with code {rc}"
+        loaded, h = _is_basalt_loaded(host)
+        if loaded:
+            return True, h
+        elapsed = time.monotonic() - t_start
+        time.sleep(0.25 if elapsed < 4.0 else (0.5 if elapsed < 20.0 else 1.0))
+    return False, f"Timed out waiting for Basalt /health loaded=true at {host}"
+
+
+def _ensure_basalt_server(
+    manifest: dict,
+    timeout_s: float = 120.0,
+    skip_preflight: bool = False,
+    lifecycle: dict = None,
+) -> tuple:
     host = str(
         (manifest.get("runtime") or {}).get("api_host") or "http://127.0.0.1:8080"
     ).rstrip("/")
-    try:
-        h = _http_json(f"{host}/health", timeout=3)
-        if h.get("loaded"):
-            return True, h
-    except (urllib.error.URLError, OSError, ValueError):
-        pass
-    _evict_conflicting_vram(manifest)
+    loaded, h = _is_basalt_loaded(host)
+    if loaded:
+        return True, h
+    evicted = bool(_evict_conflicting_vram(manifest))
+    if not skip_preflight:
+        mem_ok, mem_err = _check_cold_memory_budget(manifest, evicted=evicted)
+        if not mem_ok:
+            return False, mem_err
+    if isinstance(h, dict):
+        wire_id = str(
+            (manifest.get("worker") or {}).get("base_model") or "qwen4-35b-a3b"
+        )
+        try:
+            _http_json(f"{host}/v1/load", payload={"model": wire_id}, timeout=30)
+            return _wait_basalt_loaded(host, timeout_s)
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
     exe, cfg = _resolve_basalt_paths()
     if not exe or not exe.is_file():
         return (
@@ -244,19 +443,13 @@ def _ensure_basalt_server(manifest: dict, timeout_s: float = 120.0) -> tuple:
         )
     if not cfg.is_file():
         return False, f"Basalt config not found: {cfg}"
-    subprocess.Popen(
-        [str(exe), "serve", "--config", str(cfg)], **_detached_kwargs(_basalt_env())
-    )
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            h = _http_json(f"{host}/health", timeout=3)
-            if h.get("loaded"):
-                return True, h
-        except (urllib.error.URLError, OSError, ValueError):
-            pass
-        time.sleep(1.0)
-    return False, f"Timed out waiting for Basalt /health loaded=true at {host}"
+    popen_kw = _detached_kwargs(_basalt_env())
+    if cfg.parent.is_dir():
+        popen_kw["cwd"] = str(cfg.parent)
+    proc = subprocess.Popen([str(exe), "serve", "--config", str(cfg)], **popen_kw)
+    if isinstance(lifecycle, dict):
+        lifecycle.update({"owned": True, "engine": "basalt", "proc": proc})
+    return _wait_basalt_loaded(host, timeout_s, proc=proc)
 
 
 def _ensure_ollama_server(manifest: dict, timeout_s: float = 10.0) -> tuple:
@@ -283,14 +476,24 @@ def _ensure_ollama_server(manifest: dict, timeout_s: float = 10.0) -> tuple:
     return False, f"Timed out waiting for Ollama at {host}"
 
 
-def _ensure_strata_server(manifest: dict) -> tuple:
+def _ensure_strata_server(manifest: dict, skip_preflight: bool = False) -> tuple:
     rt = manifest.get("runtime") or {}
     host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
+    basalt_ok, _ = _is_basalt_loaded(host)
+    if basalt_ok:
+        return (
+            False,
+            f"Basalt is already serving on {host}; stop Basalt before starting Strata",
+        )
     try:
         return True, _http_json(f"{host}/v1/models", timeout=3)
     except (urllib.error.URLError, OSError, ValueError):
         pass
-    _evict_conflicting_vram(manifest)
+    evicted = bool(_evict_conflicting_vram(manifest))
+    if not skip_preflight:
+        mem_ok, mem_err = _check_cold_memory_budget(manifest, evicted=evicted)
+        if not mem_ok:
+            return False, mem_err
     exe = shutil.which("strata")
     if not exe:
         return False, "strata executable not found in PATH"
@@ -309,12 +512,16 @@ def _ensure_strata_server(manifest: dict) -> tuple:
         return False, f"strata server unreachable after start at {host}: {exc}"
 
 
-def _ensure_local_server(manifest: dict) -> tuple:
+def _ensure_local_server(
+    manifest: dict, skip_preflight: bool = False, lifecycle: dict = None
+) -> tuple:
     engine = _engine_kind(manifest)
     if engine == "basalt":
-        return _ensure_basalt_server(manifest)
+        return _ensure_basalt_server(
+            manifest, skip_preflight=skip_preflight, lifecycle=lifecycle
+        )
     if engine == "strata":
-        return _ensure_strata_server(manifest)
+        return _ensure_strata_server(manifest, skip_preflight=skip_preflight)
     return _ensure_ollama_server(manifest)
 
 
@@ -367,24 +574,57 @@ def _check_ollama_ps_and_vram(vram: dict, ps_models: list, rt: dict) -> list:
     return checks
 
 
+def _required_external_wire_ids(manifest: dict) -> list:
+    ids = []
+    for role in _LOCAL_SLOTS:
+        slot = manifest.get(role)
+        if not isinstance(slot, dict):
+            continue
+        wid = str(
+            slot.get("base_model")
+            or _strip_provider_prefix(str(slot.get("model") or ""))
+        ).strip()
+        if wid and wid not in ids:
+            ids.append(wid)
+    return ids
+
+
+def _probe_external_engine(manifest: dict) -> tuple:
+    rt = manifest.get("runtime") or {}
+    engine = _engine_kind(manifest)
+    host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
+    loaded, detail, served_ids, models_err = False, "", set(), ""
+    if engine == "basalt":
+        try:
+            h = _http_json(f"{host}/health", timeout=3)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return False, f"unreachable ({exc})", set(), ""
+        loaded = bool(h.get("loaded"))
+        detail = f"loaded={loaded}"
+        if not loaded:
+            return loaded, detail, served_ids, models_err
+    try:
+        data = _http_json(f"{host}/v1/models", timeout=3).get("data") or []
+        served_ids = {str(m.get("id") or "") for m in data if isinstance(m, dict)}
+        if engine != "basalt":
+            loaded = bool(served_ids)
+            detail = f"models={len(served_ids)}"
+        elif not served_ids:
+            models_err = "empty model list"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        models_err = str(exc)
+        if engine != "basalt":
+            detail = f"unreachable ({exc})"
+    return loaded, detail, served_ids, models_err
+
+
 def _check_external_engine_preflight(
     manifest: dict, vram: dict, ram: dict, ollama_ps: list
 ) -> list:
     rt = manifest.get("runtime") or {}
     engine = _engine_kind(manifest)
     host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
-    loaded, detail = False, ""
-    try:
-        if engine == "basalt":
-            h = _http_json(f"{host}/health", timeout=3)
-            loaded = bool(h.get("loaded"))
-            detail = f"loaded={loaded}"
-        else:
-            models = _http_json(f"{host}/v1/models", timeout=3).get("data") or []
-            loaded = bool(models)
-            detail = f"models={len(models)}"
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        detail = f"unreachable ({exc})"
+    loaded, detail, served_ids, models_err = _probe_external_engine(manifest)
     checks = []
     max_vram = int(rt.get("max_vram_mib", 14800))
     min_vram = int(rt.get("min_free_vram_mib", 13500))
@@ -419,6 +659,12 @@ def _check_external_engine_preflight(
         (not ollama_ps, f"No Ollama VRAM collision (loaded={len(ollama_ps)})")
     )
     checks.append((loaded, f"{engine} server ready at {host} ({detail})"))
+    if loaded and engine == "basalt" and (models_err or not served_ids):
+        reason = models_err or "empty model list"
+        checks.append((False, f"{engine} /v1/models failed: {reason}"))
+    if loaded:
+        for wid in _required_external_wire_ids(manifest):
+            checks.append((wid in served_ids, f"{engine} wire model exposed: {wid}"))
     return checks
 
 
@@ -428,23 +674,31 @@ def check_preflight(manifest: dict, cfg_path: Path = None) -> tuple:
     vram = query_gpu_vram_mib()
     ram = query_system_memory_mib()
     ps_models, tags_names, ollama_err = [], set(), ""
+    is_external = _engine_kind(manifest) in ("basalt", "strata")
     try:
-        tags_names = {
-            m.get("name", "")
-            for m in (
-                _http_json(f"{ollama_host}/api/tags", timeout=3).get("models") or []
-            )
-        }
-        ps_models = _http_json(f"{ollama_host}/api/ps", timeout=3).get("models") or []
+        if not is_external:
+            tags_names = {
+                m.get("name", "")
+                for m in (
+                    _http_json(f"{ollama_host}/api/tags", timeout=1).get("models") or []
+                )
+            }
+        ps_models = _http_json(f"{ollama_host}/api/ps", timeout=1).get("models") or []
     except (urllib.error.URLError, OSError, ValueError) as exc:
         ollama_err = str(exc)
     target_cfg = cfg_path or _local_config_path()
-    if _engine_kind(manifest) in ("basalt", "strata"):
+    if is_external:
         checks = _check_external_engine_preflight(manifest, vram, ram, ps_models)
         checks.append((target_cfg.is_file(), f"Local config exists: {target_cfg}"))
         return all(ok for ok, _ in checks), checks
     min_ram = int(rt.get("min_free_ram_mib", 6144))
     checks = _check_ollama_ps_and_vram(vram, ps_models, rt)
+    api_host = str(rt.get("api_host") or "").rstrip("/")
+    if api_host:
+        ext_loaded, _ = _is_basalt_loaded(api_host)
+        checks.append(
+            (not ext_loaded, f"No external api_host VRAM collision at {api_host}")
+        )
     checks.append(
         (
             ram["free_ram_mib"] >= min_ram,
@@ -461,7 +715,24 @@ def check_preflight(manifest: dict, cfg_path: Path = None) -> tuple:
     return all(ok for ok, _ in checks), checks
 
 
+def _validate_ping_tool_calls(calls: list) -> bool:
+    if not calls or not isinstance(calls[0], dict):
+        return False
+    fn = calls[0].get("function") or {}
+    if fn.get("name") != "ping":
+        return False
+    raw_args = fn.get("arguments")
+    try:
+        parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and isinstance(parsed.get("value"), str)
+
+
 def _smoke_test_tool_call(host: str, model_id: str, effort: str = "none") -> tuple:
+    max_tok = (
+        2048 if effort in ("high", "xhigh") else (512 if effort != "none" else 256)
+    )
     payload = {
         "model": model_id,
         "messages": [{"role": "user", "content": "Call ping with value 'ok'."}],
@@ -482,7 +753,7 @@ def _smoke_test_tool_call(host: str, model_id: str, effort: str = "none") -> tup
         "tool_choice": "required",
         "reasoning_effort": effort,
         "stream": False,
-        "max_tokens": 512 if effort != "none" else 256,
+        "max_tokens": max_tok,
     }
     try:
         t0 = time.perf_counter()
@@ -490,23 +761,45 @@ def _smoke_test_tool_call(host: str, model_id: str, effort: str = "none") -> tup
         dt = round(time.perf_counter() - t0, 2)
         msg = ((res.get("choices") or [{}])[0]).get("message") or {}
         calls = msg.get("tool_calls") or []
-        return bool(
-            calls
-        ), f"{model_id} (effort={effort}): tool_calls={len(calls)} ({dt}s)"
+        valid = _validate_ping_tool_calls(calls)
+        return (
+            valid,
+            f"{model_id} (effort={effort}): tool_calls={len(calls)} valid={valid} ({dt}s)",
+        )
     except Exception as exc:
         return False, f"{model_id} (effort={effort}): tool_call smoke error: {exc}"
 
 
-def _provision_external_models(manifest: dict) -> int:
+def _provision_external_models(
+    manifest: dict, skip_preflight: bool = False, sync_cfg: bool = False
+) -> int:
     rt = manifest.get("runtime") or {}
-    ok_srv, err = _ensure_local_server(manifest)
+    if _engine_kind(manifest) == "basalt":
+        _, cfg_path = _resolve_basalt_paths()
+        if sync_cfg or not cfg_path.is_file():
+            changed, _ = sync_basalt_config(manifest, cfg_path)
+            if changed:
+                print(f"[UPDATED] Basalt config synced: {cfg_path}")
+                _stop_local_servers(manifest)
+    ok_srv, err = _ensure_local_server(manifest, skip_preflight=skip_preflight)
     if not ok_srv:
         print(f"[ERROR] {err}", file=sys.stderr)
         return 1
     host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
-    model_id = str(manifest["worker"]["base_model"])
+    worker = manifest.get("worker") or {}
+    model_id = str(
+        worker.get("base_model")
+        or _strip_provider_prefix(str(worker.get("model") or ""))
+    )
+    efforts = []
+    for role in _LOCAL_SLOTS:
+        eff = (manifest.get(role) or {}).get("reasoning_effort")
+        if isinstance(eff, str) and eff and eff not in efforts:
+            efforts.append(eff)
+    if not efforts:
+        efforts = ["none", "low"]
     all_ok = True
-    for effort in ("none", "low"):
+    for effort in efforts:
         ok, detail = _smoke_test_tool_call(host, model_id, effort=effort)
         print(f"[{'PASS' if ok else 'FAIL'}] {detail}")
         all_ok = all_ok and ok
@@ -600,10 +893,16 @@ def _provision_ollama_models(
 
 
 def provision_models(
-    manifest: dict, pull: bool = False, use_fallback_root: bool = False
+    manifest: dict,
+    pull: bool = False,
+    use_fallback_root: bool = False,
+    skip_preflight: bool = False,
+    sync_cfg: bool = False,
 ) -> int:
     if _engine_kind(manifest) in ("basalt", "strata"):
-        return _provision_external_models(manifest)
+        return _provision_external_models(
+            manifest, skip_preflight=skip_preflight, sync_cfg=sync_cfg
+        )
     return _provision_ollama_models(manifest, pull, use_fallback_root)
 
 
@@ -626,6 +925,7 @@ def _parse_sse_stream(resp, t0: float) -> dict:
             if (
                 delta.get("content")
                 or delta.get("reasoning_content")
+                or delta.get("reasoning")
                 or delta.get("tool_calls")
             ):
                 if t_first is None:
@@ -634,12 +934,16 @@ def _parse_sse_stream(resp, t0: float) -> dict:
     t_end = time.perf_counter()
     ttft = round((t_first - t0) if t_first is not None else (t_end - t0), 3)
     tokens = comp_tokens or chunks
-    gen_dt = max(0.001, (t_end - t_first) if t_first is not None else (t_end - t0))
-    tok_s = (
-        round(max(1, tokens - 1) / gen_dt, 1)
-        if tokens > 1
-        else round(tokens / gen_dt, 1)
-    )
+    if chunks <= 1 or t_first is None:
+        gen_dt = max(0.001, t_end - t0)
+        tok_s = round(tokens / gen_dt, 1)
+    else:
+        gen_dt = max(0.001, t_end - t_first)
+        tok_s = (
+            round(max(1, tokens - 1) / gen_dt, 1)
+            if tokens > 1
+            else round(tokens / gen_dt, 1)
+        )
     return {
         "ttft_s": ttft,
         "tok_s": tok_s,
@@ -649,7 +953,7 @@ def _parse_sse_stream(resp, t0: float) -> dict:
 
 
 def _bench_sse_chat(
-    host: str, model_id: str, prompt: str, max_tokens: int, effort: str
+    host: str, model_id: str, prompt: str, max_tokens: int, effort: str = None
 ) -> dict:
     payload = {
         "model": model_id,
@@ -657,9 +961,10 @@ def _bench_sse_chat(
         "stream": True,
         "stream_options": {"include_usage": True},
         "max_tokens": max_tokens,
-        "reasoning_effort": effort,
-        "temperature": 0.1 if effort != "none" else 0.2,
+        "temperature": 0.1 if effort not in (None, "none") else 0.2,
     }
+    if effort is not None:
+        payload["reasoning_effort"] = effort
     req = urllib.request.Request(
         f"{host}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -670,11 +975,50 @@ def _bench_sse_chat(
         return _parse_sse_stream(resp, t0)
 
 
+def query_gpu_power_info() -> dict:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return {}
+    cmd = [
+        exe,
+        "--query-gpu=power.draw,pstate,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+    parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+    if len(parts) < 3:
+        return {}
+    try:
+        return {
+            "power_w": float(parts[0]),
+            "pstate": parts[1],
+            "temp_c": int(float(parts[2])),
+        }
+    except ValueError:
+        return {}
+
+
 def _run_openai_benchmark(manifest: dict, rounds: int) -> int:
     host = str(
         (manifest.get("runtime") or {}).get("api_host") or "http://127.0.0.1:8080"
     ).rstrip("/")
-    model_id = str(manifest["worker"]["base_model"])
+    worker = manifest.get("worker") or {}
+    model_id = str(
+        worker.get("base_model")
+        or _strip_provider_prefix(str(worker.get("model") or ""))
+    )
     results = {"root_fast": [], "coder_think": []}
     mem_warm, min_free_ram = None, 10**9
     try:
@@ -705,6 +1049,12 @@ def _run_openai_benchmark(manifest: dict, rounds: int) -> int:
         return 1
     mem_after = query_system_memory_mib()
     vram = query_gpu_vram_mib()
+    power = query_gpu_power_info()
+    coder_med = (
+        statistics.median(x["tok_s"] for x in results["coder_think"])
+        if results["coder_think"]
+        else 0.0
+    )
     for label, items in results.items():
         if items:
             print(
@@ -713,14 +1063,16 @@ def _run_openai_benchmark(manifest: dict, rounds: int) -> int:
     steady_delta = (
         mem_after["commit_used_mib"] - (mem_warm or mem_after)["commit_used_mib"]
     )
+    tok_per_j = round(coder_med / power["power_w"], 2) if power.get("power_w") else 0.0
     print(
         f"[MEM] steady_commit_delta={steady_delta} MiB | min_free_ram={min_free_ram} MiB | vram={vram}"
     )
+    print(f"[POWER] {power} | coder_tok_per_joule={tok_per_j}")
     return 0
 
 
-def run_benchmark(manifest: dict, rounds: int = 2) -> int:
-    ok_srv, err = _ensure_local_server(manifest)
+def run_benchmark(manifest: dict, rounds: int = 2, skip_preflight: bool = False) -> int:
+    ok_srv, err = _ensure_local_server(manifest, skip_preflight=skip_preflight)
     if not ok_srv:
         print(f"[ERROR] {err}", file=sys.stderr)
         return 1
@@ -731,24 +1083,25 @@ def run_benchmark(manifest: dict, rounds: int = 2) -> int:
     ).rstrip("/")
     root_alias = _strip_provider_prefix(manifest["orchestrator"]["model"])
     coder_alias = _strip_provider_prefix(manifest["worker"]["model"])
+    root_key, coder_key = f"root:{root_alias}", f"coder:{coder_alias}"
     mem_before = query_system_memory_mib()
-    results = {root_alias: [], coder_alias: []}
+    results = {root_key: [], coder_key: []}
     try:
         for idx in range(rounds + 1):
             tag = "warmup" if idx == 0 else f"round-{idx}"
             r1 = _bench_sse_chat(
-                host, root_alias, "日本語で1行だけ応答せよ。", 64, "none"
+                host, root_alias, "日本語で1行だけ応答せよ。", 64, None
             )
             r2 = _bench_sse_chat(
                 host,
                 coder_alias,
                 "Write a 10-line Python function to compute Fibonacci iteratively.",
                 192,
-                "low",
+                None,
             )
             if idx > 0:
-                results[root_alias].append(r1)
-                results[coder_alias].append(r2)
+                results[root_key].append(r1)
+                results[coder_key].append(r2)
             print(f"[{tag}] root={r1} | coder={r2}")
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"[ERROR] Benchmark failed: {exc}", file=sys.stderr)
@@ -769,18 +1122,20 @@ def _launch_opencode(
     cfg_path: Path, loop_prompt: str = None, extra_args: list = None
 ) -> int:
     exe = (
-        shutil.which("opencode.cmd")
+        (shutil.which("opencode.exe") or shutil.which("opencode"))
         if sys.platform == "win32"
         else shutil.which("opencode")
     )
-    exe = exe or shutil.which("opencode")
     if not exe:
         print("[ERROR] opencode executable not found in PATH", file=sys.stderr)
         return 1
     env = os.environ.copy()
     env["OPENCODE_CONFIG"] = str(cfg_path)
     env["OPENCODE_AUTO_SHARE"] = "false"
+    extras = list(extra_args or [])
     if loop_prompt is not None:
+        if extras and extras[0] == "--":
+            extras = extras[1:]
         msg = _LOCAL_COMMANDS["local-loop"]["template"].replace(
             "$ARGUMENTS", loop_prompt
         )
@@ -792,13 +1147,80 @@ def _launch_opencode(
             "--archived",
             "--agent",
             "local-orchestrator",
-            *list(extra_args or []),
+            *extras,
             "--",
             msg,
         ]
         return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL).returncode
-    cmd = [exe, "--standalone", *list(extra_args or [])]
+    cmd = [exe, "--standalone", *extras]
     return subprocess.run(cmd, env=env).returncode
+
+
+def _stop_local_servers(manifest: dict) -> int:
+    unloaded = _evict_conflicting_vram(manifest)
+    rt = manifest.get("runtime") or {}
+    strata_exe = shutil.which("strata")
+    if strata_exe:
+        profile = str(rt.get("strata_profile") or "qwen4-local")
+        subprocess.run(
+            [strata_exe, "runtime", "stop", "--profile", profile],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "basalt.exe"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    else:
+        pkill = shutil.which("pkill")
+        if pkill:
+            subprocess.run(
+                [pkill, "-f", "basalt serve"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+    print(f"[OK] Stopped local inference servers (unloaded ollama={unloaded})")
+    return 0
+
+
+def _release_session_server(
+    manifest: dict,
+    lifecycle: dict,
+    stop_on_exit: bool = False,
+    keep_server: bool = False,
+):
+    if stop_on_exit:
+        _stop_local_servers(manifest)
+        return
+    rt = manifest.get("runtime") or {}
+    if (
+        keep_server
+        or not rt.get("auto_stop_on_exit", True)
+        or not lifecycle.get("owned")
+    ):
+        return
+    proc = lifecycle.get("proc")
+    if proc is None or proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    else:
+        import signal
+
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
 
 
 def _build_local_parser() -> argparse.ArgumentParser:
@@ -842,35 +1264,78 @@ def _build_local_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip preflight check before launching",
     )
+    parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop local inference servers and release VRAM/RAM",
+    )
+    parser.add_argument(
+        "--keep-server",
+        action="store_true",
+        help="Keep session-started local server running after exit",
+    )
+    parser.add_argument(
+        "--stop-on-exit",
+        action="store_true",
+        help="Stop all local inference servers when session exits",
+    )
+    parser.add_argument(
+        "--sync-basalt-config",
+        action="store_true",
+        help="Sync basalt_config.json from models.local.json during --provision",
+    )
     return parser
 
 
 def local_mode_main(argv: list = None) -> int:
     args, extra = _build_local_parser().parse_known_args(argv)
     manifest = _load_local_manifest()
+    if args.stop:
+        return _stop_local_servers(manifest)
     if args.provision:
         return provision_models(
-            manifest, pull=args.pull, use_fallback_root=args.use_fallback_root
+            manifest,
+            pull=args.pull,
+            use_fallback_root=args.use_fallback_root,
+            skip_preflight=args.skip_preflight,
+            sync_cfg=args.sync_basalt_config,
         )
     if args.bench:
-        return run_benchmark(manifest, rounds=max(1, args.rounds))
-    if not args.doctor:
-        _ensure_local_server(manifest)
-    ok, checks = check_preflight(manifest)
-    if args.doctor or not ok:
-        for passed, msg in checks:
-            print(f"[{'PASS' if passed else 'FAIL'}] {msg}")
-        if args.doctor:
-            return 0 if ok else 1
-        if not args.skip_preflight:
-            print(
-                "[ERROR] Preflight failed; run --provision or ./setup dotagents first.",
-                file=sys.stderr,
+        return run_benchmark(
+            manifest, rounds=max(1, args.rounds), skip_preflight=args.skip_preflight
+        )
+    lifecycle = {}
+    try:
+        if not args.doctor:
+            ok_srv, srv_err = _ensure_local_server(
+                manifest, skip_preflight=args.skip_preflight, lifecycle=lifecycle
             )
-            return 1
-    return _launch_opencode(
-        _local_config_path(), loop_prompt=args.loop_prompt, extra_args=extra
-    )
+            if not ok_srv:
+                print(f"[ERROR] {srv_err}", file=sys.stderr)
+                if not args.skip_preflight:
+                    return 1
+        ok, checks = check_preflight(manifest)
+        if args.doctor or not ok:
+            for passed, msg in checks:
+                print(f"[{'PASS' if passed else 'FAIL'}] {msg}")
+            if args.doctor:
+                return 0 if ok else 1
+            if not args.skip_preflight:
+                print(
+                    "[ERROR] Preflight failed; run --provision or ./setup dotagents first.",
+                    file=sys.stderr,
+                )
+                return 1
+        return _launch_opencode(
+            _local_config_path(), loop_prompt=args.loop_prompt, extra_args=extra
+        )
+    finally:
+        _release_session_server(
+            manifest,
+            lifecycle,
+            stop_on_exit=args.stop_on_exit,
+            keep_server=args.keep_server,
+        )
 
 
 if __name__ == "__main__":

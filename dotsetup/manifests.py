@@ -233,12 +233,16 @@ _LOCAL_SLOT_FIELDS = {
     "num_ctx": "pos_int",
     "num_predict": "pos_int",
     "temperature": "num",
+    "top_p": "unit_num",
+    "top_k": "int_ge_neg1",
+    "min_p": "zero_unit_num",
     "reasoning_effort": "effort",
 }
 _VALID_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh"}
 _LOCAL_ALLOWED_MODEL_PREFIXES = ("basalt/", "strata/", "ollama/")
 _LOCAL_VALID_ENGINES = {"basalt", "strata", "ollama"}
 _LOCAL_VALID_PLE_IO = {"direct", "ram"}
+_LOCAL_VALID_VISION = {"off", "dynamic", "cpu"}
 _LOCAL_RUNTIME_INT_FIELDS = (
     "max_loaded_models",
     "num_parallel",
@@ -254,6 +258,31 @@ def _is_pos_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _validate_local_slot_field(item, kind: str, label: str, slot: str, key: str) -> str:
+    is_num = not isinstance(item, bool) and isinstance(item, (int, float))
+    if kind == "str" and (not isinstance(item, str) or not item.strip()):
+        return f"{label} '{slot}.{key}' must be a non-empty string"
+    if kind == "pos_int" and not _is_pos_int(item):
+        return f"{label} '{slot}.{key}' must be a positive integer"
+    if kind == "num" and (not is_num or item < 0):
+        return f"{label} '{slot}.{key}' must be a non-negative number"
+    if kind == "unit_num" and (not is_num or item <= 0 or item > 1):
+        return f"{label} '{slot}.{key}' must be in (0, 1]"
+    if kind == "zero_unit_num" and (not is_num or item < 0 or item > 1):
+        return f"{label} '{slot}.{key}' must be in [0, 1]"
+    if kind == "int_ge_neg1" and (
+        isinstance(item, bool) or not isinstance(item, int) or item < -1
+    ):
+        return f"{label} '{slot}.{key}' must be an integer >= -1"
+    if kind == "effort" and (
+        not isinstance(item, str) or item not in _VALID_REASONING_EFFORTS
+    ):
+        return (
+            f"{label} '{slot}.{key}' must be one of {sorted(_VALID_REASONING_EFFORTS)}"
+        )
+    return ""
+
+
 def _validate_local_slot(val, label: str, slot: str) -> list:
     if not isinstance(val, dict):
         return [f"{label} '{slot}' must be an object"]
@@ -266,19 +295,9 @@ def _validate_local_slot(val, label: str, slot: str) -> list:
     for key, kind in _LOCAL_SLOT_FIELDS.items():
         if key not in val or val[key] is None:
             continue
-        item = val[key]
-        if kind == "str" and (not isinstance(item, str) or not item.strip()):
-            errs.append(f"{label} '{slot}.{key}' must be a non-empty string")
-        elif kind == "pos_int" and not _is_pos_int(item):
-            errs.append(f"{label} '{slot}.{key}' must be a positive integer")
-        elif kind == "num" and (
-            isinstance(item, bool) or not isinstance(item, (int, float)) or item < 0
-        ):
-            errs.append(f"{label} '{slot}.{key}' must be a non-negative number")
-        elif kind == "effort" and item not in _VALID_REASONING_EFFORTS:
-            errs.append(
-                f"{label} '{slot}.{key}' must be one of {sorted(_VALID_REASONING_EFFORTS)}"
-            )
+        msg = _validate_local_slot_field(val[key], kind, label, slot, key)
+        if msg:
+            errs.append(msg)
     model = val.get("model")
     if not isinstance(model, str) or not model.strip():
         errs.append(f"{label} '{slot}.model' must be a non-empty string")
@@ -321,6 +340,99 @@ _LOCAL_RUNTIME_STRING_FIELDS = (
 )
 
 
+_LOCAL_BASALT_INT_FIELDS = {
+    "vram_reserve_mib": 0,
+    "ram_reserve_mib": 0,
+    "checkpoint_pool_mib": 0,
+    "prompt_cache": 1,
+    "ple_row_cache": 1,
+    "adapt_every": 1,
+    "max_running": 1,
+    "thinking_max_codeblocks": 1,
+    "thinking_loop_tokens": 1,
+}
+_LOCAL_BASALT_NUM_BOUNDS = {
+    "prefill_cpu_share": (0.0, 1.0),
+    "thinking_temperature": (0.0, 2.0),
+}
+_LOCAL_BASALT_BOOL_FIELDS = ("force_call_on_reopen", "fit_max_tokens")
+
+
+def _validate_local_basalt_subobject(obj: dict, label: str) -> list:
+    errs = []
+    allowed = (
+        set(_LOCAL_BASALT_INT_FIELDS)
+        | set(_LOCAL_BASALT_NUM_BOUNDS)
+        | set(_LOCAL_BASALT_BOOL_FIELDS)
+        | {"totals_file"}
+    )
+    unknown = set(obj) - allowed
+    if unknown:
+        errs.append(
+            f"{label} 'runtime.basalt' has unknown key(s): {', '.join(sorted(unknown))}"
+        )
+    for key, min_v in _LOCAL_BASALT_INT_FIELDS.items():
+        if key in obj and (
+            isinstance(obj[key], bool)
+            or not isinstance(obj[key], int)
+            or obj[key] < min_v
+        ):
+            errs.append(f"{label} 'runtime.basalt.{key}' must be an integer >= {min_v}")
+    for key, (lo, hi) in _LOCAL_BASALT_NUM_BOUNDS.items():
+        if key not in obj:
+            continue
+        val = obj[key]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or val < lo
+            or val > hi
+        ):
+            errs.append(
+                f"{label} 'runtime.basalt.{key}' must be a number in [{lo}, {hi}]"
+            )
+    for key in _LOCAL_BASALT_BOOL_FIELDS:
+        if key in obj and not isinstance(obj[key], bool):
+            errs.append(f"{label} 'runtime.basalt.{key}' must be a boolean")
+    if "totals_file" in obj and (
+        not isinstance(obj["totals_file"], str) or not obj["totals_file"].strip()
+    ):
+        errs.append(f"{label} 'runtime.basalt.totals_file' must be a non-empty string")
+    return errs
+
+
+def _validate_local_compaction_subobject(obj: dict, label: str) -> list:
+    errs = []
+    unknown = set(obj) - {"auto", "background", "buffer", "keep"}
+    if unknown:
+        errs.append(
+            f"{label} 'runtime.compaction' has unknown key(s): {', '.join(sorted(unknown))}"
+        )
+    for key in ("auto", "background"):
+        if key in obj and not isinstance(obj[key], bool):
+            errs.append(f"{label} 'runtime.compaction.{key}' must be a boolean")
+    if "buffer" in obj and (
+        not isinstance(obj["buffer"], str) or not obj["buffer"].strip()
+    ):
+        errs.append(f"{label} 'runtime.compaction.buffer' must be a non-empty string")
+    if "keep" in obj:
+        keep = obj["keep"]
+        if not isinstance(keep, dict):
+            errs.append(f"{label} 'runtime.compaction.keep' must be an object")
+        else:
+            unknown_keep = set(keep) - {"tokens"}
+            if unknown_keep:
+                errs.append(
+                    f"{label} 'runtime.compaction.keep' has unknown key(s): "
+                    f"{', '.join(sorted(unknown_keep))}"
+                )
+            if "tokens" in keep and not _is_pos_int(keep["tokens"]):
+                errs.append(
+                    f"{label} 'runtime.compaction.keep.tokens' must be a positive integer"
+                )
+    return errs
+
+
 def _validate_local_runtime_subobjects(rt: dict, label: str) -> list:
     errs = []
     for sub, keys in (
@@ -336,6 +448,17 @@ def _validate_local_runtime_subobjects(rt: dict, label: str) -> list:
         for k in keys:
             if k in obj and not _is_pos_int(obj[k]):
                 errs.append(f"{label} 'runtime.{sub}.{k}' must be a positive integer")
+    for sub, validator in (
+        ("compaction", _validate_local_compaction_subobject),
+        ("basalt", _validate_local_basalt_subobject),
+    ):
+        if sub not in rt:
+            continue
+        obj = rt[sub]
+        if not isinstance(obj, dict):
+            errs.append(f"{label} 'runtime.{sub}' must be an object")
+            continue
+        errs.extend(validator(obj, label))
     return errs
 
 
@@ -353,6 +476,11 @@ def _validate_local_runtime(rt, label: str) -> list:
         "flash_attention",
         "kv_cache_type",
         "keep_alive",
+        "idle_unload_sec",
+        "auto_stop_on_exit",
+        "vision",
+        "compaction",
+        "basalt",
         "tool_output",
         "steps",
         *_LOCAL_RUNTIME_INT_FIELDS,
@@ -362,14 +490,30 @@ def _validate_local_runtime(rt, label: str) -> list:
         errs.append(
             f"{label} 'runtime' has unknown key(s): {', '.join(sorted(unknown))}"
         )
-    if "engine" in rt and rt["engine"] not in _LOCAL_VALID_ENGINES:
+    if "engine" in rt and (
+        not isinstance(rt["engine"], str) or rt["engine"] not in _LOCAL_VALID_ENGINES
+    ):
         errs.append(
             f"{label} 'runtime.engine' must be one of {sorted(_LOCAL_VALID_ENGINES)}"
         )
-    if "ple_io" in rt and rt["ple_io"] not in _LOCAL_VALID_PLE_IO:
+    if "ple_io" in rt and (
+        not isinstance(rt["ple_io"], str) or rt["ple_io"] not in _LOCAL_VALID_PLE_IO
+    ):
         errs.append(
             f"{label} 'runtime.ple_io' must be one of {sorted(_LOCAL_VALID_PLE_IO)}"
         )
+    if "vision" in rt and (
+        not isinstance(rt["vision"], str) or rt["vision"] not in _LOCAL_VALID_VISION
+    ):
+        errs.append(
+            f"{label} 'runtime.vision' must be one of {sorted(_LOCAL_VALID_VISION)}"
+        )
+    if "idle_unload_sec" in rt:
+        u = rt["idle_unload_sec"]
+        if isinstance(u, bool) or not isinstance(u, int) or u < 0:
+            errs.append(f"{label} 'runtime.idle_unload_sec' must be an integer >= 0")
+    if "auto_stop_on_exit" in rt and not isinstance(rt["auto_stop_on_exit"], bool):
+        errs.append(f"{label} 'runtime.auto_stop_on_exit' must be a boolean")
     for key in _LOCAL_RUNTIME_INT_FIELDS:
         if key in rt and not _is_pos_int(rt[key]):
             errs.append(f"{label} 'runtime.{key}' must be a positive integer")
@@ -389,7 +533,7 @@ def _validate_local_engine_matches(obj: dict, label: str) -> list:
     if not isinstance(rt, dict):
         return []
     engine = rt.get("engine")
-    if engine not in _LOCAL_VALID_ENGINES:
+    if not isinstance(engine, str) or engine not in _LOCAL_VALID_ENGINES:
         return []
     errs = []
     for slot in ("orchestrator", "worker", "review", "title"):
