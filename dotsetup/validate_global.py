@@ -413,12 +413,12 @@ def _validate_local_mode_content(
     )
     assert_true(
         _json_equal(cfg, expected),
-        "Generated local OpenCode config matches resolved models.local.json",
+        "Generated local OpenCode config matches resolved local-mode-models.template.json",
     )
 
 
 def _validate_local_mode_files(home, dot_root, assert_true):
-    if not (dot_root / ".agents" / "models.local.json").is_file():
+    if not (dot_root / ".agents" / "local-mode-models.template.json").is_file():
         return
     local_models, lm_err = load_dotagents_local_models(dot_root)
     assert_true(
@@ -436,7 +436,7 @@ def _validate_local_mode_files(home, dot_root, assert_true):
         if mode_text is not None:
             assert_true(
                 mode_text == _build_local_opencode_mode_text(local_models),
-                "Generated local agent mode matches resolved models.local.json",
+                "Generated local agent mode matches resolved local-mode-models.template.json",
             )
     cfg_path = get_generated_local_opencode_config_path(home)
     cfg = _validate_global_json_file(

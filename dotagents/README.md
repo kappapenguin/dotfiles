@@ -11,7 +11,7 @@ dotagents/
 │  ├─ skills/<id>/SKILL.md    # 汎用スキル
 │  ├─ local/*.md              # オプトイン 100% ローカル専用プロンプト
 │  ├─ models.json             # 既定モデルスロット / 方針
-│  ├─ models.local.json       # オプトイン 100% ローカル専用スロット / Zero-Swap 予算 / ローカル MCP 許可リスト
+│  ├─ local-mode-models.template.json       # オプトイン 100% ローカル専用スロット / Zero-Swap 予算 / ローカル MCP 許可リスト
 │  ├─ mcp.json                # 既定 MCP サーバー (stdio / remote)
 │  └─ opencode.defaults.json  # formatter · tool_output · commands
 ├─ local-dev.sh · local-dev.ps1 # オプトイン 100% ローカル起動・検証・ベンチランチャー
@@ -40,10 +40,10 @@ dotagents/
 
 ## モデルと MCP
 
-- **モデル**: [models.json](.agents/models.json) が既定スロットを定義。[models.local.json](.agents/models.local.json) は指定時のみ起動する 100% ローカル構成（`./dotagents/local-dev.sh --provision --pull` / `--doctor` / `--loop "<課題>"` / `--bench`、Windows は `local-dev.ps1`）を定義し、既定設定を変更せずに `generated/opencode.local.jsonc` へ出力。
+- **モデル**: [models.json](.agents/models.json) が既定スロットを定義。[local-mode-models.template.json](.agents/local-mode-models.template.json) は指定時のみ起動する 100% ローカル構成（`./dotagents/local-dev.sh --provision --pull` / `--doctor` / `--loop "<課題>"` / `--bench`、Windows は `local-dev.ps1`）を定義し、既定設定を変更せずに `generated/opencode.local.jsonc` へ出力。
 - **MCP**: [mcp.json](.agents/mcp.json) が既定サーバーを定義（`command` または `url` の一方必須。`enabled: false` と `requires_env` 未設定は除外）。
   - 既定: `rustxng` (メタ検索・Markdown 本文抽出・`rustxng` バイナリ必須) / `playwright` (隔離ヘッドレスブラウザ・2分自動終了) / `codebase-memory-mcp` (ローカルコード検索・知識グラフ)。
-  - ローカル専用モード (= 100% ローカル LLM 推論): `models.local.json` の `runtime.mcp_servers` に列挙した 3 MCP を有効化し、リスト外は `disabled` 化（完全オフライン限定時は `["codebase-memory-mcp"]` に絞れます。初回のみ `npx playwright install chromium` 推奨）。
+  - ローカル専用モード (= 100% ローカル LLM 推論): `local-mode-models.template.json` の `runtime.mcp_servers` に列挙した 3 MCP を有効化し、リスト外は `disabled` 化（完全オフライン限定時は `["codebase-memory-mcp"]` に絞れます。初回のみ `npx playwright install chromium` 推奨）。
 
 ## ルールとスキル
 

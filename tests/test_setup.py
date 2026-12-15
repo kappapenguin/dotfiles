@@ -1809,7 +1809,7 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("low", repo_models["review"]["variant"])
 
         root, home = self._workspace()
-        legacy = home / ".config" / "dotagents" / "models.local.json"
+        legacy = home / ".config" / "dotagents" / "local-mode-models.template.json"
         legacy.parent.mkdir(parents=True)
         self._write_json(legacy, {"review": {"variant": "medium"}})
         self._sync(root, home)
@@ -3008,7 +3008,7 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         bad["runtime"]["api_host"] = "http://remote.example:8080"
         bad["runtime"]["ollama_host"] = "http://remote.example:11434"
         bad["forbidden"] = ["[unclosed"]
-        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        errs = SETUP._validate_local_models_schema(bad, "local-mode-models.template.json")
         self.assertTrue(any("num_ctx" in e for e in errs))
         self.assertTrue(any("reasoning_effort" in e for e in errs))
         self.assertTrue(any("local provider prefix" in e for e in errs))
@@ -3106,13 +3106,13 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("", err)
         bad = json.loads(json.dumps(obj))
         bad["runtime"]["mcp_servers"] = ["serena", ""]
-        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        errs = SETUP._validate_local_models_schema(bad, "local-mode-models.template.json")
         self.assertTrue(any("mcp_servers" in e for e in errs), errs)
         bad["runtime"]["mcp_servers"] = "serena"
-        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        errs = SETUP._validate_local_models_schema(bad, "local-mode-models.template.json")
         self.assertTrue(any("mcp_servers" in e for e in errs), errs)
         bad["runtime"]["mcp_servers"] = ["rustxng", "rustxng"]
-        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        errs = SETUP._validate_local_models_schema(bad, "local-mode-models.template.json")
         self.assertTrue(any("duplicates" in e for e in errs), errs)
 
     def test_build_local_opencode_config_isolates_agents_and_commands(self):
@@ -3373,17 +3373,17 @@ class Wave6RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
         bad = self._local_models()
         bad["runtime"]["engine"] = "llama_server"
         bad["worker"]["model"] = "llama_server/foo"
-        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        errs = SETUP._validate_local_models_schema(bad, "local-mode-models.template.json")
         self.assertTrue(any("runtime.engine" in e for e in errs), errs)
         self.assertTrue(any("local provider prefix" in e for e in errs), errs)
         mixed = self._local_models()
         mixed["runtime"]["engine"] = "ollama"
         mixed["worker"]["provider"] = "ollama"
-        errs = SETUP._validate_local_models_schema(mixed, "models.local.json")
+        errs = SETUP._validate_local_models_schema(mixed, "local-mode-models.template.json")
         self.assertTrue(any("must match runtime.engine" in e for e in errs), errs)
         empty = self._local_models()
         empty["title"]["model"] = "basalt/"
-        errs = SETUP._validate_local_models_schema(empty, "models.local.json")
+        errs = SETUP._validate_local_models_schema(empty, "local-mode-models.template.json")
         self.assertTrue(any("non-empty model alias" in e for e in errs), errs)
 
     def test_strata_post_start_http_error_returns_failure(self):
@@ -3523,8 +3523,8 @@ class Wave6RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
     def _synced_local_workspace(self):
         root, home = self.make_dotagents_workspace()
         src = REPO_ROOT / "dotagents" / ".agents"
-        (root / "dotagents" / ".agents" / "models.local.json").write_bytes(
-            (src / "models.local.json").read_bytes()
+        (root / "dotagents" / ".agents" / "local-mode-models.template.json").write_bytes(
+            (src / "local-mode-models.template.json").read_bytes()
         )
         shutil.copytree(src / "local", root / "dotagents" / ".agents" / "local")
         with self.dotagents_env(root, home):
@@ -3648,13 +3648,13 @@ class Wave7RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
                 with self.subTest(path=path, bad_val=bad_val):
                     obj = self._local_models()
                     obj[path[0]][path[1]] = bad_val
-                    errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                    errs = SETUP._validate_local_models_schema(obj, "local-mode-models.template.json")
                     self.assertTrue(any(f"runtime.{path[1]}" in e for e in errs), errs)
         for bad_val in ([], {}):
             with self.subTest(effort=bad_val):
                 obj = self._local_models()
                 obj["worker"]["reasoning_effort"] = bad_val
-                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                errs = SETUP._validate_local_models_schema(obj, "local-mode-models.template.json")
                 self.assertTrue(any("reasoning_effort" in e for e in errs), errs)
 
     def test_schema_rejects_invalid_basalt_and_compaction_values(self):
@@ -3671,7 +3671,7 @@ class Wave7RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
             with self.subTest(basalt=key, val=val):
                 obj = self._local_models()
                 obj["runtime"]["basalt"][key] = val
-                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                errs = SETUP._validate_local_models_schema(obj, "local-mode-models.template.json")
                 self.assertTrue(any("basalt" in e and key in e for e in errs), errs)
         bad_compaction = (
             ("auto", "yes"),
@@ -3684,7 +3684,7 @@ class Wave7RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
             with self.subTest(compaction=key, val=val):
                 obj = self._local_models()
                 obj["runtime"]["compaction"][key] = val
-                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                errs = SETUP._validate_local_models_schema(obj, "local-mode-models.template.json")
                 self.assertTrue(any("compaction" in e for e in errs), errs)
         self.assertEqual(
             [], SETUP._validate_local_models_schema(self._local_models(), "m.json")
@@ -3776,9 +3776,9 @@ class Wave8RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
 
     def test_load_local_manifest_accepts_utf8_bom(self):
         root = self.make_temp_dir()
-        dst = root / "dotagents" / ".agents" / "models.local.json"
+        dst = root / "dotagents" / ".agents" / "local-mode-models.template.json"
         dst.parent.mkdir(parents=True)
-        src = REPO_ROOT / "dotagents" / ".agents" / "models.local.json"
+        src = REPO_ROOT / "dotagents" / ".agents" / "local-mode-models.template.json"
         dst.write_bytes(b"\xef\xbb\xbf" + src.read_bytes())
         manifest = SETUP.local_mode._load_local_manifest(root)
         self.assertEqual("basalt", manifest["runtime"]["engine"])
@@ -3788,13 +3788,13 @@ class Wave8RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
             for bad in (float("nan"), float("inf"), float("-inf")):
                 obj = self._local_models()
                 obj["worker"][key] = bad
-                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                errs = SETUP._validate_local_models_schema(obj, "local-mode-models.template.json")
                 self.assertTrue(any(f"worker.{key}" in e for e in errs), errs)
         for key in ("thinking_temperature", "prefill_cpu_share"):
             for bad in (float("nan"), float("inf")):
                 obj = self._local_models()
                 obj["runtime"]["basalt"][key] = bad
-                errs = SETUP._validate_local_models_schema(obj, "models.local.json")
+                errs = SETUP._validate_local_models_schema(obj, "local-mode-models.template.json")
                 self.assertTrue(any(key in e for e in errs), errs)
         with self.assertRaises(ValueError):
             SETUP.local_mode._http_json("http://127.0.0.1:9/x", {"value": float("nan")})

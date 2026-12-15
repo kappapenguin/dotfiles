@@ -631,14 +631,14 @@ def _validate_local_models_schema(obj, label: str) -> list:
 
 
 def load_dotagents_local_models(dot_root):
-    base_path = dot_root / ".agents" / "models.local.json"
+    base_path = dot_root / ".agents" / "local-mode-models.template.json"
     return _load_cached_manifest(
         base_path,
         "local_models",
         f"Missing local models manifest: {to_slash(base_path)}",
         f"Invalid JSON in {to_slash(base_path)}",
         lambda obj: _validate_local_models_schema(
-            obj, "dotagents/.agents/models.local.json"
+            obj, "dotagents/.agents/local-mode-models.template.json"
         ),
     )
 

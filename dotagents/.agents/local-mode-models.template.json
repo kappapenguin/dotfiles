@@ -64,7 +64,7 @@
     "keep_alive": "15m",
     "idle_unload_sec": 900,
     "auto_stop_on_exit": true,
-    "vision": "off",
+    "vision": "dynamic",
     "mcp_servers": [
       "codebase-memory-mcp",
       "rustxng",

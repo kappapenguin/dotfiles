@@ -101,8 +101,8 @@ def _validate_markdownlint_config(assert_true):
 
 
 def _validate_local_models_manifest(dot_root, assert_true):
-    label = "dotagents/.agents/models.local.json"
-    path = dot_root / ".agents" / "models.local.json"
+    label = "dotagents/.agents/local-mode-models.template.json"
+    path = dot_root / ".agents" / "local-mode-models.template.json"
     if not path.is_file():
         return
     obj, err = load_dotagents_local_models(dot_root)

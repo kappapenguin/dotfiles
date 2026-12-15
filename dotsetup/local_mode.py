@@ -39,9 +39,9 @@ class _MemoryStatusEx(ctypes.Structure):
 
 def _load_local_manifest(repo_root: Path = None) -> dict:
     root = repo_root or _REPO_ROOT
-    path = root / "dotagents" / ".agents" / "models.local.json"
+    path = root / "dotagents" / ".agents" / "local-mode-models.template.json"
     obj = json.loads(path.read_text(encoding="utf-8-sig"))
-    errs = _validate_local_models_schema(obj, "dotagents/.agents/models.local.json")
+    errs = _validate_local_models_schema(obj, "dotagents/.agents/local-mode-models.template.json")
     if errs:
         raise ValueError("; ".join(errs))
     return obj
@@ -1303,7 +1303,7 @@ def _build_local_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sync-basalt-config",
         action="store_true",
-        help="Sync basalt_config.json from models.local.json during --provision",
+        help="Sync basalt_config.json from local-mode-models.template.json during --provision",
     )
     return parser
 

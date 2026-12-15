@@ -22,7 +22,6 @@
       "--headless",
       "--isolated",
       "--idle-timeout=120000",
-      "--image-responses=omit",
       "--no-webmcp",
       "--block-service-workers",
       "--console-level=error"
