@@ -158,6 +158,7 @@ def _merge_opencode_config(
     home=None,
     models: dict = None,
     mcp: dict = None,
+    local_models: dict = None,
 ) -> dict:
     oc_desired = copy.deepcopy(oc_desired)
     oc_desired["instructions"] = _merge_oc_instructions(
@@ -173,6 +174,17 @@ def _merge_opencode_config(
     _merge_oc_commands(oc_desired, defaults)
     if isinstance(mcp, dict):
         _merge_oc_mcp(oc_desired, mcp)
+    if isinstance(local_models, dict):
+        base_providers = (
+            oc_desired.get("provider")
+            if isinstance(oc_desired.get("provider"), dict)
+            else {}
+        )
+        local_providers = _ensure_local_providers(base_providers, local_models)
+        if local_providers:
+            merged_providers = copy.deepcopy(base_providers)
+            merged_providers.update(local_providers)
+            oc_desired["provider"] = merged_providers
     return oc_desired
 
 
@@ -281,7 +293,7 @@ def _safe_limit_int(value) -> int:
 
 
 def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str):
-    entry.setdefault("name", label)
+    entry["name"] = label
     entry["tool_call"] = True
     if pname != "ollama" and cfg.get("base_model"):
         entry["id"] = str(cfg["base_model"])
@@ -331,10 +343,10 @@ def _ensure_local_providers(base_providers: dict, local_models: dict) -> dict:
     api_host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
     ollama_host = str(rt.get("ollama_host") or "http://127.0.0.1:11434").rstrip("/")
     slot_labels = (
-        ("orchestrator", "Local Root Orchestrator"),
-        ("worker", "Local SOTA Coder"),
-        ("review", "Local SOTA Reviewer"),
-        ("title", "Local Title"),
+        ("orchestrator", "Qwen4 (No Thinking)"),
+        ("worker", "Qwen4 (Thinking)"),
+        ("review", "Qwen4 (Thinking)"),
+        ("title", "Qwen4 (No Thinking)"),
     )
     providers = {}
     for slot, label in slot_labels:

@@ -1,5 +1,5 @@
 {
-  "mode_policy": "100% local-only mode (opt-in): Unified Qwen4-35B-A3B on Blackwell Basalt (reasoning_effort=none for fast Japanese orchestration, high for coding and adversarial review, 128K context for large codebases) with zero SSD pagefile write swap. Never call cloud providers.",
+  "mode_policy": "Opt-in per-invocation local mode: switches worker and review from default mode to local Qwen4-35B-A3B on Blackwell Basalt only when explicitly invoked.",
   "orchestrator": {
     "provider": "basalt",
     "model": "basalt/local-qwen4-fast",
@@ -8,6 +8,9 @@
     "num_ctx": 131072,
     "num_predict": 2048,
     "temperature": 0.2,
+    "top_p": 0.85,
+    "top_k": 20,
+    "min_p": 0.05,
     "reasoning_effort": "none"
   },
   "worker": {
@@ -17,7 +20,10 @@
     "fallback_base_model": "qwen4-35b-a3b-compact",
     "num_ctx": 131072,
     "num_predict": 16384,
-    "temperature": 0.1,
+    "temperature": 0.2,
+    "top_p": 0.85,
+    "top_k": 20,
+    "min_p": 0.05,
     "reasoning_effort": "high"
   },
   "review": {
@@ -26,15 +32,22 @@
     "base_model": "qwen4-35b-a3b",
     "num_ctx": 131072,
     "num_predict": 8192,
-    "temperature": 0.1,
+    "temperature": 0.2,
+    "top_p": 0.85,
+    "top_k": 20,
+    "min_p": 0.05,
     "reasoning_effort": "high"
   },
   "title": {
     "provider": "basalt",
     "model": "basalt/local-qwen4-fast",
     "base_model": "qwen4-35b-a3b",
-    "num_predict": 256,
+    "num_ctx": 16384,
+    "num_predict": 64,
     "temperature": 0.2,
+    "top_p": 0.85,
+    "top_k": 20,
+    "min_p": 0.05,
     "reasoning_effort": "none"
   },
   "runtime": {
@@ -48,26 +61,52 @@
     "num_parallel": 1,
     "flash_attention": true,
     "kv_cache_type": "nvfp4",
-    "keep_alive": "30m",
+    "keep_alive": "15m",
+    "idle_unload_sec": 900,
+    "auto_stop_on_exit": true,
+    "vision": "off",
+    "mcp_servers": [
+      "codebase-memory-mcp",
+      "rustxng",
+      "playwright"
+    ],
     "min_free_vram_mib": 13500,
     "min_free_ram_mib": 12288,
     "min_steady_free_ram_mib": 1536,
     "max_vram_mib": 14800,
+    "compaction": {
+      "auto": true,
+      "background": false,
+      "buffer": "15%",
+      "keep": {
+        "tokens": 12288
+      }
+    },
+    "basalt": {
+      "vram_reserve_mib": 1152,
+      "ram_reserve_mib": 1536,
+      "checkpoint_pool_mib": 1536,
+      "prompt_cache": 4,
+      "ple_row_cache": 2097152,
+      "prefill_cpu_share": 0.2,
+      "adapt_every": 2,
+      "max_running": 2,
+      "thinking_temperature": 0.6,
+      "thinking_max_codeblocks": 6,
+      "thinking_loop_tokens": 192,
+      "force_call_on_reopen": true,
+      "fit_max_tokens": true,
+      "totals_file": "off"
+    },
     "tool_output": {
       "max_lines": 250,
       "max_bytes": 16384
     },
     "steps": {
-      "orchestrator": 40,
-      "worker": 30,
-      "review": 20
+      "orchestrator": 36,
+      "worker": 24,
+      "review": 12
     }
   },
-  "forbidden": [
-    "^opencode(-go)?/",
-    "^anthropic/",
-    "^openai/",
-    "^google/",
-    "^antigravity/"
-  ]
+  "forbidden": []
 }

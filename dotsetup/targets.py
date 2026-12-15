@@ -210,7 +210,7 @@ def _prepare_opencode_sync(
 
 
 def _build_desired_opencode_config(
-    base, defaults, rule_paths, mode_path, dot_root, home, models, mcp
+    base, defaults, rule_paths, mode_path, dot_root, home, models, mcp, local_models=None
 ) -> dict:
     return _merge_opencode_config(
         base,
@@ -220,6 +220,7 @@ def _build_desired_opencode_config(
         home,
         models=models,
         mcp=mcp,
+        local_models=local_models,
     )
 
 
@@ -281,9 +282,18 @@ def _sync_opencode_target(
         if oc_state["obj"] is not None
         else {"$schema": "https://opencode.ai/config.json"}
     )
+    local_models, local_err = load_dotagents_local_models(dot_root)
     try:
         oc_desired = _build_desired_opencode_config(
-            base, defaults, rule_paths, mode_path, dot_root, home, models, mcp
+            base,
+            defaults,
+            rule_paths,
+            mode_path,
+            dot_root,
+            home,
+            models,
+            mcp,
+            local_models=local_models if isinstance(local_models, dict) and not local_err else None,
         )
     except Exception as exc:
         rows.append(

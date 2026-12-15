@@ -1853,13 +1853,19 @@ class ModelsConfigTests(_TempWorkspaceMixin, unittest.TestCase):
         mcp, err = SETUP.load_dotagents_mcp(REPO_ROOT / "dotagents")
         self.assertEqual("", err)
         for name in (
-            "chrome-devtools",
-            "geminiapp_bridge",
+            "rustxng",
+            "playwright",
             "codebase-memory-mcp",
         ):
             self.assertIn(name, mcp)
-        self.assertNotIn("context7", mcp)
-        self.assertNotIn("serena", mcp)
+        for old in (
+            "mcp-searxng",
+            "chrome-devtools",
+            "geminiapp_bridge",
+            "context7",
+            "serena",
+        ):
+            self.assertNotIn(old, mcp)
 
     def test_mcp_manifest_rejects_non_object_and_malformed_servers(self):
         root, _home = self._workspace()
@@ -3066,7 +3072,7 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         )
         self.assertEqual("local-orchestrator", cfg["default_agent"])
         self.assertEqual("basalt/local-qwen4-fast", cfg["model"])
-        self.assertEqual("basalt/local-qwen4-title", cfg["small_model"])
+        self.assertEqual("basalt/local-qwen4-fast", cfg["small_model"])
         self.assertEqual(False, cfg["compaction"]["background"])
         self.assertNotIn("opencode-go", cfg["provider"])
 
@@ -3078,22 +3084,21 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("", perr)
         base_oc = {
             "mcp": {
-                "chrome-devtools": {"type": "local", "command": ["x"]},
-                "geminiapp_bridge": {"type": "local", "command": ["y"]},
-                "context7": {"type": "remote", "url": "https://mcp.context7.com/mcp"},
-                "serena": {"type": "local", "command": ["uvx", "serena"]},
+                "rustxng": {"type": "local", "command": ["rustxng", "mcp"]},
+                "playwright": {"type": "local", "command": ["y"]},
                 "codebase-memory-mcp": {
                     "type": "local",
                     "command": ["npx", "codebase-memory-mcp"],
                 },
+                "geminiapp_bridge": {"type": "local", "command": ["gab", "mcp"]},
             }
         }
         cfg = SETUP._build_local_opencode_config(
             base_oc, local_models, prompts, ["rules/a.md"]
         )
-        self.assertIs(True, cfg["mcp"]["codebase-memory-mcp"]["enabled"])
-        for name in ("chrome-devtools", "geminiapp_bridge", "context7", "serena"):
-            self.assertIs(False, cfg["mcp"][name]["enabled"])
+        for name in ("codebase-memory-mcp", "rustxng", "playwright"):
+            self.assertIs(True, cfg["mcp"][name]["enabled"])
+        self.assertIs(False, cfg["mcp"]["geminiapp_bridge"]["enabled"])
 
     def test_local_schema_rejects_non_string_mcp_servers(self):
         dot_root = REPO_ROOT / "dotagents"
@@ -3106,6 +3111,9 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         bad["runtime"]["mcp_servers"] = "serena"
         errs = SETUP._validate_local_models_schema(bad, "models.local.json")
         self.assertTrue(any("mcp_servers" in e for e in errs), errs)
+        bad["runtime"]["mcp_servers"] = ["rustxng", "rustxng"]
+        errs = SETUP._validate_local_models_schema(bad, "models.local.json")
+        self.assertTrue(any("duplicates" in e for e in errs), errs)
 
     def test_build_local_opencode_config_isolates_agents_and_commands(self):
         cfg = self._build_repo_local_config()

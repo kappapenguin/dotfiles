@@ -529,6 +529,8 @@ def _validate_local_runtime(rt, label: str) -> list:
             errs.append(
                 f"{label} 'runtime.mcp_servers' must be a list of non-empty strings"
             )
+        elif len(set(servers)) != len(servers):
+            errs.append(f"{label} 'runtime.mcp_servers' must not contain duplicates")
     for key in _LOCAL_RUNTIME_INT_FIELDS:
         if key in rt and not _is_pos_int(rt[key]):
             errs.append(f"{label} 'runtime.{key}' must be a positive integer")
