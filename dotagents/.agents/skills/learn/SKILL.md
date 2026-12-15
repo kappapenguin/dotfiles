@@ -1,11 +1,9 @@
 ---
 name: learn
-description: Distill non-obvious session corrections into minimal, approval-gated SSOT rule/skill diffs. Don't use for routine coding, README docs, or HANDOFF.md.
+description: Distill lessons into gated rule/skill diffs. Don't use for code, docs, or HANDOFF.md.
 ---
 
-1. **Filter (Default NOOP)**: check explicit args first, else user overrides, multi-attempt `failed -> fixed` causes, and recurring cross-round audit defects/bottlenecks.
-   - **Hard-drop**: model-known tech/practice facts; code/schema/doc-readable facts; test/linter/hook-enforced constraints; one-off fixes, env glitches, local paths, secrets/PII.
-   - **Counterfactual gate**: keep only what a fresh agent reading the repo and config would still repeat (cap 1-3 items; if empty, reply in one line and stop).
-2. **Route**: read targets first; edit/delete stale or overlapping lines before adding, preferring code/validator enforcement or on-demand `SKILL.md` / repo `AGENTS.md` over global `always_on` rules and verifying line/byte caps. Multi-step procedures -> `[dotagents/].agents/skills/<id>/SKILL.md` (with `Don't use for...`); 1-line invariants -> `AGENTS.md` (repo-specific) or `dotagents/.agents/rules/*.md` (cross-repo). Never edit generated global files.
-3. **Gate**: before writing or syncing (unless user explicitly asked to apply), output numbered items (`#1`, ...) with ONLY `Target` (SSOT path, scope, line delta), `Why` (1-line trigger -> invariant), and `Diff` (unified diff).
-4. **Apply**: for `dotagents/` edits, sync `dotagents/README.md` on added/renamed/rescoped items, run `<dotfiles-root>/setup dotagents`, and pass `<dotfiles-root>/setup --validate` plus workspace tests.
+1. **Filter (Default NOOP)**: check explicit args, else user overrides, multi-attempt `failed -> fixed` causes, and recurring audit defects/bottlenecks. Drop model-known facts, tool schemas, harness prompts, code/doc-readable or test/linter/hook-enforced rules, one-offs, env glitches, local paths, and secrets/PII. Keep only mistakes a fresh agent reading repo + config would repeat (1-3 items; if 0, reply in one line and stop).
+2. **Route**: read targets first; merge/prune overlaps as vendor/model/harness-agnostic bare imperatives without rationale, within line/byte caps. Prefer code/validator checks or `SKILL.md` / repo `AGENTS.md` over `always_on` rules: procedures -> `[dotagents/].agents/skills/<id>/SKILL.md` (with `Don't use for...`); 1-line invariants -> repo `AGENTS.md` or `dotagents/.agents/rules/*.md`. Never edit generated files.
+3. **Gate**: unless asked to apply, output `#1`..`#N` with ONLY `Target` (SSOT path, scope, line delta), `Why` (1-line trigger -> invariant), and `Diff` (unified diff) before writing.
+4. **Apply**: for `dotagents/`, sync `dotagents/README.md` (and `setup.py` on add/rename), run `<dotfiles-root>/setup dotagents`, and pass `<dotfiles-root>/setup --validate` plus workspace tests.

@@ -1,9 +1,11 @@
 ---
 trigger: always_on
-description: Default slot delegation, parallel sharding, milestone review, and config ownership.
+description: Slot delegation, sharding, review, and config ownership.
 ---
 
-- **Default workflow**: use the shared default config only (no project-local overrides); follow non-default workflows only when explicitly requested, and verify live git/task state first when resuming after interruption.
-- **Delegation**: follow `mode_policy` and configured `worker` / `review` slots; never re-delegate from child tasks. Apply tiny localized edits directly; for multi-file work, freeze shared contracts (schemas, signatures, file lists) first, dispatch parallel `worker` batches with strictly disjoint write sets, and run fast targeted checks per batch.
-- **Sharding & review**: shard multi-repo or large (`>8` files or `>3,000` lines) read-only scans and `review` passes into parallel repo/subsystem slices; run one fresh `review`-slot check per wave/milestone diff (not micro-batches), fix trivial findings directly, own data-loss/API/schema decisions, and run full validation/tests once before push or completion.
-- **Ownership**: never create or edit `models.json` or `mcp.json` unless explicitly asked; stop and ask if chat instructions conflict with configured slots.
+- Use shared default config only (no project overrides) and non-default workflows only on request; on resume, verify live git/task state and relaunch only missing children (never poll).
+- Follow `mode_policy` and `worker`/`review` slots; never re-delegate from children, pass non-inherited provider targets as JSON strings, and fix small/trivial edits directly.
+- For multi-file edits, freeze contracts (schemas, signatures, file lists) and run `<=8`-file disjoint-write `worker` batches with an identical contract prefix (paths last), line-range reads, and quiet tail-limited checks.
+- Shard multi-repo or `>8`-file/`>3,000`-line read/review scans by repo/subsystem; run one fresh `review` pass per milestone diff (not micro-batches), accept findings only once reproduced and add a regression test, and own data-loss/API/schema choices.
+- Run the repo single-entry check after refactors (fix moved source-text pins; never weaken assertions) and full validation once before push/completion.
+- Never create/edit `models.json`, `mcp.json`, or editor lockfiles unless asked; stop and ask on slot conflicts.

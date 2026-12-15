@@ -1,4 +1,4 @@
 # dotagents
 
-- Edit only SSOT files under `.agents/`; never hand-edit generated global files or symlinks.
-- Keep `README.md` and `../setup.py` aligned when adding or renaming rules or skills, then run `../setup dotagents` and pass `../setup --validate`.
+- Edit only `.agents/` SSOT (never generated files/symlinks): vendor/harness-agnostic bare imperatives, no rationale/known facts/schemas.
+- Sync `README.md` (`../setup.py` on add/rename); run `../setup dotagents` and `../setup --validate`.
