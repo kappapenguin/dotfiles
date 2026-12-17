@@ -108,7 +108,7 @@ def _target_file_mode(path, existing_mode, orig_path=None):
     return existing_mode
 
 
-def write_utf8_no_bom(path, text: str):
+def write_bytes_atomic(path, data: bytes, mode: int = None):
     orig_path = path
     if os.path.islink(path):
         path = type(path)(os.path.realpath(path))
@@ -119,19 +119,22 @@ def write_utf8_no_bom(path, text: str):
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
+            mode="wb",
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as f:
             tmp_path = f.name
-            f.write(text)
+            f.write(data)
         if not runtime.is_windows():
-            target_mode = runtime.core()._target_file_mode(
-                path, existing_mode, orig_path=orig_path
+            mode_fn = getattr(
+                runtime.core_or_none(), "_target_file_mode", _target_file_mode
+            )
+            target_mode = (
+                mode
+                if mode is not None
+                else mode_fn(path, existing_mode, orig_path=orig_path)
             )
             if target_mode is not None:
                 os.chmod(tmp_path, target_mode)
@@ -143,6 +146,10 @@ def write_utf8_no_bom(path, text: str):
             except OSError:
                 pass
         raise
+
+
+def write_utf8_no_bom(path, text: str):
+    write_bytes_atomic(path, text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"))
 
 
 def _iter_backup_paths(path):
@@ -191,7 +198,10 @@ def _reserve_backup_path(path, mode: int):
 def backup_file_copy(path):
     if not runtime.is_windows():
         real_path = type(path)(os.path.realpath(path))
-        mode = runtime.core()._target_file_mode(
+        mode_fn = getattr(
+            runtime.core_or_none(), "_target_file_mode", _target_file_mode
+        )
+        mode = mode_fn(
             real_path,
             stat.S_IMODE(os.stat(path).st_mode),
             orig_path=path,

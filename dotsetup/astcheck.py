@@ -32,6 +32,32 @@ def _module_all_names(tree) -> list:
     return names
 
 
+MAX_FUNCTION_LINES = 80
+
+
+def _collect_function_lengths(tree) -> list:
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno:
+            out.append((node.name, node.end_lineno - node.lineno + 1))
+    return out
+
+
+def _check_python_function_lengths(rel: str, fn_lengths: list, assert_true):
+    too_long = [(n, ln) for n, ln in fn_lengths if ln >= MAX_FUNCTION_LINES]
+    if too_long:
+        for name, ln in too_long:
+            assert_true(
+                False,
+                f"{rel}: function '{name}' is < {MAX_FUNCTION_LINES} lines ({ln}L)",
+            )
+    elif fn_lengths:
+        assert_true(
+            True,
+            f"{rel}: all {len(fn_lengths)} functions are < {MAX_FUNCTION_LINES} lines",
+        )
+
+
 def _collect_python_ast_facts(tree):
     imported, loaded, attrs = set(), set(), set()
     name_stmt_counts = {}
@@ -76,6 +102,7 @@ def _collect_python_ast_facts(tree):
         "seen_defs": seen_defs,
         "dup_defs": dup_defs,
         "top_fn_entries": top_fn_entries,
+        "fn_lengths": _collect_function_lengths(tree),
         "all_names": set(_module_all_names(tree)),
     }
 
@@ -163,6 +190,7 @@ def _finalize_python_group_hygiene(group: dict, assert_true):
             assert_true,
             extra_used=extra_used,
         )
+        _check_python_function_lengths(rel, facts["fn_lengths"], assert_true)
 
 
 def _check_python_ast_hygiene(
@@ -186,3 +214,4 @@ def _check_python_ast_hygiene(
         assert_true,
         extra_used=facts["all_names"],
     )
+    _check_python_function_lengths(rel, facts["fn_lengths"], assert_true)

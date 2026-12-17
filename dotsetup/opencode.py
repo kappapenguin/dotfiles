@@ -250,15 +250,15 @@ _LOCAL_COMMANDS = {
         "description": "Run 100% local autonomous improvement loop until ZERO_REMAINING_ISSUES",
         "template": (
             "`local-autonomous-dev` スキルとオーケストレーター規約に従い、以下の課題に対して"
-            "計画→`local-coder`実装・単一検証(`./setup --validate && ./setup --test`)→`local-reviewer`9軸差分監査→修正の自律ループを実行し、"
+            "計画→`local-coder`実装・単一検証(対象リポジトリの`AGENTS.md`またはマニフェストに応じた検証コマンド)→`local-reviewer`文脈排除の全体9軸監査→修正の自律ループを実行し、"
             "`ZERO_REMAINING_ISSUES` 収束まで完走せよ（最大5ラウンド・2回連続同一失敗時は停止）。課題: $ARGUMENTS"
         ),
     },
     "local-audit": {
-        "description": "Run 100% local read-only 9-axis adversarial diff audit",
+        "description": "Run 100% local read-only context-free full-repo 9-axis adversarial audit",
         "template": (
-            "`local-reviewer` サブエージェントのみを用いて、`HEAD` または指定コミットに対する"
-            "読み取り専用 9 軸敵対的差分監査を実行し、根拠付き欠陥一覧または `ZERO_REMAINING_ISSUES` を報告せよ。対象: $ARGUMENTS"
+            "`local-reviewer` サブエージェントのみを用いて、実装意図や範囲限定の文脈を排除した"
+            "リポジトリ全体に対する読み取り専用 9 軸敵対的監査を実行し、根拠付き欠陥一覧または `ZERO_REMAINING_ISSUES` を報告せよ。対象リポジトリ: $ARGUMENTS"
         ),
     },
 }
@@ -288,11 +288,16 @@ def _ensure_local_provider(
     return prov["models"]
 
 
-def _safe_limit_int(value) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+def _local_slot_label(cfg: dict) -> str:
+    effort = str(cfg.get("reasoning_effort") or "").strip().lower()
+    if effort == "none":
+        return "Qwen4 (No Thinking)"
+    return "Qwen4 (Thinking)"
 
 
-def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str):
+def _configure_local_model_entry(
+    entry: dict, cfg: dict, pname: str, label: str, *, merge_limits: bool = False
+):
     entry["name"] = label
     entry["tool_call"] = True
     if pname != "ollama" and cfg.get("base_model"):
@@ -302,7 +307,7 @@ def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str)
             if isinstance(entry.get("compatibility"), dict)
             else {}
         )
-        compat.setdefault("reasoningField", "reasoning_content")
+        compat["reasoningField"] = "reasoning_content"
         entry["compatibility"] = compat
     if (
         cfg.get("reasoning_effort")
@@ -315,11 +320,11 @@ def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str)
             else {}
         )
         if cfg.get("reasoning_effort"):
-            mopts.setdefault("reasoningEffort", cfg["reasoning_effort"])
+            mopts["reasoningEffort"] = cfg["reasoning_effort"]
         if cfg.get("temperature") is not None:
-            mopts.setdefault("temperature", cfg["temperature"])
+            mopts["temperature"] = cfg["temperature"]
         if cfg.get("top_p") is not None:
-            mopts.setdefault("topP", cfg["top_p"])
+            mopts["topP"] = cfg["top_p"]
         entry["options"] = mopts
     limit = (
         copy.deepcopy(entry.get("limit"))
@@ -327,12 +332,20 @@ def _configure_local_model_entry(entry: dict, cfg: dict, pname: str, label: str)
         else {}
     )
     if cfg.get("num_ctx"):
-        limit["context"] = max(
-            _safe_limit_int(limit.get("context")), int(cfg["num_ctx"])
+        ctx = int(cfg["num_ctx"])
+        prev = limit.get("context")
+        limit["context"] = (
+            max(prev, ctx)
+            if merge_limits and isinstance(prev, int) and not isinstance(prev, bool)
+            else ctx
         )
     if cfg.get("num_predict"):
-        limit["output"] = max(
-            _safe_limit_int(limit.get("output")), int(cfg["num_predict"])
+        out = int(cfg["num_predict"])
+        prev = limit.get("output")
+        limit["output"] = (
+            max(prev, out)
+            if merge_limits and isinstance(prev, int) and not isinstance(prev, bool)
+            else out
         )
     if limit:
         entry["limit"] = limit
@@ -342,14 +355,9 @@ def _ensure_local_providers(base_providers: dict, local_models: dict) -> dict:
     rt = local_models.get("runtime") or {}
     api_host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
     ollama_host = str(rt.get("ollama_host") or "http://127.0.0.1:11434").rstrip("/")
-    slot_labels = (
-        ("orchestrator", "Qwen4 (No Thinking)"),
-        ("worker", "Qwen4 (Thinking)"),
-        ("review", "Qwen4 (Thinking)"),
-        ("title", "Qwen4 (No Thinking)"),
-    )
     providers = {}
-    for slot, label in slot_labels:
+    seen_aliases = set()
+    for slot in ("orchestrator", "worker", "review", "title"):
         cfg = local_models.get(slot) or {}
         model_id = str(cfg.get("model") or "")
         if "/" not in model_id:
@@ -365,7 +373,11 @@ def _ensure_local_providers(base_providers: dict, local_models: dict) -> dict:
             if isinstance(models_map.get(alias), dict)
             else {}
         )
-        _configure_local_model_entry(entry, cfg, pname, label)
+        shared = (pname, alias) in seen_aliases
+        seen_aliases.add((pname, alias))
+        _configure_local_model_entry(
+            entry, cfg, pname, _local_slot_label(cfg), merge_limits=shared
+        )
         models_map[alias] = entry
     return providers
 
@@ -422,7 +434,7 @@ def _build_local_agents(local_models: dict, prompts: dict) -> dict:
             "permissions": [{"action": "subagent", "resource": "*", "effect": "deny"}],
         },
         "local-reviewer": {
-            "description": "100% local SOTA read-only adversarial diff reviewer",
+            "description": "100% local SOTA read-only context-free full-repo adversarial reviewer",
             "mode": "subagent",
             "model": review_model,
             "steps": int(steps.get("review", 20)),

@@ -88,6 +88,11 @@ for _flag, _key in BOOL_FLAGS.items():
 del _flag, _key
 
 
+def core_or_none():
+    """Return the active setup.py facade if registered, else None."""
+    return sys.modules.get("_dotfiles_setup")
+
+
 def core():
     """Resolve the active setup.py facade at call time (not import time)."""
     return sys.modules["_dotfiles_setup"]
@@ -102,7 +107,8 @@ def state_file():
 
 
 def is_windows():
-    return core().IS_WINDOWS
+    mod = core_or_none()
+    return mod.IS_WINDOWS if mod is not None else (sys.platform == "win32")
 
 
 def validation_cache():
@@ -133,4 +139,7 @@ def label_with_detail(label: str, err: str) -> str:
     return f"{label} ({err})" if err else label
 
 
-_label_with_detail = label_with_detail
+def local_mode_mod():
+    from . import local_mode
+
+    return local_mode

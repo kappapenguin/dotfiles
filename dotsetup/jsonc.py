@@ -37,10 +37,6 @@ def _parse_json_object_bytes(raw: bytes):
     return parsed
 
 
-def _json_object_from_raw(raw: bytes):
-    return _parse_json_object_bytes(raw)
-
-
 def get_json_state(path) -> dict:
     state = {"exists": False, "has_bom": False, "obj": None, "error": ""}
     if not path.is_file():

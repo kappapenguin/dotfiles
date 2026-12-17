@@ -468,11 +468,13 @@ def _validate_local_runtime_subobjects(rt: dict, label: str) -> list:
     return errs
 
 
-def _validate_local_runtime(rt, label: str) -> list:
-    if not isinstance(rt, dict):
-        return [f"{label} 'runtime' must be an object"]
-    errs = []
-    allowed = {
+_LOCAL_RUNTIME_ENUMS = (
+    ("engine", _LOCAL_VALID_ENGINES),
+    ("ple_io", _LOCAL_VALID_PLE_IO),
+    ("vision", _LOCAL_VALID_VISION),
+)
+_LOCAL_RUNTIME_ALLOWED_KEYS = frozenset(
+    {
         "engine",
         "api_host",
         "ollama_host",
@@ -483,7 +485,6 @@ def _validate_local_runtime(rt, label: str) -> list:
         "kv_cache_type",
         "keep_alive",
         "idle_unload_sec",
-        "auto_stop_on_exit",
         "vision",
         "mcp_servers",
         "compaction",
@@ -492,35 +493,18 @@ def _validate_local_runtime(rt, label: str) -> list:
         "steps",
         *_LOCAL_RUNTIME_INT_FIELDS,
     }
-    unknown = set(rt) - allowed
-    if unknown:
-        errs.append(
-            f"{label} 'runtime' has unknown key(s): {', '.join(sorted(unknown))}"
-        )
-    if "engine" in rt and (
-        not isinstance(rt["engine"], str) or rt["engine"] not in _LOCAL_VALID_ENGINES
-    ):
-        errs.append(
-            f"{label} 'runtime.engine' must be one of {sorted(_LOCAL_VALID_ENGINES)}"
-        )
-    if "ple_io" in rt and (
-        not isinstance(rt["ple_io"], str) or rt["ple_io"] not in _LOCAL_VALID_PLE_IO
-    ):
-        errs.append(
-            f"{label} 'runtime.ple_io' must be one of {sorted(_LOCAL_VALID_PLE_IO)}"
-        )
-    if "vision" in rt and (
-        not isinstance(rt["vision"], str) or rt["vision"] not in _LOCAL_VALID_VISION
-    ):
-        errs.append(
-            f"{label} 'runtime.vision' must be one of {sorted(_LOCAL_VALID_VISION)}"
-        )
+)
+
+
+def _validate_local_runtime_scalars(rt: dict, label: str) -> list:
+    errs = []
+    for key, valid in _LOCAL_RUNTIME_ENUMS:
+        if key in rt and (not isinstance(rt[key], str) or rt[key] not in valid):
+            errs.append(f"{label} 'runtime.{key}' must be one of {sorted(valid)}")
     if "idle_unload_sec" in rt:
         u = rt["idle_unload_sec"]
         if isinstance(u, bool) or not isinstance(u, int) or u < 0:
             errs.append(f"{label} 'runtime.idle_unload_sec' must be an integer >= 0")
-    if "auto_stop_on_exit" in rt and not isinstance(rt["auto_stop_on_exit"], bool):
-        errs.append(f"{label} 'runtime.auto_stop_on_exit' must be a boolean")
     if "mcp_servers" in rt:
         servers = rt["mcp_servers"]
         if not isinstance(servers, list) or any(
@@ -539,6 +523,19 @@ def _validate_local_runtime(rt, label: str) -> list:
     for key in _LOCAL_RUNTIME_STRING_FIELDS:
         if key in rt and (not isinstance(rt[key], str) or not rt[key].strip()):
             errs.append(f"{label} 'runtime.{key}' must be a non-empty string")
+    return errs
+
+
+def _validate_local_runtime(rt, label: str) -> list:
+    if not isinstance(rt, dict):
+        return [f"{label} 'runtime' must be an object"]
+    errs = []
+    unknown = set(rt) - _LOCAL_RUNTIME_ALLOWED_KEYS
+    if unknown:
+        errs.append(
+            f"{label} 'runtime' has unknown key(s): {', '.join(sorted(unknown))}"
+        )
+    errs.extend(_validate_local_runtime_scalars(rt, label))
     for url_key in ("api_host", "ollama_host"):
         _validate_loopback_url(rt.get(url_key), label, url_key, errs)
     errs.extend(_validate_local_runtime_subobjects(rt, label))

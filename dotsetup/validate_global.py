@@ -2,6 +2,7 @@
 
 import os
 import re
+import stat
 import sys
 
 from . import runtime
@@ -38,6 +39,7 @@ from .targets import (
     _build_opencode_mode_text,
     _iter_gemini_mcp_targets,
     _merge_managed_block,
+    render_local_dev_shim,
 )
 
 
@@ -323,6 +325,8 @@ def _validate_global_opencode(
         return
 
     models_active = isinstance(models, dict) and not models_err
+    local_models, local_err = load_dotagents_local_models(dot_root)
+    local_active = isinstance(local_models, dict) and not local_err
     expected = _merge_opencode_config(
         oc,
         defaults,
@@ -331,6 +335,7 @@ def _validate_global_opencode(
         home,
         models=models if models_active else None,
         mcp=mcp,
+        local_models=local_models if local_active else None,
     )
     _validate_oc_defaults(
         assert_true,
@@ -341,6 +346,11 @@ def _validate_global_opencode(
         models_active=models_active,
     )
     _validate_oc_mcp(assert_true, oc, expected, mcp)
+    if local_active and "provider" in expected:
+        assert_true(
+            _json_equal(oc.get("provider"), expected.get("provider")),
+            "Global opencode.jsonc local 'provider' entries match local-mode-models.template.json",
+        )
 
 
 def _validate_gemini_mcp(home, assert_true, mcp: dict = None, mcp_err: str = ""):
@@ -456,6 +466,29 @@ def _validate_local_mode_files(home, dot_root, assert_true):
     )
 
 
+def _validate_local_dev_shim(home, assert_true):
+    name, desired, executable = render_local_dev_shim(runtime.repo_root())
+    shim_path = home / ".local" / "bin" / name
+    assert_true(shim_path.is_file(), f"Global local-dev launcher exists: {name}")
+    if not shim_path.is_file():
+        return
+    try:
+        actual = shim_path.read_bytes()
+    except OSError as exc:
+        assert_true(False, f"Global local-dev launcher is readable: {exc}")
+        return
+    assert_true(
+        actual == desired,
+        f"Global local-dev launcher '{name}' matches current repo path",
+    )
+    if executable and not runtime.is_windows():
+        mode = stat.S_IMODE(os.stat(shim_path).st_mode)
+        assert_true(
+            (mode & 0o111) != 0,
+            f"Global local-dev launcher '{name}' is executable ({mode:04o})",
+        )
+
+
 def validate_global_dotagents(home, assert_true, saved_opts: dict = None):
     saved_opts = saved_opts or {}
     dot_root = runtime.repo_root() / "dotagents"
@@ -473,6 +506,7 @@ def validate_global_dotagents(home, assert_true, saved_opts: dict = None):
     _validate_global_links(home, assert_true, saved_opts)
     _validate_generated_mode(home, assert_true, models=models, models_err=models_err)
     _validate_local_mode_files(home, dot_root, assert_true)
+    _validate_local_dev_shim(home, assert_true)
     _validate_gemini_instructions(
         home, dot_root, assert_true, models=models, models_err=models_err
     )

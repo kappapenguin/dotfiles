@@ -3052,13 +3052,22 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("@ai-sdk/openai-compatible", basalt_prov["npm"])
         fast_m = basalt_prov["models"]["local-qwen4-fast"]
         coder_m = basalt_prov["models"]["local-qwen4-coder"]
+        reviewer_m = basalt_prov["models"]["local-qwen4-reviewer"]
+        title_m = basalt_prov["models"]["local-qwen4-title"]
         self.assertEqual("qwen4-35b-a3b", fast_m["id"])
         self.assertEqual("reasoning_content", fast_m["compatibility"]["reasoningField"])
         self.assertEqual("low", fast_m["options"]["reasoningEffort"])
         self.assertEqual("high", coder_m["options"]["reasoningEffort"])
+        self.assertEqual("high", reviewer_m["options"]["reasoningEffort"])
+        self.assertEqual("none", title_m["options"]["reasoningEffort"])
+        self.assertEqual("Qwen4 (Thinking)", fast_m["name"])
+        self.assertEqual("Qwen4 (No Thinking)", title_m["name"])
         self.assertEqual(131072, coder_m["limit"]["context"])
-        self.assertEqual(2048, fast_m["limit"]["output"])
+        self.assertEqual(4096, fast_m["limit"]["output"])
         self.assertEqual(16384, coder_m["limit"]["output"])
+        self.assertEqual(8192, reviewer_m["limit"]["output"])
+        self.assertEqual(16384, title_m["limit"]["context"])
+        self.assertEqual(64, title_m["limit"]["output"])
         self.assertEqual(
             {
                 "chrome-devtools": {
@@ -3071,7 +3080,7 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         )
         self.assertEqual("local-orchestrator", cfg["default_agent"])
         self.assertEqual("basalt/local-qwen4-fast", cfg["model"])
-        self.assertEqual("basalt/local-qwen4-fast", cfg["small_model"])
+        self.assertEqual("basalt/local-qwen4-title", cfg["small_model"])
         self.assertEqual(False, cfg["compaction"]["background"])
         self.assertNotIn("opencode-go", cfg["provider"])
 
@@ -3316,7 +3325,7 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("", err)
         self.assertEqual(15100, manifest["runtime"]["max_vram_mib"])
         self.assertEqual("low", manifest["orchestrator"]["reasoning_effort"])
-        self.assertEqual(18, manifest["runtime"]["steps"]["orchestrator"])
+        self.assertEqual(28, manifest["runtime"]["steps"]["orchestrator"])
         for rel in (
             ".agents/local/orchestrator.md",
             ".agents/local/coder.md",
@@ -3325,6 +3334,8 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         ):
             text = (dot_root / rel).read_text(encoding="utf-8")
             self.assertNotIn("./setup", text, rel)
+        for cname, cspec in SETUP.opencode._LOCAL_COMMANDS.items():
+            self.assertNotIn("./setup", cspec["template"], cname)
         from dotsetup.targets import render_local_dev_shim
 
         w_name, w_bytes, w_exec = render_local_dev_shim(Path("C:/work/dotfiles"), "nt")
@@ -3916,15 +3927,349 @@ class Wave8RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
                 SETUP._configure_local_model_entry(entry, cfg, "basalt", "label")
                 self.assertEqual(131072, entry["limit"]["context"])
                 self.assertEqual(2048, entry["limit"]["output"])
-        entry = {"limit": {"context": 200000, "output": 4096}}
+        entry = {"limit": {"context": 200000, "output": 4096, "custom": 7}}
         SETUP._configure_local_model_entry(entry, cfg, "basalt", "label")
-        self.assertEqual(200000, entry["limit"]["context"])
-        self.assertEqual(4096, entry["limit"]["output"])
+        self.assertEqual(131072, entry["limit"]["context"])
+        self.assertEqual(2048, entry["limit"]["output"])
+        self.assertEqual(7, entry["limit"]["custom"])
         for bad_limit in ("bad", [1], 5):
             entry = {"limit": bad_limit}
             SETUP._configure_local_model_entry(entry, cfg, "basalt", "label")
             self.assertEqual(131072, entry["limit"]["context"])
             self.assertEqual(2048, entry["limit"]["output"])
+
+
+class Round1AuditRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
+    def test_local_provider_resync_overwrites_stale_managed_fields_and_keeps_custom(self):
+        dot_root = REPO_ROOT / "dotagents"
+        local_models, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        base_providers = {
+            "basalt": {
+                "models": {
+                    "local-qwen4-fast": {
+                        "options": {
+                            "reasoningEffort": "none",
+                            "temperature": 0.9,
+                            "topP": 0.5,
+                            "userExtra": "keep",
+                        },
+                        "limit": {"context": 262144, "output": 99999},
+                    }
+                }
+            }
+        }
+        provs = SETUP._ensure_local_providers(base_providers, local_models)
+        fast = provs["basalt"]["models"]["local-qwen4-fast"]
+        self.assertEqual("low", fast["options"]["reasoningEffort"])
+        self.assertEqual(0.2, fast["options"]["temperature"])
+        self.assertEqual(0.85, fast["options"]["topP"])
+        self.assertEqual("keep", fast["options"]["userExtra"])
+        self.assertEqual(131072, fast["limit"]["context"])
+        self.assertEqual(4096, fast["limit"]["output"])
+
+    def test_validate_global_opencode_detects_local_provider_drift(self):
+        home = self.make_temp_dir()
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home / ".config")}):
+            ok, rows = SETUP.sync_dotagents(home, check_only=False, skip_claude=True)
+            self.assertTrue(ok, msg=rows)
+            oc_path = SETUP.get_opencode_config_path(home)
+            oc = json.loads(oc_path.read_text(encoding="utf-8"))
+            oc["provider"]["basalt"]["models"]["local-qwen4-fast"]["options"][
+                "reasoningEffort"
+            ] = "none"
+            oc_path.write_text(json.dumps(oc, indent=2) + "\n", encoding="utf-8")
+            results = []
+            SETUP.validate_global_dotagents(
+                home, lambda cond, msg: results.append((cond, msg)), {"skip_claude": True}
+            )
+        self.assertTrue(
+            any(not cond and "local 'provider'" in msg for cond, msg in results),
+            results,
+        )
+
+    def test_local_mode_main_skip_preflight_still_fails_on_server_error_and_prints_ollama_host(
+        self,
+    ):
+        manifest = {
+            "runtime": {
+                "engine": "ollama",
+                "api_host": "http://127.0.0.1:8080",
+                "ollama_host": "http://127.0.0.1:11434",
+            }
+        }
+        err_buf = io.StringIO()
+        out_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_load_local_manifest", return_value=manifest
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_ensure_local_server", return_value=(False, "down")
+            ),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = SETUP.local_mode.local_mode_main(["--skip-preflight"])
+        self.assertEqual(1, rc)
+        self.assertNotIn("Local server ready", out_buf.getvalue())
+
+        out_ok = io.StringIO()
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_load_local_manifest", return_value=manifest
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_ensure_local_server", return_value=(True, {})
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "check_preflight", return_value=(True, [])
+            ),
+            contextlib.redirect_stdout(out_ok),
+        ):
+            rc_ok = SETUP.local_mode.local_mode_main([])
+        self.assertEqual(0, rc_ok)
+        self.assertIn("http://127.0.0.1:11434", out_ok.getvalue())
+
+    def test_basalt_and_ollama_terminate_orphan_process_on_timeout_and_interrupt(self):
+        tmp = self.make_temp_dir()
+        exe = tmp / "basalt"
+        cfg = tmp / "basalt_config.json"
+        exe.write_text("#!/bin/sh\n", encoding="utf-8")
+        cfg.write_text("{}\n", encoding="utf-8")
+        manifest = {
+            "runtime": {
+                "engine": "basalt",
+                "api_host": "http://127.0.0.1:8080",
+                "ollama_host": "http://127.0.0.1:11434",
+            }
+        }
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_is_basalt_loaded", return_value=(False, None)
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_evict_conflicting_vram", return_value=[]
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_resolve_basalt_paths", return_value=(exe, cfg)
+            ),
+            mock.patch.object(SETUP.local_mode, "_basalt_env", return_value={}),
+            mock.patch.object(
+                SETUP.local_mode.subprocess, "Popen", return_value=proc
+            ),
+            mock.patch.object(
+                SETUP.local_mode,
+                "_wait_basalt_loaded",
+                return_value=(False, "Timed out"),
+            ),
+        ):
+            ok, _ = SETUP.local_mode._ensure_basalt_server(
+                manifest, skip_preflight=True
+            )
+        self.assertFalse(ok)
+        proc.terminate.assert_called_once()
+
+        early_proc = mock.Mock()
+        early_proc.poll.return_value = 2
+        early_proc.returncode = 2
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_http_json", side_effect=OSError("down")
+            ),
+            mock.patch.object(SETUP.shutil, "which", return_value="ollama"),
+            mock.patch.object(
+                SETUP.local_mode.subprocess, "Popen", return_value=early_proc
+            ),
+        ):
+            ok_o, err_o = SETUP.local_mode._ensure_ollama_server(manifest, timeout_s=5.0)
+        self.assertFalse(ok_o)
+        self.assertIn("prematurely", err_o)
+
+        hang_proc = mock.Mock()
+        hang_proc.poll.return_value = None
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_http_json", side_effect=OSError("down")
+            ),
+            mock.patch.object(SETUP.shutil, "which", return_value="ollama"),
+            mock.patch.object(
+                SETUP.local_mode.subprocess, "Popen", return_value=hang_proc
+            ),
+            mock.patch.object(SETUP.local_mode.time, "sleep", return_value=None),
+            mock.patch.object(
+                SETUP.local_mode.time, "monotonic", side_effect=[0.0, 0.1, 2.0]
+            ),
+        ):
+            ok_t, _ = SETUP.local_mode._ensure_ollama_server(manifest, timeout_s=1.0)
+        self.assertFalse(ok_t)
+        hang_proc.terminate.assert_called_once()
+
+    def test_local_dev_shim_quoting_exec_repair_and_validation(self):
+        from dotsetup.targets import _sync_local_dev_shim, render_local_dev_shim
+
+        _n, raw, _e = render_local_dev_shim(Path("/tmp/my $dir"), "posix")
+        self.assertIn(b"'/tmp/my $dir'", raw)
+        with mock.patch.object(SETUP, "IS_WINDOWS", False):
+            name, desired, executable = render_local_dev_shim(Path("/work/dotfiles"))
+            self.assertEqual("local-dev", name)
+            self.assertTrue(executable)
+            home = self.make_temp_dir()
+            shim_path = home / ".local" / "bin" / name
+            shim_path.parent.mkdir(parents=True, exist_ok=True)
+            shim_path.write_bytes(desired)
+            fake_stat = mock.Mock(st_mode=0o100644)
+            rows_chk = []
+            with mock.patch.object(SETUP.targets.os, "stat", return_value=fake_stat):
+                _sync_local_dev_shim(rows_chk, home, Path("/work/dotfiles"), True)
+            self.assertEqual("[PENDING]", rows_chk[0][2])
+            rows_fix = []
+            with (
+                mock.patch.object(SETUP.targets.os, "stat", return_value=fake_stat),
+                mock.patch.object(SETUP.targets.os, "chmod") as mock_chmod,
+            ):
+                _sync_local_dev_shim(rows_fix, home, Path("/work/dotfiles"), False)
+            self.assertEqual("[UPDATED]", rows_fix[0][2])
+            mock_chmod.assert_called_once_with(shim_path, 0o755)
+
+        home_v = self.make_temp_dir()
+        checks = []
+        SETUP.validate_global._validate_local_dev_shim(
+            home_v, lambda cond, msg: checks.append((cond, msg))
+        )
+        self.assertTrue(any(not c and "local-dev" in m for c, m in checks), checks)
+
+    def test_sync_basalt_config_refuses_corrupt_json_and_writes_lf(self):
+        tmp = self.make_temp_dir()
+        cfg_path = tmp / "basalt_config.json"
+        cfg_path.write_text("{broken json", encoding="utf-8")
+        manifest, err = SETUP.load_dotagents_local_models(REPO_ROOT / "dotagents")
+        self.assertEqual("", err)
+        with self.assertRaises(ValueError):
+            SETUP.local_mode.sync_basalt_config(manifest, cfg_path)
+        self.assertEqual("{broken json", cfg_path.read_text(encoding="utf-8"))
+
+        clean_path = tmp / "clean_basalt.json"
+        changed, _ = SETUP.local_mode.sync_basalt_config(manifest, clean_path)
+        self.assertTrue(changed)
+        self.assertNotIn(b"\r", clean_path.read_bytes())
+
+    def test_standalone_local_mode_sync_basalt_without_setup_facade(self):
+        tmp = self.make_temp_dir()
+        cfg_path = tmp / "basalt_config.json"
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        script = (
+            "import sys; from pathlib import Path; "
+            "from dotsetup.local_mode import _load_local_manifest, sync_basalt_config; "
+            "assert '_dotfiles_setup' not in sys.modules; "
+            "m = _load_local_manifest(); "
+            f"changed, out = sync_basalt_config(m, Path({str(cfg_path)!r})); "
+            "assert changed and out.is_file()"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        self.assertEqual(0, res.returncode, msg=res.stderr)
+        self.assertNotIn(b"\r", cfg_path.read_bytes())
+
+    def test_standalone_sync_basalt_config_cli_flag(self):
+        tmp = self.make_temp_dir()
+        cfg_path = tmp / "basalt_config.json"
+        manifest, err = SETUP.load_dotagents_local_models(REPO_ROOT / "dotagents")
+        self.assertEqual("", err)
+        out_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_load_local_manifest", return_value=manifest
+            ),
+            mock.patch.object(
+                SETUP.local_mode,
+                "_resolve_basalt_paths",
+                return_value=(tmp / "basalt", cfg_path),
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_stop_local_servers", return_value=0
+            ) as mock_stop,
+            mock.patch.object(
+                SETUP.local_mode, "_ensure_local_server"
+            ) as mock_ensure,
+            contextlib.redirect_stdout(out_buf),
+        ):
+            rc = SETUP.local_mode.local_mode_main(["--sync-basalt-config"])
+        self.assertEqual(0, rc)
+        self.assertTrue(cfg_path.is_file())
+        self.assertIn("[UPDATED]", out_buf.getvalue())
+        mock_stop.assert_called_once()
+        mock_ensure.assert_not_called()
+
+        non_basalt = json.loads(json.dumps(manifest))
+        non_basalt["runtime"]["engine"] = "ollama"
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                SETUP.local_mode, "_load_local_manifest", return_value=non_basalt
+            ),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc_bad = SETUP.local_mode.local_mode_main(["--sync-basalt-config"])
+        self.assertEqual(1, rc_bad)
+        self.assertIn("requires engine='basalt'", err_buf.getvalue())
+
+    def test_mcp_cross_check_strict_markdownlint_and_ast_function_length(self):
+        dot_root = REPO_ROOT / "dotagents"
+        checks = []
+        SETUP.validate._validate_local_models_manifest(
+            dot_root, lambda cond, msg: checks.append((cond, msg)), mcp_obj={"rustxng": {}}
+        )
+        self.assertTrue(
+            any(not c and "exists in mcp.json" in m for c, m in checks), checks
+        )
+
+        tmp = self.make_temp_dir()
+        ml = tmp / "nvim" / ".markdownlint.json"
+        ml.parent.mkdir(parents=True, exist_ok=True)
+        ml.write_text("// comment\n{}\n", encoding="utf-8")
+        ml_checks = []
+        with mock.patch.object(SETUP, "REPO_ROOT", tmp):
+            SETUP.validate._validate_markdownlint_config(
+                lambda cond, msg: ml_checks.append((cond, msg))
+            )
+        self.assertTrue(any(not c and "markdownlint" in m for c, m in ml_checks))
+
+        body = "\n".join(f"    x = {i}" for i in range(85))
+        tree = ast.parse(f"def huge():\n{body}\n    return x\n")
+        len_checks = []
+        SETUP.astcheck._check_python_function_lengths(
+            "demo.py",
+            SETUP.astcheck._collect_function_lengths(tree),
+            lambda cond, msg: len_checks.append((cond, msg)),
+        )
+        self.assertTrue(any(not c and "huge" in m for c, m in len_checks), len_checks)
+
+        manifest, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        bad = json.loads(json.dumps(manifest))
+        bad["runtime"]["auto_stop_on_exit"] = True
+        errs = SETUP._validate_local_models_schema(bad, "local")
+        self.assertTrue(any("auto_stop_on_exit" in e for e in errs), errs)
+
+        ps1 = (dot_root / "local-dev.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("'-3'", ps1)
+        self.assertIn("& py $ver", ps1)
+        self.assertIn("PSNativeCommandUseErrorActionPreference", ps1)
+        sh = (dot_root / "local-dev.sh").read_text(encoding="utf-8")
+        self.assertIn("pwd -P", sh)
+        dot_readme = (dot_root / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn('--loop "', dot_readme)
+        self.assertIn("opencode.local.jsonc", dot_readme)
 
 
 if __name__ == "__main__":

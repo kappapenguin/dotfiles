@@ -2,9 +2,12 @@
 
 import copy
 import os
+import shlex
+import stat
 import sys
 
 from . import runtime
+from .bytesio import write_bytes_atomic
 from .jsonc import get_json_state
 from .manifests import (
     _is_auto_model,
@@ -512,7 +515,11 @@ def _sync_local_opencode_target(rows: list, home, dot_root, check_only: bool):
 
 def render_local_dev_shim(repo_root, os_name: str = None) -> tuple:
     """Return (filename, raw_bytes, executable) for the global local-dev shim."""
-    platform_name = os_name if os_name is not None else os.name
+    platform_name = (
+        os_name
+        if os_name is not None
+        else ("nt" if runtime.is_windows() else "posix")
+    )
     root_str = str(repo_root)
     if platform_name == "nt":
         win_root = root_str.replace("/", "\\")
@@ -530,13 +537,19 @@ def render_local_dev_shim(repo_root, os_name: str = None) -> tuple:
             "",
         ]
         return "local-dev.cmd", "\r\n".join(lines).encode("utf-8"), False
-    posix_root = to_slash(repo_root)
+    quoted_root = shlex.quote(to_slash(repo_root))
     lines = [
         "#!/usr/bin/env sh",
-        f'PYTHONPATH="{posix_root}${{PYTHONPATH:+:$PYTHONPATH}}" exec python3 -m dotsetup.local_mode "$@"',
+        f'PYTHONPATH={quoted_root}${{PYTHONPATH:+:$PYTHONPATH}} exec python3 -m dotsetup.local_mode "$@"',
         "",
     ]
     return "local-dev", "\n".join(lines).encode("utf-8"), True
+
+
+def _shim_needs_exec_bit(shim_path, executable: bool) -> bool:
+    if (not executable) or runtime.is_windows() or not shim_path.is_file():
+        return False
+    return (stat.S_IMODE(os.stat(shim_path).st_mode) & 0o111) == 0
 
 
 def _sync_local_dev_shim(rows: list, home, repo_root, check_only: bool):
@@ -550,18 +563,28 @@ def _sync_local_dev_shim(rows: list, home, repo_root, check_only: bool):
         except OSError as exc:
             rows.append(_row(label, shim_path, "[ERROR]", f"Failed to read: {exc}"))
             return
-    if existing == desired:
+    try:
+        needs_exec = _shim_needs_exec_bit(shim_path, executable)
+    except OSError as exc:
+        rows.append(_row(label, shim_path, "[ERROR]", f"Failed to stat: {exc}"))
+        return
+    if existing == desired and not needs_exec:
         rows.append(_row(label, shim_path, "[OK]", "Global local-dev launcher is current"))
         return
     if check_only:
-        detail = "Would update local-dev launcher" if existing is not None else "Would create local-dev launcher"
+        if existing == desired and needs_exec:
+            detail = "Would fix local-dev launcher permissions"
+        elif existing is not None:
+            detail = "Would update local-dev launcher"
+        else:
+            detail = "Would create local-dev launcher"
         rows.append(_row(label, shim_path, "[PENDING]", detail))
         return
     try:
-        shim_path.parent.mkdir(parents=True, exist_ok=True)
-        shim_path.write_bytes(desired)
-        if executable and os.name != "nt":
-            shim_path.chmod(0o755)
+        if existing == desired and needs_exec:
+            os.chmod(shim_path, 0o755)
+        else:
+            write_bytes_atomic(shim_path, desired, mode=0o755 if executable else None)
     except OSError as exc:
         rows.append(_row(label, shim_path, "[ERROR]", f"Failed to write: {exc}"))
         return

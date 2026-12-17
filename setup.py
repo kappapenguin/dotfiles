@@ -63,7 +63,10 @@ from dotsetup import (
     cli,
     jsonc,
     links,
+    local_bench,
     local_mode,
+    local_preflight,
+    local_server,
     manifests,
     opencode,
     paths,
@@ -78,7 +81,6 @@ from dotsetup import (
     validate_repo,
 )
 
-_UNSET = runtime.UNSET
 _MODULES = (
     astcheck,
     audit,
@@ -86,7 +88,10 @@ _MODULES = (
     cli,
     jsonc,
     links,
+    local_bench,
     local_mode,
+    local_preflight,
+    local_server,
     manifests,
     opencode,
     paths,

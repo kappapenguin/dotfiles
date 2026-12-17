@@ -1,12 +1,12 @@
 {
-  "mode_policy": "Opt-in per-invocation local mode: switches worker and review from default mode to local Qwen4-35B-A3B on Blackwell Basalt only when explicitly invoked.",
+  "mode_policy": "Opt-in per-invocation 100% local mode: runs orchestrator, worker, review, and title on local Qwen4-35B-A3B (Blackwell Basalt) only when explicitly invoked.",
   "orchestrator": {
     "provider": "basalt",
     "model": "basalt/local-qwen4-fast",
     "base_model": "qwen4-35b-a3b",
     "fallback_base_model": "qwen4-35b-a3b-compact",
     "num_ctx": 131072,
-    "num_predict": 2048,
+    "num_predict": 4096,
     "temperature": 0.2,
     "top_p": 0.85,
     "top_k": 20,
@@ -28,8 +28,9 @@
   },
   "review": {
     "provider": "basalt",
-    "model": "basalt/local-qwen4-coder",
+    "model": "basalt/local-qwen4-reviewer",
     "base_model": "qwen4-35b-a3b",
+    "fallback_base_model": "qwen4-35b-a3b-compact",
     "num_ctx": 131072,
     "num_predict": 8192,
     "temperature": 0.2,
@@ -40,8 +41,9 @@
   },
   "title": {
     "provider": "basalt",
-    "model": "basalt/local-qwen4-fast",
+    "model": "basalt/local-qwen4-title",
     "base_model": "qwen4-35b-a3b",
+    "fallback_base_model": "qwen4-35b-a3b-compact",
     "num_ctx": 16384,
     "num_predict": 64,
     "temperature": 0.2,
@@ -63,7 +65,6 @@
     "kv_cache_type": "nvfp4",
     "keep_alive": "15m",
     "idle_unload_sec": 900,
-    "auto_stop_on_exit": true,
     "vision": "dynamic",
     "mcp_servers": [
       "codebase-memory-mcp",
@@ -103,9 +104,9 @@
       "max_bytes": 16384
     },
     "steps": {
-      "orchestrator": 18,
-      "worker": 24,
-      "review": 12
+      "orchestrator": 28,
+      "worker": 28,
+      "review": 16
     }
   },
   "forbidden": []

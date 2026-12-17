@@ -1,8 +1,9 @@
 """Repository and global validation entry point."""
 
+import json
+
 from . import registry, runtime, validate_docs, validate_repo
 from .bytesio import _read_cached_bytes, has_bom, has_bom_bytes
-from .jsonc import _json_object_from_raw
 from .manifests import (
     load_dotagents_defaults,
     load_dotagents_local_models,
@@ -48,8 +49,9 @@ def _validate_mcp_manifest(dot_root, assert_true):
     assert_true(mcp_path.is_file(), f"Local MCP manifest exists: {label}")
     if not mcp_path.is_file():
         return
-    _mcp_obj, mcp_err = load_dotagents_mcp(dot_root)
+    mcp_obj, mcp_err = load_dotagents_mcp(dot_root)
     assert_true(not mcp_err, runtime.label_with_detail(f"{label} is valid", mcp_err))
+    return mcp_obj if not mcp_err and isinstance(mcp_obj, dict) else None
 
 
 def _validate_defaults_manifest(dot_root, assert_true):
@@ -94,13 +96,14 @@ def _validate_markdownlint_config(assert_true):
         raw = _read_cached_bytes(ml_cfg, raw_cache)
         valid = not has_bom_bytes(raw)
         if valid:
-            _json_object_from_raw(raw)
+            parsed = json.loads(raw.decode("utf-8"))
+            valid = isinstance(parsed, dict)
     except Exception:
         valid = False
     assert_true(valid, "nvim/.markdownlint.json is valid UTF-8 JSON without BOM")
 
 
-def _validate_local_models_manifest(dot_root, assert_true):
+def _validate_local_models_manifest(dot_root, assert_true, mcp_obj: dict = None):
     label = "dotagents/.agents/local-mode-models.template.json"
     path = dot_root / ".agents" / "local-mode-models.template.json"
     if not path.is_file():
@@ -113,6 +116,13 @@ def _validate_local_models_manifest(dot_root, assert_true):
         assert_true(
             "- **Orchestrator slot**:" in text, "Generated local mode has orchestrator"
         )
+        if isinstance(mcp_obj, dict):
+            defined_mcp = set(mcp_obj)
+            for srv in (obj.get("runtime") or {}).get("mcp_servers") or []:
+                assert_true(
+                    srv in defined_mcp,
+                    f"{label} runtime.mcp_servers entry '{srv}' exists in mcp.json",
+                )
     _prompts, perr = load_dotagents_local_prompts(dot_root)
     assert_true(
         not perr, runtime.label_with_detail("Local prompts resolve cleanly", perr)
@@ -128,8 +138,8 @@ def _validate_manifests(dot_root, assert_true):
     print("\n== Local manifests ==")
     _validate_manifest_absence(dot_root / ".agents", assert_true)
     _validate_models_manifest(dot_root, assert_true)
-    _validate_local_models_manifest(dot_root, assert_true)
-    _validate_mcp_manifest(dot_root, assert_true)
+    mcp_obj = _validate_mcp_manifest(dot_root, assert_true)
+    _validate_local_models_manifest(dot_root, assert_true, mcp_obj=mcp_obj)
     _validate_defaults_manifest(dot_root, assert_true)
     _validate_markdownlint_config(assert_true)
 

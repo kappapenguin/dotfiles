@@ -34,7 +34,7 @@ git clone https://github.com/kappapenguin/dotfiles.git && cd dotfiles
 
 | モジュール | 配布先 (Windows) | 配布先 (Linux / macOS) | 詳細 |
 | --- | --- | --- | --- |
-| `dotagents` | `~/.agents/skills`, `~/.claude/skills`, `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/opencode-mode.md`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc`, `~/.gemini/` 配下の `GEMINI.md` 管理ブロックと `settings.json` / `config/mcp_config.json` の `mcpServers` (ディレクトリ既存時のみ) | 左記同 | [dotagents/README.md](dotagents/README.md) |
+| `dotagents` | `~/.agents/skills`, `~/.claude/skills`, `~/.local/bin/local-dev.cmd`, `${XDG_CONFIG_HOME:-~/.config}/dotagents/generated/{opencode-mode.md,opencode-local-mode.md,opencode.local.jsonc}`, `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc`, `~/.gemini/` 配下の `GEMINI.md` 管理ブロックと `settings.json` / `config/mcp_config.json` の `mcpServers` (ディレクトリ既存時のみ) | 左記同 (`~/.local/bin/local-dev`) | [dotagents/README.md](dotagents/README.md) |
 | `nvim` | `${XDG_CONFIG_HOME:-%LOCALAPPDATA%}/nvim` (Junction) | `${XDG_CONFIG_HOME:-~/.config}/nvim` (Symlink) | [nvim/README.md](nvim/README.md) |
 
 ```bash
