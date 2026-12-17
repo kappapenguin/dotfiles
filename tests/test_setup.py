@@ -7,7 +7,6 @@ import io
 import json
 import os
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -3293,28 +3292,23 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
             self.assertTrue(
                 any("/v1/load" in str(c.args[0]) for c in mock_http.call_args_list)
             )
-        # auto_reclaim stops owned process on exit, --keep-server preserves it
-        fake_proc = mock.MagicMock()
-        fake_proc.pid = 4242
-        fake_proc.poll.return_value = None
-        lifecycle = {"owned": True, "proc": fake_proc}
+        # local-dev is server-only: rejects removed OpenCode launcher flags
+        for removed in ("--tui", "--loop", "--keep-server", "--stop-on-exit"):
+            with self.assertRaises(SystemExit):
+                SETUP.local_mode._build_local_parser().parse_args([removed])
         with (
-            mock.patch.object(SETUP.local_mode.sys, "platform", "win32"),
-            mock.patch.object(SETUP.local_mode.subprocess, "run") as mock_run,
             mock.patch.object(
-                SETUP.local_mode.os, "killpg", create=True
-            ) as mock_killpg,
+                SETUP.local_mode, "_load_local_manifest", return_value=manifest
+            ),
+            mock.patch.object(
+                SETUP.local_mode, "_ensure_local_server", return_value=(True, {})
+            ) as mock_ensure,
+            mock.patch.object(
+                SETUP.local_mode, "check_preflight", return_value=(True, [])
+            ),
         ):
-            SETUP.local_mode._release_session_server(
-                manifest, lifecycle, keep_server=True
-            )
-            mock_run.assert_not_called()
-            SETUP.local_mode._release_session_server(
-                manifest, lifecycle, keep_server=False
-            )
-            mock_run.assert_called_once()
-            self.assertIn("taskkill", mock_run.call_args.args[0])
-            mock_killpg.assert_not_called()
+            self.assertEqual(0, SETUP.local_mode.local_mode_main([]))
+            mock_ensure.assert_called_once()
 
     def test_local_field_lessons_config_prompts_and_shim(self):
         dot_root = REPO_ROOT / "dotagents"
@@ -3647,27 +3641,6 @@ class Wave7RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
         obj, err = SETUP.load_dotagents_local_models(REPO_ROOT / "dotagents")
         self.assertEqual("", err)
         return json.loads(json.dumps(obj))
-
-    def test_release_session_server_posix_branch_uses_mocked_killpg(self):
-        manifest = {"runtime": {"engine": "basalt"}}
-        fake_proc = mock.MagicMock()
-        fake_proc.pid = 4242
-        fake_proc.poll.return_value = None
-        lifecycle = {"owned": True, "proc": fake_proc}
-        with (
-            mock.patch.object(SETUP.local_mode.sys, "platform", "linux"),
-            mock.patch.object(SETUP.local_mode.subprocess, "run") as mock_run,
-            mock.patch.object(
-                SETUP.local_mode.os, "killpg", create=True
-            ) as mock_killpg,
-        ):
-            SETUP.local_mode._release_session_server(
-                manifest, lifecycle, keep_server=False
-            )
-            mock_run.assert_not_called()
-            mock_killpg.assert_called_once()
-            self.assertEqual(4242, mock_killpg.call_args.args[0])
-            self.assertEqual(signal.SIGTERM, mock_killpg.call_args.args[1])
 
     def test_schema_rejects_unhashable_json_values_without_typeerror(self):
         for path in (

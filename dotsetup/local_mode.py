@@ -1,4 +1,4 @@
-"""Opt-in 100% local-only dev launcher, preflight zero-swap checker, provisioner, and benchmarker."""
+"""Local inference server manager (start, stop, doctor, provision, bench)."""
 
 import argparse
 import ctypes
@@ -16,8 +16,7 @@ import urllib.request
 from pathlib import Path
 
 from .manifests import _validate_local_models_schema
-from .opencode import _LOCAL_COMMANDS, _strip_provider_prefix
-from .paths import get_generated_local_opencode_config_path
+from .opencode import _strip_provider_prefix
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LOCAL_SLOTS = ("orchestrator", "worker", "review", "title")
@@ -45,10 +44,6 @@ def _load_local_manifest(repo_root: Path = None) -> dict:
     if errs:
         raise ValueError("; ".join(errs))
     return obj
-
-
-def _local_config_path() -> Path:
-    return get_generated_local_opencode_config_path(Path.home())
 
 
 def _engine_kind(manifest: dict) -> str:
@@ -680,7 +675,7 @@ def _check_external_engine_preflight(
     return checks
 
 
-def check_preflight(manifest: dict, cfg_path: Path = None) -> tuple:
+def check_preflight(manifest: dict) -> tuple:
     rt = manifest.get("runtime") or {}
     ollama_host = str(rt.get("ollama_host") or "http://127.0.0.1:11434").rstrip("/")
     vram = query_gpu_vram_mib()
@@ -698,10 +693,8 @@ def check_preflight(manifest: dict, cfg_path: Path = None) -> tuple:
         ps_models = _http_json(f"{ollama_host}/api/ps", timeout=1).get("models") or []
     except (urllib.error.URLError, OSError, ValueError) as exc:
         ollama_err = str(exc)
-    target_cfg = cfg_path or _local_config_path()
     if is_external:
         checks = _check_external_engine_preflight(manifest, vram, ram, ps_models)
-        checks.append((target_cfg.is_file(), f"Local config exists: {target_cfg}"))
         return all(ok for ok, _ in checks), checks
     min_ram = int(rt.get("min_free_ram_mib", 6144))
     checks = _check_ollama_ps_and_vram(vram, ps_models, rt)
@@ -717,7 +710,6 @@ def check_preflight(manifest: dict, cfg_path: Path = None) -> tuple:
             f"RAM free={ram['free_ram_mib']} MiB / total={ram['total_ram_mib']} MiB (min {min_ram} MiB)",
         )
     )
-    checks.append((target_cfg.is_file(), f"Local config exists: {target_cfg}"))
     if ollama_err:
         checks.append((False, f"Ollama unreachable at {ollama_host}: {ollama_err}"))
     else:
@@ -1130,44 +1122,6 @@ def run_benchmark(manifest: dict, rounds: int = 2, skip_preflight: bool = False)
     return 0
 
 
-def _launch_opencode(
-    cfg_path: Path, loop_prompt: str = None, extra_args: list = None
-) -> int:
-    exe = (
-        (shutil.which("opencode.exe") or shutil.which("opencode"))
-        if sys.platform == "win32"
-        else shutil.which("opencode")
-    )
-    if not exe:
-        print("[ERROR] opencode executable not found in PATH", file=sys.stderr)
-        return 1
-    env = os.environ.copy()
-    env["OPENCODE_CONFIG"] = str(cfg_path)
-    env["OPENCODE_AUTO_SHARE"] = "false"
-    extras = list(extra_args or [])
-    if loop_prompt is not None:
-        if extras and extras[0] == "--":
-            extras = extras[1:]
-        msg = _LOCAL_COMMANDS["local-loop"]["template"].replace(
-            "$ARGUMENTS", loop_prompt
-        )
-        cmd = [
-            exe,
-            "run",
-            "--standalone",
-            "--auto",
-            "--archived",
-            "--agent",
-            "local-orchestrator",
-            *extras,
-            "--",
-            msg,
-        ]
-        return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL).returncode
-    cmd = [exe, "--standalone", *extras]
-    return subprocess.run(cmd, env=env).returncode
-
-
 def _stop_local_servers(manifest: dict) -> int:
     unloaded = _evict_conflicting_vram(manifest)
     rt = manifest.get("runtime") or {}
@@ -1209,44 +1163,9 @@ def _stop_local_servers(manifest: dict) -> int:
     return 0
 
 
-def _release_session_server(
-    manifest: dict,
-    lifecycle: dict,
-    stop_on_exit: bool = False,
-    keep_server: bool = False,
-):
-    if stop_on_exit:
-        _stop_local_servers(manifest)
-        return
-    rt = manifest.get("runtime") or {}
-    if (
-        keep_server
-        or not rt.get("auto_stop_on_exit", True)
-        or not lifecycle.get("owned")
-    ):
-        return
-    proc = lifecycle.get("proc")
-    if proc is None or proc.poll() is not None:
-        return
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-        )
-    else:
-        import signal
-
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            proc.terminate()
-
-
 def _build_local_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Opt-in 100% local-only autonomous dev mode"
+        description="Local inference server manager (start, stop, doctor, provision, bench)"
     )
     parser.add_argument(
         "--doctor", action="store_true", help="Run zero-swap and model preflight checks"
@@ -1275,35 +1194,14 @@ def _build_local_parser() -> argparse.ArgumentParser:
         "--rounds", type=int, default=2, help="Measured rounds for --bench"
     )
     parser.add_argument(
-        "--loop",
-        dest="loop_prompt",
-        default=None,
-        help="Run headless autonomous improvement loop",
-    )
-    parser.add_argument(
         "--skip-preflight",
         action="store_true",
-        help="Skip preflight check before launching",
+        help="Skip preflight check before starting server",
     )
     parser.add_argument(
         "--stop",
         action="store_true",
         help="Stop local inference servers and release VRAM/RAM",
-    )
-    parser.add_argument(
-        "--tui",
-        action="store_true",
-        help="Launch interactive OpenCode TUI (default: start local server only)",
-    )
-    parser.add_argument(
-        "--keep-server",
-        action="store_true",
-        help="Keep session-started local server running after exit",
-    )
-    parser.add_argument(
-        "--stop-on-exit",
-        action="store_true",
-        help="Stop all local inference servers when session exits",
     )
     parser.add_argument(
         "--sync-basalt-config",
@@ -1314,7 +1212,7 @@ def _build_local_parser() -> argparse.ArgumentParser:
 
 
 def local_mode_main(argv: list = None) -> int:
-    args, extra = _build_local_parser().parse_known_args(argv)
+    args = _build_local_parser().parse_args(argv)
     manifest = _load_local_manifest()
     if args.stop:
         return _stop_local_servers(manifest)
@@ -1330,47 +1228,29 @@ def local_mode_main(argv: list = None) -> int:
         return run_benchmark(
             manifest, rounds=max(1, args.rounds), skip_preflight=args.skip_preflight
         )
-    lifecycle = {}
-    try:
-        if not args.doctor:
-            ok_srv, srv_err = _ensure_local_server(
-                manifest, skip_preflight=args.skip_preflight, lifecycle=lifecycle
-            )
-            if not ok_srv:
-                print(f"[ERROR] {srv_err}", file=sys.stderr)
-                if not args.skip_preflight:
-                    return 1
-        ok, checks = check_preflight(manifest)
-        if args.doctor or not ok:
-            for passed, msg in checks:
-                print(f"[{'PASS' if passed else 'FAIL'}] {msg}")
-            if args.doctor:
-                return 0 if ok else 1
+    if not args.doctor:
+        ok_srv, srv_err = _ensure_local_server(
+            manifest, skip_preflight=args.skip_preflight
+        )
+        if not ok_srv:
+            print(f"[ERROR] {srv_err}", file=sys.stderr)
             if not args.skip_preflight:
-                print(
-                    "[ERROR] Preflight failed; run --provision or ./setup dotagents first.",
-                    file=sys.stderr,
-                )
                 return 1
-        if args.loop_prompt or args.tui or extra:
-            return _launch_opencode(
-                _local_config_path(), loop_prompt=args.loop_prompt, extra_args=extra
+    ok, checks = check_preflight(manifest)
+    if args.doctor or not ok:
+        for passed, msg in checks:
+            print(f"[{'PASS' if passed else 'FAIL'}] {msg}")
+        if args.doctor:
+            return 0 if ok else 1
+        if not args.skip_preflight:
+            print(
+                "[ERROR] Preflight failed; run --provision or ./setup dotagents first.",
+                file=sys.stderr,
             )
-        print(
-            f"[OK] Local server ready at {manifest.get('runtime', {}).get('api_host', 'http://127.0.0.1:8080')} "
-            "(use --tui or --loop to launch OpenCode, --stop to stop)"
-        )
-        return 0
-    finally:
-        keep = args.keep_server or (
-            not args.loop_prompt and not args.tui and not extra
-        )
-        _release_session_server(
-            manifest,
-            lifecycle,
-            stop_on_exit=args.stop_on_exit,
-            keep_server=keep,
-        )
+            return 1
+    api_host = (manifest.get("runtime") or {}).get("api_host", "http://127.0.0.1:8080")
+    print(f"[OK] Local server ready at {api_host} (use --stop to stop, --doctor to check)")
+    return 0
 
 
 if __name__ == "__main__":
