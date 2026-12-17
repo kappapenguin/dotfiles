@@ -11,7 +11,7 @@
     "top_p": 0.85,
     "top_k": 20,
     "min_p": 0.05,
-    "reasoning_effort": "none"
+    "reasoning_effort": "low"
   },
   "worker": {
     "provider": "basalt",
@@ -73,7 +73,7 @@
     "min_free_vram_mib": 13500,
     "min_free_ram_mib": 12288,
     "min_steady_free_ram_mib": 1536,
-    "max_vram_mib": 14800,
+    "max_vram_mib": 15100,
     "compaction": {
       "auto": true,
       "background": false,
@@ -84,13 +84,13 @@
     },
     "basalt": {
       "vram_reserve_mib": 1152,
-      "ram_reserve_mib": 1536,
+      "ram_reserve_mib": 768,
       "checkpoint_pool_mib": 1536,
       "prompt_cache": 4,
       "ple_row_cache": 2097152,
       "prefill_cpu_share": 0.2,
       "adapt_every": 2,
-      "max_running": 2,
+      "max_running": 1,
       "thinking_temperature": 0.6,
       "thinking_max_codeblocks": 6,
       "thinking_loop_tokens": 192,
@@ -103,7 +103,7 @@
       "max_bytes": 16384
     },
     "steps": {
-      "orchestrator": 36,
+      "orchestrator": 18,
       "worker": 24,
       "review": 12
     }

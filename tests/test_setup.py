@@ -3055,7 +3055,7 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         coder_m = basalt_prov["models"]["local-qwen4-coder"]
         self.assertEqual("qwen4-35b-a3b", fast_m["id"])
         self.assertEqual("reasoning_content", fast_m["compatibility"]["reasoningField"])
-        self.assertEqual("none", fast_m["options"]["reasoningEffort"])
+        self.assertEqual("low", fast_m["options"]["reasoningEffort"])
         self.assertEqual("high", coder_m["options"]["reasoningEffort"])
         self.assertEqual(131072, coder_m["limit"]["context"])
         self.assertEqual(2048, fast_m["limit"]["output"])
@@ -3118,7 +3118,7 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
     def test_build_local_opencode_config_isolates_agents_and_commands(self):
         cfg = self._build_repo_local_config()
         self.assertEqual(
-            "none", cfg["agents"]["local-orchestrator"]["options"]["reasoningEffort"]
+            "low", cfg["agents"]["local-orchestrator"]["options"]["reasoningEffort"]
         )
         self.assertEqual(
             "high", cfg["agents"]["local-coder"]["options"]["reasoningEffort"]
@@ -3264,7 +3264,7 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual("models/custom.basalt", cfg["models"][0]["model"])
         self.assertEqual(1, cfg["models"][0]["gpu"])
         self.assertEqual(1152, cfg["engine"]["vram-reserve-mib"])
-        self.assertEqual(2, cfg["models"][0]["max-running"])
+        self.assertEqual(1, cfg["models"][0]["max-running"])
         self.assertEqual(900, cfg["models"][0]["idle-unload"])
         self.assertEqual(0.6, cfg["server"]["thinking-temperature"])
         self.assertEqual(0.05, cfg["models"][0]["min-p"])
@@ -3315,6 +3315,37 @@ class LocalModeTests(_TempWorkspaceMixin, unittest.TestCase):
             mock_run.assert_called_once()
             self.assertIn("taskkill", mock_run.call_args.args[0])
             mock_killpg.assert_not_called()
+
+    def test_local_field_lessons_config_prompts_and_shim(self):
+        dot_root = REPO_ROOT / "dotagents"
+        manifest, err = SETUP.load_dotagents_local_models(dot_root)
+        self.assertEqual("", err)
+        self.assertEqual(15100, manifest["runtime"]["max_vram_mib"])
+        self.assertEqual("low", manifest["orchestrator"]["reasoning_effort"])
+        self.assertEqual(18, manifest["runtime"]["steps"]["orchestrator"])
+        for rel in (
+            ".agents/local/orchestrator.md",
+            ".agents/local/coder.md",
+            ".agents/local/reviewer.md",
+            ".agents/skills/local-autonomous-dev/SKILL.md",
+        ):
+            text = (dot_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("./setup", text, rel)
+        from dotsetup.targets import render_local_dev_shim
+
+        w_name, w_bytes, w_exec = render_local_dev_shim(Path("C:/work/dotfiles"), "nt")
+        self.assertEqual("local-dev.cmd", w_name)
+        self.assertFalse(w_exec)
+        self.assertFalse(w_bytes.startswith(b"\xef\xbb\xbf"))
+        w_text = w_bytes.decode("utf-8")
+        self.assertIn("\r\n", w_text)
+        self.assertIn("goto :use_python", w_text)
+        self.assertNotIn("(", w_text)
+        p_name, p_bytes, p_exec = render_local_dev_shim(Path("/work/dotfiles"), "posix")
+        self.assertEqual("local-dev", p_name)
+        self.assertTrue(p_exec)
+        self.assertNotIn(b"\r", p_bytes)
+        self.assertIn(b"exec python3 -m dotsetup.local_mode", p_bytes)
 
     def test_sync_dotagents_generates_local_files_without_mutating_default_cloud_slot(
         self,

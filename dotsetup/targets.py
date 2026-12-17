@@ -1,6 +1,7 @@
 """Generated target content builders and module sync targets."""
 
 import copy
+import os
 import sys
 
 from . import runtime
@@ -509,6 +510,65 @@ def _sync_local_opencode_target(rows: list, home, dot_root, check_only: bool):
     )
 
 
+def render_local_dev_shim(repo_root, os_name: str = None) -> tuple:
+    """Return (filename, raw_bytes, executable) for the global local-dev shim."""
+    platform_name = os_name if os_name is not None else os.name
+    root_str = str(repo_root)
+    if platform_name == "nt":
+        win_root = root_str.replace("/", "\\")
+        lines = [
+            "@echo off",
+            "setlocal",
+            f'set "PYTHONPATH={win_root};%PYTHONPATH%"',
+            "where py >nul 2>nul",
+            "if errorlevel 1 goto :use_python",
+            "py -3 -m dotsetup.local_mode %*",
+            "exit /b",
+            ":use_python",
+            "python -m dotsetup.local_mode %*",
+            "exit /b",
+            "",
+        ]
+        return "local-dev.cmd", "\r\n".join(lines).encode("utf-8"), False
+    posix_root = to_slash(repo_root)
+    lines = [
+        "#!/usr/bin/env sh",
+        f'PYTHONPATH="{posix_root}${{PYTHONPATH:+:$PYTHONPATH}}" exec python3 -m dotsetup.local_mode "$@"',
+        "",
+    ]
+    return "local-dev", "\n".join(lines).encode("utf-8"), True
+
+
+def _sync_local_dev_shim(rows: list, home, repo_root, check_only: bool):
+    name, desired, executable = render_local_dev_shim(repo_root)
+    shim_path = home / ".local" / "bin" / name
+    label = "Local dev global launcher"
+    existing = None
+    if shim_path.is_file():
+        try:
+            existing = shim_path.read_bytes()
+        except OSError as exc:
+            rows.append(_row(label, shim_path, "[ERROR]", f"Failed to read: {exc}"))
+            return
+    if existing == desired:
+        rows.append(_row(label, shim_path, "[OK]", "Global local-dev launcher is current"))
+        return
+    if check_only:
+        detail = "Would update local-dev launcher" if existing is not None else "Would create local-dev launcher"
+        rows.append(_row(label, shim_path, "[PENDING]", detail))
+        return
+    try:
+        shim_path.parent.mkdir(parents=True, exist_ok=True)
+        shim_path.write_bytes(desired)
+        if executable and os.name != "nt":
+            shim_path.chmod(0o755)
+    except OSError as exc:
+        rows.append(_row(label, shim_path, "[ERROR]", f"Failed to write: {exc}"))
+        return
+    status = "[UPDATED]" if existing is not None else "[CREATED]"
+    rows.append(_row(label, shim_path, status, "Synced global local-dev launcher"))
+
+
 def sync_dotagents(home, check_only: bool, skip_claude: bool):
     dot_root = runtime.repo_root() / "dotagents"
     rows = []
@@ -527,6 +587,7 @@ def sync_dotagents(home, check_only: bool, skip_claude: bool):
         mcp_err=mcp_err,
     )
     _sync_local_opencode_target(rows, home, dot_root, check_only)
+    _sync_local_dev_shim(rows, home, runtime.repo_root(), check_only)
     _sync_gemini_instructions(
         rows, home, dot_root, check_only, models=models, models_err=models_err
     )

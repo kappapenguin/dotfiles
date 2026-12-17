@@ -638,7 +638,7 @@ def _check_external_engine_preflight(
     host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
     loaded, detail, served_ids, models_err = _probe_external_engine(manifest)
     checks = []
-    max_vram = int(rt.get("max_vram_mib", 14800))
+    max_vram = int(rt.get("max_vram_mib", 15100))
     min_vram = int(rt.get("min_free_vram_mib", 13500))
     if not vram:
         checks.append((False, "nvidia-smi not found or GPU unreadable"))
@@ -1291,6 +1291,11 @@ def _build_local_parser() -> argparse.ArgumentParser:
         help="Stop local inference servers and release VRAM/RAM",
     )
     parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch interactive OpenCode TUI (default: start local server only)",
+    )
+    parser.add_argument(
         "--keep-server",
         action="store_true",
         help="Keep session-started local server running after exit",
@@ -1347,15 +1352,24 @@ def local_mode_main(argv: list = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-        return _launch_opencode(
-            _local_config_path(), loop_prompt=args.loop_prompt, extra_args=extra
+        if args.loop_prompt or args.tui or extra:
+            return _launch_opencode(
+                _local_config_path(), loop_prompt=args.loop_prompt, extra_args=extra
+            )
+        print(
+            f"[OK] Local server ready at {manifest.get('runtime', {}).get('api_host', 'http://127.0.0.1:8080')} "
+            "(use --tui or --loop to launch OpenCode, --stop to stop)"
         )
+        return 0
     finally:
+        keep = args.keep_server or (
+            not args.loop_prompt and not args.tui and not extra
+        )
         _release_session_server(
             manifest,
             lifecycle,
             stop_on_exit=args.stop_on_exit,
-            keep_server=args.keep_server,
+            keep_server=keep,
         )
 
 
