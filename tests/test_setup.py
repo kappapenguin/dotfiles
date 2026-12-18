@@ -6048,7 +6048,7 @@ class Round6AuditRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIs(False, calls[0].get("follow_symlinks"))
 
     def test_basalt_paths_expand_env_and_sync_places_bak(self):
-        tmp = self.make_temp_dir()
+        tmp = self.make_temp_dir().resolve()
         bin_file = tmp / "bin" / "basalt.bin"
         bin_file.parent.mkdir()
         bin_file.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -6086,7 +6086,7 @@ class Round6AuditRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIs(False, calls[bak].get("follow_symlinks"))
 
     def test_basalt_paths_replace_symlink_config_without_backup(self):
-        tmp = self.make_temp_dir()
+        tmp = self.make_temp_dir().resolve()
         target_cfg = tmp / "real.json"
         target_cfg.write_text('{"version": 1}\n', encoding="utf-8")
         original = target_cfg.read_bytes()
@@ -6700,7 +6700,7 @@ class Stage3AuditRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(4, len(creates))
 
     def test_explicit_missing_basalt_bin_does_not_fall_back(self):
-        tmp = self.make_temp_dir()
+        tmp = self.make_temp_dir().resolve()
         missing = tmp / "missing-basalt"
         cfg = tmp / "configured.json"
         env = {"BASALT_BIN": str(missing), "BASALT_CONFIG": str(cfg)}
