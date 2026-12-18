@@ -1,16 +1,36 @@
 """Portability, secret scanning, and git executable-mode audits."""
 
 from . import runtime
-from .bytesio import _read_cached_bytes
+from .bytesio import (
+    UTF16_BOM_BYTES,
+    UTF32_BOM_BYTES,
+    _read_cached_bytes,
+)
 from .paths import _shell_files, repo_rel
 
 
 def _decode_text_for_scan(raw: bytes):
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+    if raw.startswith(UTF32_BOM_BYTES):
+        return raw.decode("utf-32")
+    if raw.startswith(UTF16_BOM_BYTES):
         return raw.decode("utf-16")
     if b"\x00" in raw:
         return None
     return raw.decode("utf-8-sig")
+
+
+def _state_scan_files(state_dir):
+    try:
+        entries = sorted(state_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            yield from _state_scan_files(entry)
+        elif entry.is_file():
+            yield entry
 
 
 def _validate_portability_and_secrets(
@@ -37,26 +57,29 @@ def _validate_portability_and_secrets(
             assert_true(False, f"Potential secret or token in {rel}")
             secrets_clean = False
 
-    handoff = runtime.repo_root() / "HANDOFF.md"
-    if handoff.is_file():
-        try:
-            handoff_content = _decode_text_for_scan(handoff.read_bytes())
-        except Exception as exc:
-            assert_true(False, f"Could not read HANDOFF.md: {exc}")
-            secrets_clean = False
-        else:
-            if handoff_content is not None and any(
-                pat.search(handoff_content) for pat in runtime.SECRET_PATTERNS
-            ):
-                assert_true(False, "Potential secret or token in HANDOFF.md")
+    for state_dir_name in (".handoff", ".reports"):
+        state_dir = runtime.repo_root() / state_dir_name
+        if state_dir.is_symlink() or not state_dir.is_dir():
+            continue
+        for state_file in _state_scan_files(state_dir):
+            rel_state = repo_rel(state_file)
+            try:
+                state_content = _decode_text_for_scan(state_file.read_bytes())
+            except Exception as exc:
+                assert_true(False, f"Could not read {rel_state}: {exc}")
                 secrets_clean = False
+            else:
+                if state_content is not None and any(
+                    pat.search(state_content) for pat in runtime.SECRET_PATTERNS
+                ):
+                    assert_true(False, f"Potential secret or token in {rel_state}")
+                    secrets_clean = False
     assert_true(portable, f"No hardcoded machine/user paths in {len(repo_files)} files")
     assert_true(secrets_clean, f"No leaked secrets/tokens in {len(repo_files)} files")
 
 
 def _validate_git_exec_modes(repo_files: list, setup_py, assert_true, printer=print):
     printer("\n== Git executable permissions ==")
-    root = runtime.repo_root()
     exec_targets = {repo_rel(p) for p in _shell_files(repo_files)}
     if setup_py.is_file():
         exec_targets.add("setup.py")

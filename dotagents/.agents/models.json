@@ -3,20 +3,18 @@
   "worker": {
     "provider": "opencode",
     "model": "opencode-go/deepseek-v4.1-flash",
-    "variant": "low"
+    "variant": "high"
   },
   "review": {
     "provider": "opencode",
     "model": "opencode-go/deepseek-v4.1-flash",
-    "variant": "low"
+    "variant": "high"
   },
   "title": {
     "model": "opencode/deepseek-v4.1-flash-free"
   },
   "fallbacks": [
-    "opencode/deepseek-v4.1-flash-free",
-    "ollama/hf.co/unsloth/gemma-4-26B-A4B-it-GGUF:UD-IQ4_XS",
-    "ollama/gemma4:12b"
+    "opencode/deepseek-v4.1-flash-free"
   ],
   "forbidden": [
     "deepseek-v4(\\.[0-9]+)*-pro"

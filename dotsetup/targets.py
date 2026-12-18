@@ -17,7 +17,6 @@ from .manifests import (
     load_dotagents_local_prompts,
     load_dotagents_mcp,
     load_dotagents_models,
-    load_opencode_rule_paths,
 )
 from .opencode import (
     _build_local_opencode_config,
@@ -116,8 +115,11 @@ def _build_local_opencode_mode_text(local_models: dict) -> str:
     return "\n".join(lines)
 
 
-def _build_managed_instructions_block(dot_root, models: dict) -> tuple:
-    rules, _skipped, err = _read_always_on_rules(dot_root)
+def _build_managed_instructions_block(dot_root, models: dict, rules_info=None) -> tuple:
+    if rules_info is None:
+        rules, _skipped, err = _read_always_on_rules(dot_root)
+    else:
+        rules, _skipped, err = rules_info
     if err:
         return "", err
     parts = [body for (_rel, body, _path_slash) in rules if body.strip()]
@@ -173,22 +175,27 @@ def _prepare_opencode_sync(
     models_err: str,
     mcp: dict,
     mcp_err: str,
+    rules_info=None,
 ):
     if models_err or not isinstance(models, dict):
         detail = models_err or "Model configuration is missing"
         rows.append(_row("Generated agent mode", mode_path, "[ERROR]", detail))
         rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", detail))
-        return None
+        return None, detail, ""
     if mcp_err or not isinstance(mcp, dict):
         detail = mcp_err or "MCP configuration is missing"
         rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", detail))
-        return None
+        return None, detail, ""
     _warn_shadow_opencode(rows, oc_path)
 
-    rule_paths, skipped_rules, rule_err = load_opencode_rule_paths(dot_root)
+    if rules_info is None:
+        rules, skipped_rules, rule_err = _read_always_on_rules(dot_root)
+    else:
+        rules, skipped_rules, rule_err = rules_info
+    rule_paths = [path_slash for (_rel, _body, path_slash) in rules]
     if rule_err:
         rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", rule_err))
-        return None
+        return None, rule_err, ""
     if skipped_rules:
         print(
             f"[WARN] Skipping non-always_on rule(s) for OpenCode instructions: {', '.join(skipped_rules)}",
@@ -198,23 +205,26 @@ def _prepare_opencode_sync(
     if defaults_err:
         defaults_path = dot_root / ".agents" / "opencode.defaults.json"
         rows.append(_row("OpenCode defaults", defaults_path, "[ERROR]", defaults_err))
-        return None
+        return None, defaults_err, ""
     oc_state = get_json_state(oc_path)
     if oc_state["error"]:
-        rows.append(
-            _row(
-                "OpenCode instructions",
-                oc_path,
-                "[ERROR]",
-                f"Cannot parse existing JSONC: {oc_state['error']}",
-            )
-        )
-        return None
-    return rule_paths, defaults, oc_state
+        parse_err = oc_state["error"]
+        detail = f"Cannot parse existing JSONC: {parse_err}"
+        rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", detail))
+        return None, detail, parse_err
+    return (rule_paths, defaults, oc_state), "", ""
 
 
 def _build_desired_opencode_config(
-    base, defaults, rule_paths, mode_path, dot_root, home, models, mcp, local_models=None
+    base,
+    defaults,
+    rule_paths,
+    mode_path,
+    dot_root,
+    home,
+    models,
+    mcp,
+    local_models=None,
 ) -> dict:
     return _merge_opencode_config(
         base,
@@ -272,21 +282,39 @@ def _sync_opencode_target(
     models_err: str = "",
     mcp: dict = None,
     mcp_err: str = "",
+    rules_info=None,
+    local_models=None,
+    local_err=None,
 ):
     oc_path = get_opencode_config_path(home)
     mode_path = get_generated_mode_path(home)
-    prepared = _prepare_opencode_sync(
-        rows, dot_root, oc_path, mode_path, models, models_err, mcp, mcp_err
+    prepared, err_detail, oc_parse_error = _prepare_opencode_sync(
+        rows,
+        dot_root,
+        oc_path,
+        mode_path,
+        models,
+        models_err,
+        mcp,
+        mcp_err,
+        rules_info=rules_info,
     )
     if prepared is None:
-        return
+        return {
+            "desired": None,
+            "error": err_detail,
+            "oc_parse_error": oc_parse_error,
+            "rule_paths": None,
+        }
     rule_paths, defaults, oc_state = prepared
     base = (
         copy.deepcopy(oc_state["obj"])
         if oc_state["obj"] is not None
         else {"$schema": "https://opencode.ai/config.json"}
     )
-    local_models, local_err = load_dotagents_local_models(dot_root)
+    if local_models is None and local_err is None:
+        local_models, local_err = load_dotagents_local_models(dot_root)
+    local_active = isinstance(local_models, dict) and not local_err
     try:
         oc_desired = _build_desired_opencode_config(
             base,
@@ -297,21 +325,26 @@ def _sync_opencode_target(
             home,
             models,
             mcp,
-            local_models=local_models if isinstance(local_models, dict) and not local_err else None,
+            local_models=local_models if local_active else None,
         )
     except Exception as exc:
-        rows.append(
-            _row(
-                "OpenCode instructions",
-                oc_path,
-                "[ERROR]",
-                f"Failed to build JSON: {exc}",
-            )
-        )
-        return
+        detail = f"Failed to build JSON: {exc}"
+        rows.append(_row("OpenCode instructions", oc_path, "[ERROR]", detail))
+        return {
+            "desired": None,
+            "error": detail,
+            "oc_parse_error": "",
+            "rule_paths": rule_paths,
+        }
     _append_opencode_sync_rows(
         rows, oc_path, oc_desired, mode_path, models, oc_state, check_only
     )
+    return {
+        "desired": oc_desired,
+        "error": "",
+        "oc_parse_error": "",
+        "rule_paths": rule_paths,
+    }
 
 
 def _iter_gemini_mcp_targets(home):
@@ -400,6 +433,7 @@ def _sync_gemini_instructions(
     check_only: bool,
     models: dict = None,
     models_err: str = "",
+    rules_info=None,
 ):
     gemini_path = get_gemini_instructions_path(home)
     if not (gemini_path.parent.is_dir() or gemini_path.is_file()):
@@ -415,7 +449,9 @@ def _sync_gemini_instructions(
             )
         )
         return
-    block_text, rule_err = _build_managed_instructions_block(dot_root, models)
+    block_text, rule_err = _build_managed_instructions_block(
+        dot_root, models, rules_info=rules_info
+    )
     if rule_err:
         rows.append(_row(label, gemini_path, "[ERROR]", rule_err))
         return
@@ -437,27 +473,41 @@ def _sync_gemini_instructions(
     )
 
 
-def _build_local_desired_config(rows, home, dot_root, mode_path, cfg_path):
-    local_models, lm_err = load_dotagents_local_models(dot_root)
-    if lm_err or not isinstance(local_models, dict):
-        detail = lm_err or "Local model configuration is missing"
-        rows.append(_row("Generated local agent mode", mode_path, "[ERROR]", detail))
-        rows.append(
-            _row("Generated local OpenCode config", cfg_path, "[ERROR]", detail)
-        )
-        return None, None
-    prompts, pr_err = load_dotagents_local_prompts(dot_root)
-    if pr_err or not isinstance(prompts, dict):
-        rows.append(
-            _row("Generated local OpenCode config", cfg_path, "[ERROR]", pr_err)
-        )
-        return None, None
-    rule_paths, _skipped, rule_err = load_opencode_rule_paths(dot_root)
+def _resolve_local_base_oc(
+    rows, home, dot_root, cfg_path, oc_result=None, rules_info=None
+):
+    if oc_result is not None:
+        oc_parse_error = oc_result.get("oc_parse_error") or ""
+        if oc_parse_error:
+            rows.append(
+                _row(
+                    "Generated local OpenCode config",
+                    cfg_path,
+                    "[ERROR]",
+                    f"Cannot parse existing global opencode.jsonc: {oc_parse_error}",
+                )
+            )
+            return None, None
+        desired = oc_result.get("desired")
+        if not isinstance(desired, dict):
+            detail = oc_result.get("error") or "OpenCode configuration is missing"
+            rows.append(
+                _row("Generated local OpenCode config", cfg_path, "[ERROR]", detail)
+            )
+            return None, None
+        rule_paths = oc_result.get("rule_paths")
+        if isinstance(rule_paths, list):
+            return desired, rule_paths
+    if rules_info is None:
+        rules, _skipped, rule_err = _read_always_on_rules(dot_root)
+    else:
+        rules, _skipped, rule_err = rules_info
     if rule_err:
         rows.append(
             _row("Generated local OpenCode config", cfg_path, "[ERROR]", rule_err)
         )
         return None, None
+    rule_paths = [path_slash for (_rel, _body, path_slash) in rules]
     oc_state = get_json_state(get_opencode_config_path(home))
     if oc_state.get("exists") and oc_state.get("error"):
         rows.append(
@@ -470,19 +520,70 @@ def _build_local_desired_config(rows, home, dot_root, mode_path, cfg_path):
         )
         return None, None
     base_oc = oc_state["obj"] if isinstance(oc_state.get("obj"), dict) else {}
+    return base_oc, rule_paths
+
+
+def _build_local_desired_config(
+    rows,
+    home,
+    dot_root,
+    mode_path,
+    cfg_path,
+    oc_result=None,
+    local_models=None,
+    local_err=None,
+    rules_info=None,
+):
+    if local_models is None and local_err is None:
+        local_models, local_err = load_dotagents_local_models(dot_root)
+    if local_err or not isinstance(local_models, dict):
+        detail = local_err or "Local model configuration is missing"
+        rows.append(_row("Generated local agent mode", mode_path, "[ERROR]", detail))
+        rows.append(
+            _row("Generated local OpenCode config", cfg_path, "[ERROR]", detail)
+        )
+        return None, None
+    prompts, pr_err = load_dotagents_local_prompts(dot_root)
+    if pr_err or not isinstance(prompts, dict):
+        rows.append(
+            _row("Generated local OpenCode config", cfg_path, "[ERROR]", pr_err)
+        )
+        return None, None
+    base_oc, rule_paths = _resolve_local_base_oc(
+        rows, home, dot_root, cfg_path, oc_result=oc_result, rules_info=rules_info
+    )
+    if base_oc is None:
+        return None, None
     desired_cfg = _build_local_opencode_config(
         base_oc, local_models, prompts, rule_paths + [to_slash(mode_path)]
     )
     return desired_cfg, local_models
 
 
-def _sync_local_opencode_target(rows: list, home, dot_root, check_only: bool):
+def _sync_local_opencode_target(
+    rows: list,
+    home,
+    dot_root,
+    check_only: bool,
+    oc_result=None,
+    local_models=None,
+    local_err=None,
+    rules_info=None,
+):
     if not (dot_root / ".agents" / "local-mode-models.template.json").is_file():
         return
     mode_path = get_generated_local_mode_path(home)
     cfg_path = get_generated_local_opencode_config_path(home)
     desired_cfg, local_models = _build_local_desired_config(
-        rows, home, dot_root, mode_path, cfg_path
+        rows,
+        home,
+        dot_root,
+        mode_path,
+        cfg_path,
+        oc_result=oc_result,
+        local_models=local_models,
+        local_err=local_err,
+        rules_info=rules_info,
     )
     if desired_cfg is None:
         return
@@ -509,6 +610,7 @@ def _sync_local_opencode_target(rows: list, home, dot_root, check_only: bool):
             ok_detail="Generated local config is current",
             create_detail="Generated from local-mode-models.template.json",
             update_detail="Regenerated from local-mode-models.template.json",
+            require_lf=True,
         )
     )
 
@@ -516,31 +618,50 @@ def _sync_local_opencode_target(rows: list, home, dot_root, check_only: bool):
 def render_local_dev_shim(repo_root, os_name: str = None) -> tuple:
     """Return (filename, raw_bytes, executable) for the global local-dev shim."""
     platform_name = (
-        os_name
-        if os_name is not None
-        else ("nt" if runtime.is_windows() else "posix")
+        os_name if os_name is not None else ("nt" if runtime.is_windows() else "posix")
     )
     root_str = str(repo_root)
     if platform_name == "nt":
-        win_root = root_str.replace("/", "\\")
+        win_root = root_str.replace("/", "\\").replace("%", "%%")
+        py_check = (
+            "import sys; sys.exit(0 if sys.platform == 'win32' "
+            "and sys.version_info >= (3, 12) else 1)"
+        )
         lines = [
             "@echo off",
             "setlocal",
-            f'set "PYTHONPATH={win_root};%PYTHONPATH%"',
-            "where py >nul 2>nul",
-            "if errorlevel 1 goto :use_python",
-            "py -3 -m dotsetup.local_mode %*",
-            "exit /b",
-            ":use_python",
+            f'set "PY_CHECK={py_check}"',
+            f'if defined PYTHONPATH set "PYTHONPATH={win_root};%PYTHONPATH%"',
+            f'if not defined PYTHONPATH set "PYTHONPATH={win_root}"',
+            "for %%V in (-3 -3.15 -3.14 -3.13 -3.12) do (",
+            '  py %%V -c "%PY_CHECK%" >nul 2>nul',
+            "  if not errorlevel 1 (",
+            '    set "PY_VER=%%V"',
+            "    goto :run_py",
+            "  )",
+            ")",
+            'python -c "%PY_CHECK%" >nul 2>nul',
+            "if not errorlevel 1 goto :run_python",
+            'python3 -c "%PY_CHECK%" >nul 2>nul',
+            "if not errorlevel 1 goto :run_python3",
+            "echo Python 3.12+ not found. Install via: winget install -e --id Python.Python.3.15 1>&2",
+            "exit /b 1",
+            ":run_py",
+            "py %PY_VER% -m dotsetup.local_mode %*",
+            "exit /b %ERRORLEVEL%",
+            ":run_python",
             "python -m dotsetup.local_mode %*",
-            "exit /b",
+            "exit /b %ERRORLEVEL%",
+            ":run_python3",
+            "python3 -m dotsetup.local_mode %*",
+            "exit /b %ERRORLEVEL%",
             "",
         ]
         return "local-dev.cmd", "\r\n".join(lines).encode("utf-8"), False
     quoted_root = shlex.quote(to_slash(repo_root))
     lines = [
         "#!/usr/bin/env sh",
-        f'PYTHONPATH={quoted_root}${{PYTHONPATH:+:$PYTHONPATH}} exec python3 -m dotsetup.local_mode "$@"',
+        f'exec {quoted_root}/dotagents/local-dev.sh "$@"',
         "",
     ]
     return "local-dev", "\n".join(lines).encode("utf-8"), True
@@ -557,22 +678,29 @@ def _sync_local_dev_shim(rows: list, home, repo_root, check_only: bool):
     shim_path = home / ".local" / "bin" / name
     label = "Local dev global launcher"
     existing = None
-    if shim_path.is_file():
+    is_symlink = shim_path.is_symlink()
+    if not is_symlink and shim_path.is_file():
         try:
             existing = shim_path.read_bytes()
         except OSError as exc:
             rows.append(_row(label, shim_path, "[ERROR]", f"Failed to read: {exc}"))
             return
-    try:
-        needs_exec = _shim_needs_exec_bit(shim_path, executable)
-    except OSError as exc:
-        rows.append(_row(label, shim_path, "[ERROR]", f"Failed to stat: {exc}"))
-        return
-    if existing == desired and not needs_exec:
-        rows.append(_row(label, shim_path, "[OK]", "Global local-dev launcher is current"))
+    needs_exec = False
+    if not is_symlink:
+        try:
+            needs_exec = _shim_needs_exec_bit(shim_path, executable)
+        except OSError as exc:
+            rows.append(_row(label, shim_path, "[ERROR]", f"Failed to stat: {exc}"))
+            return
+    if existing == desired and not needs_exec and not is_symlink:
+        rows.append(
+            _row(label, shim_path, "[OK]", "Global local-dev launcher is current")
+        )
         return
     if check_only:
-        if existing == desired and needs_exec:
+        if is_symlink:
+            detail = "Would replace symlinked local-dev launcher"
+        elif existing == desired and needs_exec:
             detail = "Would fix local-dev launcher permissions"
         elif existing is not None:
             detail = "Would update local-dev launcher"
@@ -581,14 +709,19 @@ def _sync_local_dev_shim(rows: list, home, repo_root, check_only: bool):
         rows.append(_row(label, shim_path, "[PENDING]", detail))
         return
     try:
-        if existing == desired and needs_exec:
+        if existing == desired and needs_exec and not is_symlink:
             os.chmod(shim_path, 0o755)
         else:
-            write_bytes_atomic(shim_path, desired, mode=0o755 if executable else None)
+            write_bytes_atomic(
+                shim_path,
+                desired,
+                mode=0o755 if executable else None,
+                follow_symlinks=False,
+            )
     except OSError as exc:
         rows.append(_row(label, shim_path, "[ERROR]", f"Failed to write: {exc}"))
         return
-    status = "[UPDATED]" if existing is not None else "[CREATED]"
+    status = "[UPDATED]"
     rows.append(_row(label, shim_path, status, "Synced global local-dev launcher"))
 
 
@@ -598,8 +731,10 @@ def sync_dotagents(home, check_only: bool, skip_claude: bool):
     skills_target = dot_root / ".agents" / "skills"
     models, models_err = load_dotagents_models(dot_root)
     mcp, mcp_err = load_dotagents_mcp(dot_root)
+    local_models, local_err = load_dotagents_local_models(dot_root)
+    rules_info = _read_always_on_rules(dot_root)
 
-    _sync_opencode_target(
+    oc_result = _sync_opencode_target(
         rows,
         home,
         dot_root,
@@ -608,11 +743,29 @@ def sync_dotagents(home, check_only: bool, skip_claude: bool):
         models_err=models_err,
         mcp=mcp,
         mcp_err=mcp_err,
+        rules_info=rules_info,
+        local_models=local_models,
+        local_err=local_err,
     )
-    _sync_local_opencode_target(rows, home, dot_root, check_only)
+    _sync_local_opencode_target(
+        rows,
+        home,
+        dot_root,
+        check_only,
+        oc_result=oc_result,
+        local_models=local_models,
+        local_err=local_err,
+        rules_info=rules_info,
+    )
     _sync_local_dev_shim(rows, home, runtime.repo_root(), check_only)
     _sync_gemini_instructions(
-        rows, home, dot_root, check_only, models=models, models_err=models_err
+        rows,
+        home,
+        dot_root,
+        check_only,
+        models=models,
+        models_err=models_err,
+        rules_info=rules_info,
     )
     _sync_gemini_mcp_targets(rows, home, check_only, mcp=mcp, mcp_err=mcp_err)
 

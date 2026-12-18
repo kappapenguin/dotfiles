@@ -38,7 +38,10 @@ MAX_FUNCTION_LINES = 80
 def _collect_function_lengths(tree) -> list:
     out = []
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.end_lineno
+        ):
             out.append((node.name, node.end_lineno - node.lineno + 1))
     return out
 
@@ -181,15 +184,14 @@ def _finalize_python_group_hygiene(group: dict, assert_true):
             assert_true(False, f"{rel}: no duplicate top-level definition '{name}'")
     extra_used = group_all | group_attrs
     for pyf, rel, facts in entries:
-        if pyf.parent.name == "tests":
-            continue
-        _check_python_dead_functions(
-            rel,
-            facts["top_fn_entries"],
-            total_counts,
-            assert_true,
-            extra_used=extra_used,
-        )
+        if "tests" not in pyf.parts:
+            _check_python_dead_functions(
+                rel,
+                facts["top_fn_entries"],
+                total_counts,
+                assert_true,
+                extra_used=extra_used,
+            )
         _check_python_function_lengths(rel, facts["fn_lengths"], assert_true)
 
 
@@ -205,13 +207,12 @@ def _check_python_ast_hygiene(
         rel, facts["imported"], facts["loaded"], assert_true, facts["all_names"]
     )
     _check_python_dup_defs(rel, facts["seen_defs"], facts["dup_defs"], assert_true)
-    if pyf.parent.name == "tests":
-        return
-    _check_python_dead_functions(
-        rel,
-        facts["top_fn_entries"],
-        facts["name_stmt_counts"],
-        assert_true,
-        extra_used=facts["all_names"],
-    )
+    if "tests" not in pyf.parts:
+        _check_python_dead_functions(
+            rel,
+            facts["top_fn_entries"],
+            facts["name_stmt_counts"],
+            assert_true,
+            extra_used=facts["all_names"],
+        )
     _check_python_function_lengths(rel, facts["fn_lengths"], assert_true)

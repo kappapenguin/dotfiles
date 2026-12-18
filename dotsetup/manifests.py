@@ -1,13 +1,13 @@
 """Frontmatter, rules, manifest schemas/loaders, and MCP resolution."""
 
 import copy
-import json
 import math
 import os
 import re
 import urllib.parse
 
 from . import runtime
+from .jsonc import strict_json_loads
 from .paths import is_subpath, to_slash
 
 
@@ -148,6 +148,34 @@ def _validate_models_lists(obj: dict, label: str) -> list:
     return errs
 
 
+def _validate_models_forbidden(obj: dict, label: str) -> list:
+    errs = []
+    compiled = []
+    forb = obj.get("forbidden")
+    if isinstance(forb, list):
+        for item in forb:
+            if isinstance(item, str) and item.strip():
+                try:
+                    compiled.append(re.compile(item))
+                except re.error:
+                    pass
+    if not compiled:
+        return errs
+    for slot in ("worker", "review", "title"):
+        val = obj.get(slot)
+        model = val.get("model") if isinstance(val, dict) else None
+        if isinstance(model, str) and any(rx.search(model) for rx in compiled):
+            errs.append(f"{label} '{slot}.model' matches a forbidden pattern: {model}")
+    fallbacks = obj.get("fallbacks")
+    if isinstance(fallbacks, list):
+        for idx, item in enumerate(fallbacks):
+            if isinstance(item, str) and any(rx.search(item) for rx in compiled):
+                errs.append(
+                    f"{label} 'fallbacks[{idx}]' matches a forbidden pattern: {item}"
+                )
+    return errs
+
+
 def _validate_models_schema(obj, label: str) -> list:
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
@@ -171,6 +199,7 @@ def _validate_models_schema(obj, label: str) -> list:
         errs.append(f"{label} 'mode_policy' must be a string")
     errs.extend(_validate_models_slots(obj, label))
     errs.extend(_validate_models_lists(obj, label))
+    errs.extend(_validate_models_forbidden(obj, label))
     return errs
 
 
@@ -195,7 +224,7 @@ class _Manifest:
             result = (None, self.missing_msg)
         else:
             try:
-                obj = json.loads(runtime.core().read_utf8(self.path))
+                obj = strict_json_loads(runtime.core().read_utf8(self.path))
             except Exception as exc:
                 result = (None, f"{self.invalid_prefix}: {exc}")
             else:
@@ -315,7 +344,7 @@ def _validate_local_slot(val, label: str, slot: str) -> list:
             errs.append(
                 f"{label} '{slot}.model' must match provider '{val['provider']}'"
             )
-    if slot in ("orchestrator", "worker") and (
+    if (
         not isinstance(val.get("base_model"), str)
         or not val.get("base_model", "").strip()
     ):
@@ -326,12 +355,35 @@ def _validate_local_slot(val, label: str, slot: str) -> list:
 def _validate_loopback_url(url_val, label: str, key: str, errs: list):
     if not isinstance(url_val, str) or not url_val.strip():
         return
-    parsed = urllib.parse.urlparse(url_val.strip())
-    if parsed.scheme not in ("http", "https") or parsed.hostname not in (
-        "127.0.0.1",
-        "localhost",
-        "::1",
-    ):
+    text = url_val
+    valid = not any(ch.isspace() for ch in text) and ";" not in text
+    try:
+        parsed = urllib.parse.urlparse(text)
+        port = parsed.port
+        if valid:
+            if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+                "127.0.0.1",
+                "localhost",
+                "::1",
+            ):
+                valid = False
+            elif parsed.params or parsed.netloc.endswith(":"):
+                valid = False
+            elif port is not None and not (1 <= port <= 65535):
+                valid = False
+            elif (
+                parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+                or parsed.path not in ("", "/")
+                or "?" in text
+                or "#" in text
+            ):
+                valid = False
+    except ValueError:
+        valid = False
+    if not valid:
         errs.append(f"{label} 'runtime.{key}' must be an http(s) loopback URL")
 
 
@@ -451,6 +503,12 @@ def _validate_local_runtime_subobjects(rt: dict, label: str) -> list:
         if not isinstance(obj, dict):
             errs.append(f"{label} 'runtime.{sub}' must be an object")
             continue
+        unknown = set(obj) - set(keys)
+        if unknown:
+            errs.append(
+                f"{label} 'runtime.{sub}' has unknown key(s): "
+                f"{', '.join(sorted(unknown))}"
+            )
         for k in keys:
             if k in obj and not _is_pos_int(obj[k]):
                 errs.append(f"{label} 'runtime.{sub}.{k}' must be a positive integer")
@@ -546,9 +604,12 @@ def _validate_local_engine_matches(obj: dict, label: str) -> list:
     rt = obj.get("runtime")
     if not isinstance(rt, dict):
         return []
-    engine = rt.get("engine")
-    if not isinstance(engine, str) or engine not in _LOCAL_VALID_ENGINES:
-        return []
+    if "engine" not in rt or rt.get("engine") is None:
+        engine = "ollama"
+    else:
+        engine = rt.get("engine")
+        if not isinstance(engine, str) or engine not in _LOCAL_VALID_ENGINES:
+            return []
     errs = []
     for slot in ("orchestrator", "worker", "review", "title"):
         val = obj.get(slot)
@@ -617,13 +678,15 @@ def _validate_local_models_schema(obj, label: str) -> list:
             except re.error as exc:
                 errs.append(f"{label} 'forbidden[{idx}]' is not a valid regex: {exc}")
     for slot in ("orchestrator", "worker", "review", "title"):
-        model = (
-            (obj.get(slot) or {}).get("model")
-            if isinstance(obj.get(slot), dict)
-            else None
-        )
-        if isinstance(model, str) and any(rx.search(model) for rx in compiled_forb):
-            errs.append(f"{label} '{slot}.model' matches a forbidden pattern: {model}")
+        slot_obj = obj.get(slot)
+        if not isinstance(slot_obj, dict):
+            continue
+        for field in ("model", "base_model", "fallback_base_model"):
+            value = slot_obj.get(field)
+            if isinstance(value, str) and any(rx.search(value) for rx in compiled_forb):
+                errs.append(
+                    f"{label} '{slot}.{field}' matches a forbidden pattern: {value}"
+                )
     return errs
 
 
@@ -700,10 +763,49 @@ def _validate_mcp_command_spec(spec: dict, sp: str, errs: list):
         errs.extend(_validate_str_map(spec["env"], f"{sp} 'env'"))
 
 
+_MCP_URL_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_MCP_URL_PORT_PLACEHOLDER_RE = re.compile(r":\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def _is_valid_remote_mcp_url(url) -> bool:
+    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
+        return False
+    probe = _MCP_URL_PORT_PLACEHOLDER_RE.sub(":8080", url)
+    probe = _MCP_URL_PLACEHOLDER_RE.sub("placeholder", probe)
+    if "${" in probe:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(probe)
+        scheme_probe = _MCP_URL_PLACEHOLDER_RE.sub(
+            "placeholder", _MCP_URL_PORT_PLACEHOLDER_RE.sub("", url)
+        )
+        if (
+            _MCP_URL_PLACEHOLDER_RE.match(url)
+            and "://" not in url
+            and not urllib.parse.urlparse(scheme_probe).scheme
+        ):
+            parsed = urllib.parse.urlparse("https://" + probe)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if parsed.netloc.endswith(":"):
+            return False
+        hostname = parsed.hostname
+        port = parsed.port
+        if not hostname:
+            return False
+        if port is not None and not (1 <= port <= 65535):
+            return False
+    except ValueError:
+        return False
+    return True
+
+
 def _validate_mcp_remote_spec(spec: dict, sp: str, errs: list):
     url = spec.get("url")
     if not isinstance(url, str) or not url.strip():
         errs.append(f"{sp} 'url' must be a non-empty string")
+    elif not _is_valid_remote_mcp_url(url):
+        errs.append(f"{sp} 'url' must be an http(s) URL")
     for banned in ("args", "env"):
         if banned in spec:
             errs.append(f"{sp} remote server must not define '{banned}'")
@@ -811,8 +913,11 @@ def _cached_windows_user_env() -> dict:
 def _resolve_active_mcp_servers(mcp_obj: dict, environ: dict = None) -> tuple:
     if environ is None:
         win_env = _cached_windows_user_env()
+        win_env_upper = {str(k).upper(): v for k, v in (win_env or {}).items()}
         lookup = lambda var: (
-            os.environ.get(var, "") if var in os.environ else win_env.get(var, "")
+            os.environ.get(var, "")
+            if var in os.environ
+            else win_env_upper.get(var.upper(), "")
         )
     else:
         lookup = lambda var: environ.get(var, "")

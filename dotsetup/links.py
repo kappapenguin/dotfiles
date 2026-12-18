@@ -61,13 +61,23 @@ def create_dir_link(target, link_path):
     if runtime.is_windows():
         import _winapi
 
+        had_path = os.path.lexists(link_path)
         try:
             _winapi.CreateJunction(str(target), str(link_path))
         except OSError as j_exc:
+            if (
+                (not had_path)
+                and os.path.lexists(link_path)
+                and not is_link_or_junction(link_path)
+            ):
+                try:
+                    os.rmdir(link_path)
+                except OSError:
+                    pass
             try:
                 os.symlink(str(target), str(link_path), target_is_directory=True)
-            except OSError:
-                raise j_exc
+            except OSError as sym_exc:
+                raise j_exc from sym_exc
     else:
         os.symlink(str(target), str(link_path))
 

@@ -55,7 +55,7 @@ def _validate_generated_mode(
     if not mode_path.is_file():
         return
     text = _read_checked_text(
-        mode_path, "Generated agent mode", assert_true, require_utf8=False
+        mode_path, "Generated agent mode", assert_true, require_utf8=True
     )
     if text is None:
         return
@@ -94,7 +94,9 @@ def _validate_oc_provider_drift(assert_true, oc: dict, oc_path):
     )
     if not bak_candidates:
         return
-    bst = get_json_state(bak_candidates[0])
+    bst = get_json_state(
+        bak_candidates[0], allow_jsonc=oc_path.suffix.lower() == ".jsonc"
+    )
     if not (bst["obj"] and ("provider" in bst["obj"] or "providers" in bst["obj"])):
         return
     try:
@@ -124,6 +126,7 @@ def _validate_oc_instructions(
     norm_set = (
         {_path_cmp(to_slash(x)) for x in instr} if isinstance(instr, list) else set()
     )
+    desired_norm = {_path_cmp(p) for p in desired_instructions}
     if rule_err:
         assert_true(False, f"OpenCode rules resolve cleanly ({rule_err})")
         has_all = False
@@ -160,6 +163,10 @@ def _validate_oc_instructions(
             assert_true(
                 user_p.is_file(),
                 f"Global opencode.jsonc instruction '{s_i}' exists",
+            )
+            assert_true(
+                resolved_slash in desired_norm,
+                f"Global opencode.jsonc managed instruction '{s_i}' is in desired rules",
             )
         elif not user_p.is_file():
             print(
@@ -301,11 +308,18 @@ def _validate_global_opencode(
     models: dict = None,
     models_err: str = "",
     mcp: dict = None,
+    local_models=None,
+    local_err=None,
 ):
     oc_path = get_opencode_config_path(home)
+    shadow_path = oc_path.with_suffix(".json")
+    assert_true(
+        not shadow_path.is_file(),
+        f"Global {shadow_path.name} does not shadow {oc_path.name}",
+    )
     oc = _validate_global_json_file(assert_true, "Global opencode.jsonc", oc_path)
     if oc is None:
-        return
+        return None
     _validate_oc_provider_drift(assert_true, oc, oc_path)
 
     mode_path = get_generated_mode_path(home)
@@ -322,10 +336,11 @@ def _validate_global_opencode(
             False,
             f"Could not load opencode.defaults.json for global comparison: {defaults_err}",
         )
-        return
+        return None
 
     models_active = isinstance(models, dict) and not models_err
-    local_models, local_err = load_dotagents_local_models(dot_root)
+    if local_models is None and local_err is None:
+        local_models, local_err = load_dotagents_local_models(dot_root)
     local_active = isinstance(local_models, dict) and not local_err
     expected = _merge_opencode_config(
         oc,
@@ -351,6 +366,7 @@ def _validate_global_opencode(
             _json_equal(oc.get("provider"), expected.get("provider")),
             "Global opencode.jsonc local 'provider' entries match local-mode-models.template.json",
         )
+    return expected
 
 
 def _validate_gemini_mcp(home, assert_true, mcp: dict = None, mcp_err: str = ""):
@@ -385,7 +401,7 @@ def _validate_gemini_instructions(
     if not gemini_path.is_file():
         return
     gemini_text = _read_checked_text(
-        gemini_path, "Gemini global instructions", assert_true, require_utf8=False
+        gemini_path, "Gemini global instructions", assert_true, require_utf8=True
     )
     if gemini_text is None:
         return
@@ -399,7 +415,13 @@ def _validate_gemini_instructions(
 
 
 def _validate_local_mode_content(
-    home, dot_root, assert_true, local_models: dict, mode_path, cfg: dict
+    home,
+    dot_root,
+    assert_true,
+    local_models: dict,
+    mode_path,
+    cfg: dict,
+    merged_oc: dict = None,
 ):
     prompts, pr_err = load_dotagents_local_prompts(dot_root)
     assert_true(
@@ -415,9 +437,11 @@ def _validate_local_mode_content(
     )
     if pr_err or rule_err or not isinstance(prompts, dict):
         return
-    oc_path = get_opencode_config_path(home)
-    oc_state = get_json_state(oc_path)
-    base_oc = oc_state["obj"] if isinstance(oc_state.get("obj"), dict) else {}
+    if isinstance(merged_oc, dict):
+        base_oc = merged_oc
+    else:
+        oc_state = get_json_state(get_opencode_config_path(home))
+        base_oc = oc_state["obj"] if isinstance(oc_state.get("obj"), dict) else {}
     expected = _build_local_opencode_config(
         base_oc, local_models, prompts, rule_paths + [to_slash(mode_path)]
     )
@@ -427,10 +451,19 @@ def _validate_local_mode_content(
     )
 
 
-def _validate_local_mode_files(home, dot_root, assert_true):
+def _validate_local_mode_files(
+    home,
+    dot_root,
+    assert_true,
+    merged_oc: dict = None,
+    local_models=None,
+    local_err=None,
+):
     if not (dot_root / ".agents" / "local-mode-models.template.json").is_file():
         return
-    local_models, lm_err = load_dotagents_local_models(dot_root)
+    if local_models is None and local_err is None:
+        local_models, local_err = load_dotagents_local_models(dot_root)
+    lm_err = local_err or ""
     assert_true(
         not lm_err,
         runtime.label_with_detail("Local model configuration resolves cleanly", lm_err),
@@ -441,7 +474,7 @@ def _validate_local_mode_files(home, dot_root, assert_true):
     assert_true(mode_path.is_file(), "Generated local agent mode exists")
     if mode_path.is_file():
         mode_text = _read_checked_text(
-            mode_path, "Generated local agent mode", assert_true, require_utf8=False
+            mode_path, "Generated local agent mode", assert_true, require_utf8=True
         )
         if mode_text is not None:
             assert_true(
@@ -462,7 +495,7 @@ def _validate_local_mode_files(home, dot_root, assert_true):
         b"\r" not in raw, "Generated local OpenCode config uses LF line endings"
     )
     _validate_local_mode_content(
-        home, dot_root, assert_true, local_models, mode_path, cfg
+        home, dot_root, assert_true, local_models, mode_path, cfg, merged_oc=merged_oc
     )
 
 
@@ -470,6 +503,10 @@ def _validate_local_dev_shim(home, assert_true):
     name, desired, executable = render_local_dev_shim(runtime.repo_root())
     shim_path = home / ".local" / "bin" / name
     assert_true(shim_path.is_file(), f"Global local-dev launcher exists: {name}")
+    assert_true(
+        not shim_path.is_symlink(),
+        f"Global local-dev launcher '{name}' is not a symlink",
+    )
     if not shim_path.is_file():
         return
     try:
@@ -502,20 +539,30 @@ def validate_global_dotagents(home, assert_true, saved_opts: dict = None):
         not mcp_err,
         runtime.label_with_detail("MCP configuration resolves cleanly", mcp_err),
     )
+    local_models, local_err = load_dotagents_local_models(dot_root)
 
     _validate_global_links(home, assert_true, saved_opts)
     _validate_generated_mode(home, assert_true, models=models, models_err=models_err)
-    _validate_local_mode_files(home, dot_root, assert_true)
-    _validate_local_dev_shim(home, assert_true)
-    _validate_gemini_instructions(
-        home, dot_root, assert_true, models=models, models_err=models_err
-    )
-    _validate_gemini_mcp(home, assert_true, mcp=mcp, mcp_err=mcp_err)
-    _validate_global_opencode(
+    merged_oc = _validate_global_opencode(
         home,
         assert_true,
         dot_root,
         models=models,
         models_err=models_err,
         mcp=mcp,
+        local_models=local_models,
+        local_err=local_err,
     )
+    _validate_local_mode_files(
+        home,
+        dot_root,
+        assert_true,
+        merged_oc=merged_oc,
+        local_models=local_models,
+        local_err=local_err,
+    )
+    _validate_local_dev_shim(home, assert_true)
+    _validate_gemini_instructions(
+        home, dot_root, assert_true, models=models, models_err=models_err
+    )
+    _validate_gemini_mcp(home, assert_true, mcp=mcp, mcp_err=mcp_err)

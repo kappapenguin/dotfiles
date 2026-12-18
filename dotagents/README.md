@@ -14,6 +14,7 @@ dotagents/
 │  ├─ local-mode-models.template.json       # オプトイン 100% ローカル専用スロット / Zero-Swap 予算 / ローカル MCP 許可リスト
 │  ├─ mcp.json                # 既定 MCP サーバー (stdio / remote)
 │  └─ opencode.defaults.json  # formatter · tool_output · commands
+├─ app-skills/app-handoff/SKILL.md # デスクトップ AI アプリ登録用スキル (ファイル越しレビュー/編集)
 ├─ local-dev.sh · local-dev.ps1 # オプトイン 100% ローカル推論サーバー起動・検証・ベンチ管理
 ├─ AGENTS.md · README.md
 ```
@@ -50,10 +51,10 @@ dotagents/
 | パス / スキル | 役割 |
 | --- | --- |
 | `rules/env-and-safety.md` | 日本語応答、エンコーディング、CI/エスカレーション、実行結果引用、スキーマ移行・破壊防止、契約共通化・計測、命名 |
-| `rules/agent-mode.md` | 既定スロット委譲、同一契約プレフィックス並列バッチ、文脈排除の全体レビュー・回帰テスト、設定所有権 |
-| `handoff` | `HANDOFF.md` によるスレッド/エディター間および圧縮・再起動時の状態引継ぎ |
+| `rules/agent-mode.md` | 既定スロット委譲、自然境界分割（`<=8`/波）・`.handoff/contract.md`＋薄型ディスパッチャー1回集約、適正読取、文脈排除レビュー、設定所有権 |
+| `handoff` | `.handoff/session.md` によるスレッド/エディター間および圧縮・再起動時の状態引継ぎ |
 | `learn` | 非自明な制約・再発欠陥の抽出と設定衛生に基づく承認制 SSOT 最小差分反映 |
 | `adversarial-audit` | 9 評価軸（分解・重複・死コード・速度・電力・バグ・セキュリティ・メモリ/容量・最新安定版）の文脈排除・全体重複敵対監査と収束 |
-| `remote-audit` | 非同期リモートブリッジ経由の文脈排除・全体収束監査と新規チャット最終0件ゲート |
-| `wave-refactor` | 棚卸し・ローカル/リモート9軸全体監査・互換境界バッチ改修・報告書作成・CI完了までの反復ウェーブ改善 |
+| `app-handoff` | `.handoff/task.md` 越しのデスクトップアプリ連携（編集・設計依頼／4段階収束監査とダブルチェック最終ゲート） |
+| `wave-refactor` | 棚卸し・ローカル/アプリ9軸全体監査・互換境界バッチ改修・`.reports/wave-report.md` 作成・CI完了までの反復ウェーブ改善 |
 | `local-autonomous-dev` | オプトイン 100% ローカル自律改善ループ（計画・実装・検証・文脈排除の全体敵対的監査） |

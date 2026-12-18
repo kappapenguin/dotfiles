@@ -309,46 +309,45 @@ def _configure_local_model_entry(
         )
         compat["reasoningField"] = "reasoning_content"
         entry["compatibility"] = compat
-    if (
-        cfg.get("reasoning_effort")
-        or cfg.get("temperature") is not None
-        or cfg.get("top_p") is not None
+    mopts = (
+        copy.deepcopy(entry.get("options"))
+        if isinstance(entry.get("options"), dict)
+        else {}
+    )
+    for src, dst, is_set in (
+        ("reasoning_effort", "reasoningEffort", bool),
+        ("temperature", "temperature", lambda v: v is not None),
+        ("top_p", "topP", lambda v: v is not None),
     ):
-        mopts = (
-            copy.deepcopy(entry.get("options"))
-            if isinstance(entry.get("options"), dict)
-            else {}
-        )
-        if cfg.get("reasoning_effort"):
-            mopts["reasoningEffort"] = cfg["reasoning_effort"]
-        if cfg.get("temperature") is not None:
-            mopts["temperature"] = cfg["temperature"]
-        if cfg.get("top_p") is not None:
-            mopts["topP"] = cfg["top_p"]
+        val = cfg.get(src)
+        if is_set(val):
+            mopts[dst] = val
+        elif not merge_limits:
+            mopts.pop(dst, None)
+    if mopts:
         entry["options"] = mopts
+    elif not merge_limits:
+        entry.pop("options", None)
     limit = (
         copy.deepcopy(entry.get("limit"))
         if isinstance(entry.get("limit"), dict)
         else {}
     )
-    if cfg.get("num_ctx"):
-        ctx = int(cfg["num_ctx"])
-        prev = limit.get("context")
-        limit["context"] = (
-            max(prev, ctx)
-            if merge_limits and isinstance(prev, int) and not isinstance(prev, bool)
-            else ctx
-        )
-    if cfg.get("num_predict"):
-        out = int(cfg["num_predict"])
-        prev = limit.get("output")
-        limit["output"] = (
-            max(prev, out)
-            if merge_limits and isinstance(prev, int) and not isinstance(prev, bool)
-            else out
-        )
+    for src, dst in (("num_ctx", "context"), ("num_predict", "output")):
+        if cfg.get(src):
+            val = int(cfg[src])
+            prev = limit.get(dst)
+            limit[dst] = (
+                max(prev, val)
+                if merge_limits and isinstance(prev, int) and not isinstance(prev, bool)
+                else val
+            )
+        elif not merge_limits:
+            limit.pop(dst, None)
     if limit:
         entry["limit"] = limit
+    elif not merge_limits:
+        entry.pop("limit", None)
 
 
 def _ensure_local_providers(base_providers: dict, local_models: dict) -> dict:

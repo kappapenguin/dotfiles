@@ -8,8 +8,6 @@ __pycache__/
 Thumbs.db
 tmp/
 logs/
-HANDOFF.md
-WAVE_REPORT.md
 .venv/
 venv/
 .ruff_cache/

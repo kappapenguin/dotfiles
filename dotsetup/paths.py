@@ -111,10 +111,11 @@ def is_linked_git_worktree(repo_root: Path = None) -> bool:
 
 
 def resolve_user_path(raw: str, home: Path = None) -> Path:
+    base_home = Path(home) if home is not None else runtime.core().get_home_dir()
     if raw == "~":
-        return home if home is not None else runtime.core().get_home_dir()
-    if home is not None and raw.startswith(("~/", "~\\")):
-        return home / raw[2:]
+        return base_home
+    if raw.startswith(("~/", "~\\")):
+        return base_home / raw[2:]
     return Path(raw)
 
 
@@ -125,7 +126,9 @@ def _is_excluded_repo_file(path: Path) -> bool:
         return True
     if path.name.endswith((".pyc", ".tmp")):
         return True
-    return path.name in {".DS_Store", "Thumbs.db", "HANDOFF.md"}
+    if any(part in {".handoff", ".reports"} for part in path.parts):
+        return True
+    return path.name in {".DS_Store", "Thumbs.db"}
 
 
 def _filter_git_files(root, files, run_git):
@@ -148,6 +151,8 @@ def _filter_git_files(root, files, run_git):
 def _walk_repo_files(root):
     ignored_dirs = {
         ".git",
+        ".handoff",
+        ".reports",
         "__pycache__",
         ".ruff_cache",
         "tmp",
@@ -199,6 +204,6 @@ def _shell_files(repo_files: list) -> list:
         p
         for p in repo_files
         if (p == runtime.repo_root() / "setup")
-        or (p.suffix == ".sh")
+        or (p.suffix.lower() == ".sh")
         or (p.parent == hooks_dir and p.suffix == "")
     ]

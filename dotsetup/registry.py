@@ -6,6 +6,7 @@ import sys
 
 from . import runtime
 from .bytesio import write_utf8_no_bom
+from .jsonc import strict_json_loads
 from .links import link_points_to
 from .paths import get_nvim_link_path
 from .targets import sync_dotagents
@@ -83,7 +84,7 @@ def read_saved_state():
     if not state_path.is_file():
         return False, [], dict(default_opts)
     try:
-        data = json.loads(runtime.core().read_utf8(state_path))
+        data = strict_json_loads(runtime.core().read_utf8(state_path))
         if not isinstance(data, dict) or "modules" not in data:
             return False, [], dict(default_opts)
         raw = data["modules"]
@@ -123,7 +124,7 @@ def write_saved_state(modules: list, skip_claude: bool, skip_hook: bool):
     existing = {}
     if state_path.is_file():
         try:
-            loaded = json.loads(runtime.core().read_utf8(state_path))
+            loaded = strict_json_loads(runtime.core().read_utf8(state_path))
             if isinstance(loaded, dict):
                 existing = loaded
         except Exception:

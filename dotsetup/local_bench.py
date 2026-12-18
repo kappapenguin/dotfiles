@@ -1,14 +1,15 @@
 """Local inference SSE benchmark and GPU power telemetry."""
 
 import json
+import math
 import statistics
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 
 from . import runtime
+from .jsonc import strict_json_loads
 from .opencode import _strip_provider_prefix
 
 
@@ -21,22 +22,36 @@ def _parse_sse_stream(resp, t0: float) -> dict:
         body = line[5:].strip()
         if body == "[DONE]":
             break
-        ev = json.loads(body)
+        ev = strict_json_loads(body)
+        if not isinstance(ev, dict):
+            continue
         usage = ev.get("usage")
-        if isinstance(usage, dict) and usage.get("completion_tokens"):
-            comp_tokens = int(usage["completion_tokens"])
-        choices = ev.get("choices") or []
-        if choices:
-            delta = choices[0].get("delta") or {}
+        if isinstance(usage, dict):
+            completion_tokens = usage.get("completion_tokens")
             if (
-                delta.get("content")
-                or delta.get("reasoning_content")
-                or delta.get("reasoning")
-                or delta.get("tool_calls")
+                isinstance(completion_tokens, int)
+                and not isinstance(completion_tokens, bool)
+                and completion_tokens > 0
             ):
-                if t_first is None:
-                    t_first = time.perf_counter()
-                chunks += 1
+                comp_tokens = completion_tokens
+        choices = ev.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        if (
+            delta.get("content")
+            or delta.get("reasoning_content")
+            or delta.get("reasoning")
+            or delta.get("tool_calls")
+        ):
+            if t_first is None:
+                t_first = time.perf_counter()
+            chunks += 1
     t_end = time.perf_counter()
     ttft = round((t_first - t0) if t_first is not None else (t_end - t0), 3)
     tokens = comp_tokens or chunks
@@ -77,7 +92,8 @@ def _bench_sse_chat(
         headers={"Content-Type": "application/json"},
     )
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=180) as resp:
         return _parse_sse_stream(resp, t0)
 
 
@@ -108,13 +124,17 @@ def query_gpu_power_info() -> dict:
     if len(parts) < 3:
         return {}
     try:
-        return {
-            "power_w": float(parts[0]),
-            "pstate": parts[1],
-            "temp_c": int(float(parts[2])),
-        }
-    except ValueError:
+        power_w = float(parts[0])
+        temp_f = float(parts[2])
+    except (ValueError, OverflowError):
         return {}
+    if not math.isfinite(power_w) or power_w < 0 or not math.isfinite(temp_f):
+        return {}
+    return {
+        "power_w": power_w,
+        "pstate": parts[1],
+        "temp_c": int(temp_f),
+    }
 
 
 def _print_openai_bench_summary(results: dict, mem_warm, min_free_ram: int):
@@ -135,7 +155,17 @@ def _print_openai_bench_summary(results: dict, mem_warm, min_free_ram: int):
     steady_delta = (
         mem_after["commit_used_mib"] - (mem_warm or mem_after)["commit_used_mib"]
     )
-    tok_per_j = round(coder_med / power["power_w"], 2) if power.get("power_w") else 0.0
+    power_w = power.get("power_w")
+    try:
+        valid_power = (
+            isinstance(power_w, (int, float))
+            and not isinstance(power_w, bool)
+            and math.isfinite(power_w)
+            and power_w > 0
+        )
+    except OverflowError:
+        valid_power = False
+    tok_per_j = round(coder_med / power_w, 2) if valid_power else 0.0
     print(
         f"[MEM] steady_commit_delta={steady_delta} MiB | min_free_ram={min_free_ram} MiB | vram={vram}"
     )
@@ -148,21 +178,22 @@ def _run_openai_benchmark(manifest: dict, rounds: int) -> int:
         (manifest.get("runtime") or {}).get("api_host") or "http://127.0.0.1:8080"
     ).rstrip("/")
     worker = manifest.get("worker") or {}
-    model_id = str(
-        worker.get("base_model")
-        or _strip_provider_prefix(str(worker.get("model") or ""))
-    )
+    orchestrator = manifest.get("orchestrator") or worker
+    worker_base = str(worker.get("base_model") or "").strip()
+    root_base = str(orchestrator.get("base_model") or "").strip()
+    root_model_id = root_base or worker_base or "qwen4-35b-a3b"
+    coder_model_id = worker_base or root_model_id
     results = {"root_fast": [], "coder_think": []}
     mem_warm, min_free_ram = None, 10**9
     try:
         for idx in range(rounds + 1):
             tag = "warmup" if idx == 0 else f"round-{idx}"
             r1 = lm._bench_sse_chat(
-                host, model_id, "日本語で1行だけ簡潔に応答せよ。", 96, "none"
+                host, root_model_id, "日本語で1行だけ簡潔に応答せよ。", 96, "none"
             )
             r2 = lm._bench_sse_chat(
                 host,
-                model_id,
+                coder_model_id,
                 "Write a 12-line Python function to compute Fibonacci iteratively with type hints.",
                 512,
                 "low",
@@ -175,9 +206,9 @@ def _run_openai_benchmark(manifest: dict, rounds: int) -> int:
                 results["root_fast"].append(r1)
                 results["coder_think"].append(r2)
             print(f"[{tag}] root_fast={r1} | coder_think={r2}")
-        ok_tc, tc_detail = lm._smoke_test_tool_call(host, model_id, effort="none")
+        ok_tc, tc_detail = lm._smoke_test_tool_call(host, coder_model_id, effort="none")
         print(f"[TOOL] {'PASS' if ok_tc else 'FAIL'} {tc_detail}")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except lm._HTTP_ERRORS as exc:
         print(f"[ERROR] Benchmark failed: {exc}", file=sys.stderr)
         return 1
     _print_openai_bench_summary(results, mem_warm, min_free_ram)
@@ -217,7 +248,7 @@ def run_benchmark(manifest: dict, rounds: int = 2, skip_preflight: bool = False)
                 results[root_key].append(r1)
                 results[coder_key].append(r2)
             print(f"[{tag}] root={r1} | coder={r2}")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except lm._HTTP_ERRORS as exc:
         print(f"[ERROR] Benchmark failed: {exc}", file=sys.stderr)
         return 1
     mem_after = lm.query_system_memory_mib()

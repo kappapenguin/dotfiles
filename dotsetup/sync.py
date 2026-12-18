@@ -9,7 +9,7 @@ from .bytesio import (
     _is_sensitive_config_name,
     _prune_old_backups,
     backup_file_copy,
-    has_bom_bytes,
+    has_any_bom_bytes,
     write_utf8_no_bom,
 )
 from .jsonc import _json_equal
@@ -54,17 +54,19 @@ def _check_sync_file_status(
     matches: bool,
     check_only: bool,
     ok_detail: str,
+    has_cr: bool = False,
 ):
     if exists:
-        if (not has_bom_flag) and matches:
+        if (not has_bom_flag) and (not has_cr) and matches:
             return _row(component, path, "[OK]", ok_detail)
         if check_only:
-            return _row(
-                component,
-                path,
-                "[PENDING]",
-                "Unexpected BOM" if has_bom_flag else "Content differs",
-            )
+            if has_bom_flag:
+                detail = "Unexpected BOM"
+            elif has_cr:
+                detail = "Unexpected CR line endings"
+            else:
+                detail = "Content differs"
+            return _row(component, path, "[PENDING]", detail)
     elif check_only:
         return _row(component, path, "[PENDING]", "File missing")
     return None
@@ -114,6 +116,7 @@ def sync_json_object(
     ok_detail: str = "Content matches",
     create_detail: str = "Written (UTF-8, no BOM)",
     update_detail: str = "Written (UTF-8, no BOM)",
+    require_lf: bool = False,
 ):
     if state["error"]:
         return _row(
@@ -128,9 +131,10 @@ def sync_json_object(
         path,
         exists,
         state["has_bom"],
-        _json_equal(state["obj"], desired),
+        (not state.get("is_empty")) and _json_equal(state["obj"], desired),
         check_only,
         ok_detail,
+        has_cr=require_lf and bool(state.get("has_cr")),
     )
     if row is not None:
         row = _tighten_json_permissions(component, path, check_only, row)
@@ -173,10 +177,11 @@ def sync_text_file(
             component,
             path,
             True,
-            has_bom_bytes(raw),
+            has_any_bom_bytes(raw),
             raw == desired_text.encode("utf-8"),
             check_only,
             ok_detail,
+            has_cr=b"\r" in raw,
         )
         if row is not None:
             if not check_only and backup:

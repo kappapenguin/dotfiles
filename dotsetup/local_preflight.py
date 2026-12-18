@@ -1,14 +1,24 @@
 """Local inference preflight checks, tool-call smoke tests, and provisioning."""
 
-import json
 import sys
 import tempfile
 import time
-import urllib.error
 from pathlib import Path
 
 from . import runtime
+from .jsonc import strict_json_loads
 from .opencode import _strip_provider_prefix
+
+
+def _strict_model_names(items, key: str) -> set:
+    names = set()
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            names.add(value.strip())
+    return names
 
 
 def _required_ollama_aliases(manifest: dict) -> list:
@@ -24,12 +34,35 @@ def _required_ollama_aliases(manifest: dict) -> list:
     return aliases
 
 
+def _is_strict_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _ollama_model_on_gpu(model) -> bool:
+    if not isinstance(model, dict):
+        return False
+    size = model.get("size")
+    size_vram = model.get("size_vram")
+    return (
+        _is_strict_int(size)
+        and size > 0
+        and _is_strict_int(size_vram)
+        and size_vram == size
+    )
+
+
 def _check_ollama_ps_and_vram(vram: dict, ps_models: list, rt: dict) -> list:
     checks = []
     min_vram = int(rt.get("min_free_vram_mib", 13500))
     max_vram = int(rt.get("max_vram_mib", 14100))
     max_loaded = int(rt.get("max_loaded_models", 1))
-    ollama_vram = sum(int(m.get("size_vram") or 0) for m in ps_models) // (1024 * 1024)
+    ollama_vram = sum(
+        m["size_vram"]
+        for m in ps_models
+        if isinstance(m, dict)
+        and _is_strict_int(m.get("size_vram"))
+        and m["size_vram"] >= 0
+    ) // (1024 * 1024)
     if vram:
         reclaimable = min(vram["used_vram_mib"], ollama_vram)
         eff_free = vram["free_vram_mib"] + reclaimable
@@ -48,9 +81,7 @@ def _check_ollama_ps_and_vram(vram: dict, ps_models: list, rt: dict) -> list:
                 f"Ollama loaded models={len(ps_models)} (max {max_loaded})",
             )
         )
-        no_spill = all(
-            int(m.get("size_vram") or 0) == int(m.get("size") or 0) for m in ps_models
-        )
+        no_spill = all(_ollama_model_on_gpu(m) for m in ps_models)
         checks.append((no_spill, "Ollama loaded models 100% GPU (0% CPU spill)"))
         checks.append(
             (
@@ -83,24 +114,36 @@ def _probe_external_engine(manifest: dict) -> tuple:
     engine = lm._engine_kind(manifest)
     host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
     loaded, detail, served_ids, models_err = False, "", set(), ""
+    if engine == "strata":
+        basalt_ok, basalt_h = lm._is_basalt_loaded(host)
+        if basalt_ok or isinstance(basalt_h, dict):
+            return (
+                False,
+                "Basalt is serving on api_host; stop Basalt first",
+                set(),
+                "",
+            )
     if engine == "basalt":
         try:
             h = lm._http_json(f"{host}/health", timeout=3)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except lm._HTTP_ERRORS as exc:
             return False, f"unreachable ({exc})", set(), ""
-        loaded = bool(h.get("loaded"))
+        if not isinstance(h, dict) or not isinstance(h.get("loaded"), bool):
+            return False, "invalid /health response", set(), ""
+        loaded = h["loaded"]
         detail = f"loaded={loaded}"
         if not loaded:
             return loaded, detail, served_ids, models_err
     try:
-        data = lm._http_json(f"{host}/v1/models", timeout=3).get("data") or []
-        served_ids = {str(m.get("id") or "") for m in data if isinstance(m, dict)}
+        models_payload = lm._http_json(f"{host}/v1/models", timeout=3)
+        data = models_payload.get("data") if isinstance(models_payload, dict) else None
+        served_ids = _strict_model_names(data, "id")
         if engine != "basalt":
             loaded = bool(served_ids)
             detail = f"models={len(served_ids)}"
         elif not served_ids:
             models_err = "empty model list"
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except lm._HTTP_ERRORS as exc:
         models_err = str(exc)
         if engine != "basalt":
             detail = f"unreachable ({exc})"
@@ -168,15 +211,19 @@ def check_preflight(manifest: dict) -> tuple:
     is_external = lm._engine_kind(manifest) in ("basalt", "strata")
     try:
         if not is_external:
-            tags_names = {
-                m.get("name", "")
-                for m in (
-                    lm._http_json(f"{ollama_host}/api/tags", timeout=1).get("models")
-                    or []
-                )
-            }
-        ps_models = lm._http_json(f"{ollama_host}/api/ps", timeout=1).get("models") or []
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+            tags_payload = lm._http_json(f"{ollama_host}/api/tags", timeout=1)
+            tags_models = (
+                tags_payload.get("models") if isinstance(tags_payload, dict) else None
+            )
+            tags_names = _strict_model_names(tags_models, "name")
+        ps_payload = lm._http_json(f"{ollama_host}/api/ps", timeout=1)
+        ps_raw = ps_payload.get("models") if isinstance(ps_payload, dict) else None
+        ps_models = (
+            [m for m in ps_raw if isinstance(m, dict)]
+            if isinstance(ps_raw, list)
+            else []
+        )
+    except lm._HTTP_ERRORS as exc:
         ollama_err = str(exc)
     if is_external:
         checks = lm._check_external_engine_preflight(manifest, vram, ram, ps_models)
@@ -185,7 +232,14 @@ def check_preflight(manifest: dict) -> tuple:
     checks = _check_ollama_ps_and_vram(vram, ps_models, rt)
     api_host = str(rt.get("api_host") or "").rstrip("/")
     if api_host:
-        ext_loaded, _ = lm._is_basalt_loaded(api_host)
+        ext_loaded, health = lm._is_basalt_loaded(api_host)
+        if not ext_loaded and health is None:
+            try:
+                payload = lm._http_json(f"{api_host}/v1/models", timeout=1)
+                data = payload.get("data") if isinstance(payload, dict) else None
+                ext_loaded = bool(_strict_model_names(data, "id"))
+            except lm._HTTP_ERRORS:
+                ext_loaded = False
         checks.append(
             (not ext_loaded, f"No external api_host VRAM collision at {api_host}")
         )
@@ -212,7 +266,7 @@ def _validate_ping_tool_calls(calls: list) -> bool:
         return False
     raw_args = fn.get("arguments")
     try:
-        parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        parsed = strict_json_loads(raw_args) if isinstance(raw_args, str) else raw_args
     except (TypeError, ValueError):
         return False
     return isinstance(parsed, dict) and isinstance(parsed.get("value"), str)
@@ -249,8 +303,15 @@ def _smoke_test_tool_call(host: str, model_id: str, effort: str = "none") -> tup
         t0 = time.perf_counter()
         res = lm._http_json(f"{host}/v1/chat/completions", payload=payload, timeout=120)
         dt = round(time.perf_counter() - t0, 2)
-        msg = ((res.get("choices") or [{}])[0]).get("message") or {}
-        calls = msg.get("tool_calls") or []
+        if not isinstance(res, dict):
+            return False, f"{model_id} (effort={effort}): invalid response ({dt}s)"
+        choices = res.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices else {}
+        first = first if isinstance(first, dict) else {}
+        msg = first.get("message")
+        msg = msg if isinstance(msg, dict) else {}
+        calls = msg.get("tool_calls")
+        calls = calls if isinstance(calls, list) else []
         valid = _validate_ping_tool_calls(calls)
         return (
             valid,
@@ -265,6 +326,7 @@ def _provision_external_models(
 ) -> int:
     lm = runtime.local_mode_mod()
     rt = manifest.get("runtime") or {}
+    stopped = False
     if lm._engine_kind(manifest) == "basalt":
         _, cfg_path = lm._resolve_basalt_paths()
         if sync_cfg or not cfg_path.is_file():
@@ -276,7 +338,10 @@ def _provision_external_models(
             if changed:
                 print(f"[UPDATED] Basalt config synced: {cfg_path}")
                 lm._stop_local_servers(manifest)
-    ok_srv, err = lm._ensure_local_server(manifest, skip_preflight=skip_preflight)
+                stopped = True
+    ok_srv, err = lm._ensure_local_server(
+        manifest, skip_preflight=skip_preflight, reclaim_grace=stopped
+    )
     if not ok_srv:
         print(f"[ERROR] {err}", file=sys.stderr)
         return 1
@@ -331,6 +396,8 @@ def _provision_ollama_alias(
             != 0
         ):
             return 1
+        existing.add(base)
+        existing.add(f"{base}:latest")
     mf = lm.build_modelfile(slot, use_fallback=fb)
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", suffix=".Modelfile", delete=False
@@ -365,7 +432,8 @@ def _provision_ollama_models(
         print(f"[ERROR] {tags_or_err}", file=sys.stderr)
         return 1
     ollama_env = lm.build_ollama_env(manifest)
-    existing = {m.get("name", "") for m in (tags_or_err.get("models") or [])}
+    tags_models = tags_or_err.get("models") if isinstance(tags_or_err, dict) else None
+    existing = _strict_model_names(tags_models, "name")
     seen = set()
     for role in lm._LOCAL_SLOTS:
         slot = manifest.get(role) or {}

@@ -1,6 +1,6 @@
 ---
 name: learn
-description: Distill lessons into gated rule/skill diffs. Don't use for code, docs, or HANDOFF.md.
+description: Distill lessons into gated rule/skill diffs. Don't use for code, docs, or .handoff/.
 ---
 
 1. **Filter (Default NOOP)**: check explicit args, else user overrides, multi-attempt `failed -> fixed` causes, and recurring audit defects/bottlenecks. Drop model-known facts, tool schemas, harness prompts, code/doc-readable or test/linter/hook-enforced rules, one-offs, env glitches, local paths, and secrets/PII. Keep only mistakes a fresh agent reading repo + config would repeat (1-3 items; if 0, reply in one line and stop).

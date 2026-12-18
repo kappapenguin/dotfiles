@@ -5,8 +5,8 @@ if [ "${DOTFILES_SKIP_HOOK:-0}" = "1" ]; then
   exit 0
 fi
 
-HOOK_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-REPO_ROOT="$(cd -- "$HOOK_DIR/.." && pwd -P)"
+HOOK_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
+REPO_ROOT="$(CDPATH='' cd -- "$HOOK_DIR/.." && pwd -P)"
 
 if [ ! -f "$REPO_ROOT/.dotfiles-state.json" ]; then
   exit 0

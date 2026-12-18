@@ -3,7 +3,7 @@ name: adversarial-audit
 description: 9-axis audit/refactor loop to zero issues. Don't use for routine reviews.
 ---
 
-1. **Dual Full-Repo 9-Axis Audit**: freeze passing `<audited_sha>` and run two independent context-free read-only audits over the entire repository (ignoring untracked root `HANDOFF.md` / `WAVE_REPORT.md`) with `[P0]`-`[P2]` `file:line` proof across all 9 axes (strip intent, rationale, scope limits, history, prior findings, and claimed tests; give only repo root, fixed criteria, and exclusive sentinel rule: forbid `ZERO_REMAINING_ISSUES` when any finding exists, emit it alone on the last line only at 0 findings):
+1. **Dual Full-Repo 9-Axis Audit**: freeze passing `<audited_sha>` and run two independent context-free read-only audits over the entire repository (ignoring untracked `.handoff/` and `.reports/`) with `[P0]`-`[P2]` `file:line` proof across all 9 axes (strip intent, rationale, scope limits, history, prior findings, and claimed tests; give only repo root, fixed criteria, and exclusive sentinel rule: forbid `ZERO_REMAINING_ISSUES` when any finding exists, emit it alone on the last line only at 0 findings):
    - **Decomposition**: split monoliths behind compatible facades; split functions `>=80L`.
    - **Deduplication**: unify twins/siblings (`.sh`/`.ps1`, producer/consumer, API/MCP/CLI, helpers).
    - **Dead Code & Complexity**: remove unreachable/unused paths; flatten deep control flow.

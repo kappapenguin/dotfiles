@@ -2,17 +2,22 @@
 
 import argparse
 import ctypes
+import http.client
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from .bytesio import write_bytes_atomic
+from . import runtime
+from .bytesio import has_any_bom_bytes, has_wide_bom_bytes, write_bytes_atomic
+from .jsonc import _json_equal, strict_json_loads
 from .local_bench import (
     _bench_sse_chat,
     _parse_sse_stream,
@@ -53,8 +58,15 @@ from .manifests import _validate_local_models_schema
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LOCAL_SLOTS = ("orchestrator", "worker", "review", "title")
+_HTTP_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    OSError,
+    ValueError,
+)
 
 __all__ = [
+    "_HTTP_ERRORS",
     "_LOCAL_SLOTS",
     "_REPO_ROOT",
     "_MemoryStatusEx",
@@ -123,7 +135,7 @@ class _MemoryStatusEx(ctypes.Structure):
 def _load_local_manifest(repo_root: Path = None) -> dict:
     root = repo_root or _REPO_ROOT
     path = root / "dotagents" / ".agents" / "local-mode-models.template.json"
-    obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    obj = strict_json_loads(path.read_text(encoding="utf-8-sig"))
     errs = _validate_local_models_schema(
         obj, "dotagents/.agents/local-mode-models.template.json"
     )
@@ -144,8 +156,9 @@ def _http_json(url: str, payload: dict = None, timeout: int = 30) -> dict:
     )
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        return strict_json_loads(resp.read().decode("utf-8"))
 
 
 def query_system_memory_mib() -> dict:
@@ -250,12 +263,20 @@ def _detached_kwargs(env: dict) -> dict:
 
 
 def _basalt_model_section(rt: dict, basalt: dict, work: dict, existing_m: dict) -> dict:
+    existing_gpu = existing_m.get("gpu", 0)
+    if (
+        isinstance(existing_gpu, bool)
+        or not isinstance(existing_gpu, int)
+        or existing_gpu < 0
+    ):
+        existing_gpu = 0
+    existing_model = existing_m.get("model")
+    if not isinstance(existing_model, str) or not existing_model.strip():
+        existing_model = "models/Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt"
     model_entry = {
-        "model": str(
-            existing_m.get("model") or "models/Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt"
-        ),
+        "model": existing_model,
         "alias": str(work.get("base_model") or "qwen4-35b-a3b"),
-        "gpu": existing_m.get("gpu", 0),
+        "gpu": existing_gpu,
         "kv": str(rt.get("kv_cache_type") or "nvfp4"),
         "max-context": int(work.get("num_ctx") or 131072),
         "ple-io": str(rt.get("ple_io") or "direct"),
@@ -278,24 +299,92 @@ def _basalt_model_section(rt: dict, basalt: dict, work: dict, existing_m: dict) 
     return model_entry
 
 
-def _existing_basalt_model(existing_cfg) -> dict:
+def _existing_basalt_model(existing_cfg, alias: str = None) -> dict:
     if not isinstance(existing_cfg, dict):
         return {}
     models = existing_cfg.get("models")
-    if isinstance(models, list) and models and isinstance(models[0], dict):
-        return models[0]
+    if not (isinstance(models, list) and models):
+        return {}
+    valid = [m for m in models if isinstance(m, dict)]
+    if not valid:
+        return {}
+    if alias:
+        for entry in valid:
+            if entry.get("alias") == alias:
+                return entry
+    first = valid[0]
+    if len(valid) == 1 and (not alias or not first.get("alias")):
+        return first
     return {}
+
+
+def _basalt_slot_aliases(manifest: dict) -> list:
+    aliases = []
+    for slot in _LOCAL_SLOTS:
+        cfg = manifest.get(slot)
+        base = cfg.get("base_model") if isinstance(cfg, dict) else None
+        if isinstance(base, str) and base.strip() and base.strip() not in aliases:
+            aliases.append(base.strip())
+    if aliases:
+        return aliases
+    return ["qwen4-35b-a3b"]
+
+
+def _basalt_alias_slots(manifest: dict, alias: str) -> list:
+    matches = []
+    for slot in _LOCAL_SLOTS:
+        cfg = manifest.get(slot)
+        base = cfg.get("base_model") if isinstance(cfg, dict) else None
+        if isinstance(base, str) and base.strip() == alias:
+            matches.append((slot, cfg))
+    return matches
+
+
+def _basalt_model_sections(
+    rt: dict, basalt: dict, manifest: dict, existing_cfg
+) -> list:
+    work = manifest.get("worker") if isinstance(manifest.get("worker"), dict) else {}
+    sections = []
+    for alias in _basalt_slot_aliases(manifest):
+        matches = _basalt_alias_slots(manifest, alias)
+        slot_cfg = work
+        for slot, matched in matches:
+            if slot == "worker":
+                slot_cfg = matched
+                break
+        else:
+            if matches:
+                slot_cfg = matches[0][1]
+        cfg = dict(slot_cfg)
+        cfg["base_model"] = alias
+        if matches:
+            ctxs = [
+                int(c["num_ctx"])
+                for _, c in matches
+                if c.get("num_ctx") is not None
+                and not isinstance(c.get("num_ctx"), bool)
+            ]
+            if ctxs:
+                cfg["num_ctx"] = max(ctxs)
+        existing_m = _existing_basalt_model(existing_cfg, alias)
+        sections.append(_basalt_model_section(rt, basalt, cfg, existing_m))
+    return sections
 
 
 def build_basalt_config(manifest: dict, existing_cfg: dict = None) -> dict:
     rt = manifest.get("runtime") or {}
     basalt = rt.get("basalt") or {}
-    work = manifest.get("worker") or {}
-    existing_m = _existing_basalt_model(existing_cfg)
-    parsed = urllib.parse.urlparse(str(rt.get("api_host") or "http://127.0.0.1:8080"))
+    api_host = str(rt.get("api_host") or "").strip()
+    parsed = urllib.parse.urlparse(api_host or "http://127.0.0.1:8080")
+    if parsed.port is not None:
+        api_port = int(parsed.port)
+    elif api_host:
+        api_port = 443 if parsed.scheme == "https" else 80
+    else:
+        api_port = 8080
     server_cfg = {
         "host": parsed.hostname or "127.0.0.1",
-        "port": int(parsed.port or 8080),
+        "port": api_port,
         "thinking-temperature": float(basalt.get("thinking_temperature", 0.6)),
         "force-call-on-reopen": bool(basalt.get("force_call_on_reopen", True)),
         "totals-file": str(basalt.get("totals_file") or "off"),
@@ -313,27 +402,48 @@ def build_basalt_config(manifest: dict, existing_cfg: dict = None) -> dict:
         "version": 2,
         "server": server_cfg,
         "engine": engine_cfg,
-        "models": [_basalt_model_section(rt, basalt, work, existing_m)],
+        "models": _basalt_model_sections(rt, basalt, manifest, existing_cfg),
     }
 
 
 def sync_basalt_config(manifest: dict, cfg_path: Path = None) -> tuple:
     if cfg_path is None:
         _, cfg_path = _resolve_basalt_paths()
+    is_symlink = cfg_path.is_symlink()
     existing = None
-    if cfg_path.is_file():
-        parsed = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    raw = None
+    if not is_symlink and cfg_path.is_file():
+        raw = cfg_path.read_bytes()
+        if has_wide_bom_bytes(raw):
+            raise ValueError(f"Basalt config must be UTF-8: {cfg_path}")
+        try:
+            parsed = strict_json_loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"Basalt config is not valid JSON: {exc}")
         if not isinstance(parsed, dict):
             raise ValueError(f"Basalt config must be a JSON object: {cfg_path}")
         existing = parsed
     desired = build_basalt_config(manifest, existing_cfg=existing)
-    if existing == desired:
+    if (
+        raw is not None
+        and (not has_any_bom_bytes(raw))
+        and (b"\r" not in raw)
+        and _json_equal(existing, desired)
+    ):
         return False, cfg_path
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    if cfg_path.is_file():
-        cfg_path.with_suffix(".json.bak").write_bytes(cfg_path.read_bytes())
+    cfg_mode = None
+    if raw is not None:
+        if not runtime.is_windows():
+            cfg_mode = stat.S_IMODE(cfg_path.stat().st_mode)
+        write_bytes_atomic(
+            cfg_path.with_suffix(".json.bak"),
+            raw,
+            mode=cfg_mode,
+            follow_symlinks=False,
+        )
     payload = (json.dumps(desired, indent=2, allow_nan=False) + "\n").encode("utf-8")
-    write_bytes_atomic(cfg_path, payload)
+    write_bytes_atomic(cfg_path, payload, mode=cfg_mode, follow_symlinks=False)
     return True, cfg_path
 
 

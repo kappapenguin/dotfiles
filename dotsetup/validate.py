@@ -1,9 +1,8 @@
 """Repository and global validation entry point."""
 
-import json
-
 from . import registry, runtime, validate_docs, validate_repo
-from .bytesio import _read_cached_bytes, has_bom, has_bom_bytes
+from .bytesio import _read_cached_bytes, has_any_bom_bytes, has_bom
+from .jsonc import strict_json_loads
 from .manifests import (
     load_dotagents_defaults,
     load_dotagents_local_models,
@@ -94,9 +93,9 @@ def _validate_markdownlint_config(assert_true):
         cache = runtime.validation_cache()
         raw_cache = cache["raw"] if cache is not None else None
         raw = _read_cached_bytes(ml_cfg, raw_cache)
-        valid = not has_bom_bytes(raw)
+        valid = not has_any_bom_bytes(raw)
         if valid:
-            parsed = json.loads(raw.decode("utf-8"))
+            parsed = strict_json_loads(raw.decode("utf-8"))
             valid = isinstance(parsed, dict)
     except Exception:
         valid = False
@@ -183,7 +182,6 @@ def _run_repo_validations(dot_root, repo_files, val_cache, assert_true):
     validate_repo._validate_encodings_and_git(
         repo_files, assert_true, raw_cache=val_cache["raw"]
     )
-    val_cache["raw"] = {}
 
 
 def run_validate(skip_global: bool) -> int:

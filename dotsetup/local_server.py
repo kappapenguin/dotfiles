@@ -1,20 +1,23 @@
 """Local inference server lifecycle (Basalt, Strata, Ollama start/stop/evict)."""
 
+import os
 import subprocess
-import urllib.error
 import urllib.parse
 from pathlib import Path
 
 from . import runtime
+from .paths import get_home_dir
 
 
 def _is_basalt_loaded(host: str) -> tuple:
     lm = runtime.local_mode_mod()
     try:
         h = lm._http_json(f"{host}/health", timeout=3)
-        return bool(h.get("loaded")), h
-    except (urllib.error.URLError, OSError, ValueError):
+    except lm._HTTP_ERRORS:
         return False, None
+    if not isinstance(h, dict) or not isinstance(h.get("loaded"), bool):
+        return False, None
+    return h["loaded"], h
 
 
 def _evict_conflicting_vram(manifest: dict) -> list:
@@ -23,13 +26,19 @@ def _evict_conflicting_vram(manifest: dict) -> list:
     ollama_host = str(rt.get("ollama_host") or "http://127.0.0.1:11434").rstrip("/")
     unloaded = []
     try:
-        ps_models = lm._http_json(f"{ollama_host}/api/ps", timeout=1).get("models") or []
-    except (urllib.error.URLError, OSError, ValueError):
+        ps_payload = lm._http_json(f"{ollama_host}/api/ps", timeout=1)
+        ps_models = ps_payload.get("models") if isinstance(ps_payload, dict) else None
+        if not isinstance(ps_models, list):
+            ps_models = []
+    except lm._HTTP_ERRORS:
         ps_models = []
     for m in ps_models:
-        name = m.get("name")
-        if not name:
+        if not isinstance(m, dict):
             continue
+        name = m.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip()
         try:
             lm._http_json(
                 f"{ollama_host}/api/generate",
@@ -37,12 +46,12 @@ def _evict_conflicting_vram(manifest: dict) -> list:
                 timeout=10,
             )
             unloaded.append(name)
-        except (urllib.error.URLError, OSError, ValueError):
+        except lm._HTTP_ERRORS:
             pass
     if lm._engine_kind(manifest) == "basalt":
         api_host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
-        basalt_ok, _ = lm._is_basalt_loaded(api_host)
-        if not basalt_ok:
+        basalt_ok, basalt_h = lm._is_basalt_loaded(api_host)
+        if not (basalt_ok or isinstance(basalt_h, dict)):
             try:
                 lm._http_json(f"{api_host}/v1/models", timeout=2)
                 strata_exe = lm.shutil.which("strata")
@@ -53,22 +62,20 @@ def _evict_conflicting_vram(manifest: dict) -> list:
                         timeout=30,
                     )
                     unloaded.append(f"strata:{profile}")
-            except (
-                urllib.error.URLError,
-                OSError,
-                ValueError,
-                subprocess.TimeoutExpired,
-            ):
+            except lm._HTTP_ERRORS + (subprocess.TimeoutExpired,):
                 pass
     return unloaded
 
 
-def _check_cold_memory_budget(manifest: dict, evicted: bool = False) -> tuple:
+def _check_cold_memory_budget(
+    manifest: dict, evicted: bool = False, reclaim_grace: bool = False
+) -> tuple:
     lm = runtime.local_mode_mod()
     rt = manifest.get("runtime") or {}
     min_vram = int(rt.get("min_free_vram_mib", 13500))
     min_ram = int(rt.get("min_free_ram_mib", 12288))
-    deadline = lm.time.monotonic() + (2.0 if evicted else 0.0)
+    wait = evicted or reclaim_grace
+    deadline = lm.time.monotonic() + (2.0 if wait else 0.0)
     while True:
         vram = lm.query_gpu_vram_mib()
         ram = lm.query_system_memory_mib()
@@ -120,23 +127,31 @@ def _resolve_basalt_paths() -> tuple:
     base_dir = (
         Path(local_app) / "Basalt"
         if (lm.sys.platform == "win32" and local_app)
-        else (Path.home() / ".local" / "share" / "basalt")
+        else (get_home_dir() / ".local" / "share" / "basalt")
     )
     name = "basalt.exe" if lm.sys.platform == "win32" else "basalt"
     exe = None
     if env_bin:
-        cand = Path(env_bin).resolve()
-        if cand.is_file():
-            exe = cand
-        elif lm.shutil.which(env_bin):
-            exe = Path(lm.shutil.which(env_bin)).resolve()
-    if not exe:
+        cand = Path(os.path.expandvars(env_bin)).expanduser()
+        resolved = cand.resolve()
+        if resolved.is_file():
+            exe = resolved
+        else:
+            found_bin = lm.shutil.which(str(cand))
+            if found_bin:
+                exe = Path(found_bin).resolve()
+    else:
         found = lm.shutil.which(name) or lm.shutil.which("basalt")
         if found:
             exe = Path(found).resolve()
         elif base_dir.is_dir():
             exe = _find_basalt_binary(base_dir, name)
-    cfg = (Path(env_cfg) if env_cfg else (base_dir / "basalt_config.json")).resolve()
+    cfg_raw = (
+        Path(os.path.expandvars(env_cfg)).expanduser()
+        if env_cfg
+        else base_dir / "basalt_config.json"
+    )
+    cfg = Path(os.path.abspath(str(cfg_raw)))
     return exe, cfg
 
 
@@ -194,6 +209,7 @@ def _ensure_basalt_server(
     manifest: dict,
     timeout_s: float = 120.0,
     skip_preflight: bool = False,
+    reclaim_grace: bool = False,
 ) -> tuple:
     lm = runtime.local_mode_mod()
     host = str(
@@ -202,11 +218,18 @@ def _ensure_basalt_server(
     loaded, h = lm._is_basalt_loaded(host)
     if loaded:
         return True, h
-    evicted = bool(lm._evict_conflicting_vram(manifest))
+    evicted_list = lm._evict_conflicting_vram(manifest)
+    evicted = bool(evicted_list)
     if not skip_preflight:
-        mem_ok, mem_err = lm._check_cold_memory_budget(manifest, evicted=evicted)
+        mem_ok, mem_err = lm._check_cold_memory_budget(
+            manifest, evicted=evicted, reclaim_grace=reclaim_grace
+        )
         if not mem_ok:
             return False, mem_err
+    if evicted_list:
+        loaded, h = lm._is_basalt_loaded(host)
+        if loaded:
+            return True, h
     if isinstance(h, dict):
         wire_id = str(
             (manifest.get("worker") or {}).get("base_model") or "qwen4-35b-a3b"
@@ -228,7 +251,9 @@ def _ensure_basalt_server(
     if cfg.parent.is_dir():
         popen_kw["cwd"] = str(cfg.parent)
     try:
-        proc = lm.subprocess.Popen([str(exe), "serve", "--config", str(cfg)], **popen_kw)
+        proc = lm.subprocess.Popen(
+            [str(exe), "serve", "--config", str(cfg)], **popen_kw
+        )
     except OSError as exc:
         return False, f"failed to start Basalt server: {exc}"
     try:
@@ -248,7 +273,7 @@ def _ensure_ollama_server(manifest: dict, timeout_s: float = 10.0) -> tuple:
     ).rstrip("/")
     try:
         return True, lm._http_json(f"{host}/api/tags", timeout=3)
-    except (urllib.error.URLError, OSError, ValueError):
+    except lm._HTTP_ERRORS:
         pass
     parsed = urllib.parse.urlparse(host)
     if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
@@ -272,7 +297,7 @@ def _ensure_ollama_server(manifest: dict, timeout_s: float = 10.0) -> tuple:
                 )
             try:
                 return True, lm._http_json(f"{host}/api/tags", timeout=2)
-            except (urllib.error.URLError, OSError, ValueError):
+            except lm._HTTP_ERRORS:
                 lm.time.sleep(0.25)
     except BaseException:
         _terminate_process(proc)
@@ -281,23 +306,27 @@ def _ensure_ollama_server(manifest: dict, timeout_s: float = 10.0) -> tuple:
     return False, f"Timed out waiting for Ollama at {host}"
 
 
-def _ensure_strata_server(manifest: dict, skip_preflight: bool = False) -> tuple:
+def _ensure_strata_server(
+    manifest: dict, skip_preflight: bool = False, reclaim_grace: bool = False
+) -> tuple:
     lm = runtime.local_mode_mod()
     rt = manifest.get("runtime") or {}
     host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
-    basalt_ok, _ = lm._is_basalt_loaded(host)
-    if basalt_ok:
+    basalt_ok, basalt_h = lm._is_basalt_loaded(host)
+    if basalt_ok or isinstance(basalt_h, dict):
         return (
             False,
             f"Basalt is already serving on {host}; stop Basalt before starting Strata",
         )
     try:
         return True, lm._http_json(f"{host}/v1/models", timeout=3)
-    except (urllib.error.URLError, OSError, ValueError):
+    except lm._HTTP_ERRORS:
         pass
     evicted = bool(lm._evict_conflicting_vram(manifest))
     if not skip_preflight:
-        mem_ok, mem_err = lm._check_cold_memory_budget(manifest, evicted=evicted)
+        mem_ok, mem_err = lm._check_cold_memory_budget(
+            manifest, evicted=evicted, reclaim_grace=reclaim_grace
+        )
         if not mem_ok:
             return False, mem_err
     exe = lm.shutil.which("strata")
@@ -314,18 +343,43 @@ def _ensure_strata_server(manifest: dict, skip_preflight: bool = False) -> tuple
         return False, f"strata runtime start failed for profile {profile}"
     try:
         return True, lm._http_json(f"{host}/v1/models", timeout=10)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except lm._HTTP_ERRORS as exc:
         return False, f"strata server unreachable after start at {host}: {exc}"
 
 
-def _ensure_local_server(manifest: dict, skip_preflight: bool = False) -> tuple:
+def _ensure_local_server(
+    manifest: dict, skip_preflight: bool = False, reclaim_grace: bool = False
+) -> tuple:
     lm = runtime.local_mode_mod()
     engine = lm._engine_kind(manifest)
     if engine == "basalt":
-        return lm._ensure_basalt_server(manifest, skip_preflight=skip_preflight)
+        return lm._ensure_basalt_server(
+            manifest, skip_preflight=skip_preflight, reclaim_grace=reclaim_grace
+        )
     if engine == "strata":
-        return lm._ensure_strata_server(manifest, skip_preflight=skip_preflight)
+        return lm._ensure_strata_server(
+            manifest, skip_preflight=skip_preflight, reclaim_grace=reclaim_grace
+        )
     return lm._ensure_ollama_server(manifest)
+
+
+def _api_host_responding(host: str) -> bool:
+    lm = runtime.local_mode_mod()
+    try:
+        lm._http_json(f"{host}/v1/models", timeout=1)
+        return True
+    except lm._HTTP_ERRORS:
+        return False
+
+
+def _wait_api_host_stopped(host: str, timeout_s: float = 5.0) -> bool:
+    lm = runtime.local_mode_mod()
+    deadline = lm.time.monotonic() + timeout_s
+    while _api_host_responding(host):
+        if lm.time.monotonic() >= deadline:
+            return False
+        lm.time.sleep(0.2)
+    return True
 
 
 def _stop_local_servers(manifest: dict) -> int:
@@ -360,6 +414,20 @@ def _stop_local_servers(manifest: dict) -> int:
             try:
                 lm.subprocess.run(
                     [pkill, "-f", "basalt serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
+    stopped = _wait_api_host_stopped(host)
+    if not stopped and lm.sys.platform != "win32":
+        pkill = lm.shutil.which("pkill")
+        if pkill:
+            try:
+                lm.subprocess.run(
+                    [pkill, "-9", "-f", "basalt serve"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=10,

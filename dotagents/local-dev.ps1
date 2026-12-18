@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$PyCheck = 'import sys; sys.exit(0 if sys.platform == "win32" and sys.version_info >= (3, 12) else 1)'
+$PyCheck = "import sys; sys.exit(0 if sys.platform == 'win32' and sys.version_info >= (3, 12) else 1)"
 function Test-Py([string]$Cmd, [string[]]$Prefix) {
     if (-not (Get-Command $Cmd -ErrorAction SilentlyContinue)) { return $false }
     try { & $Cmd @Prefix -c $PyCheck *> $null; return ($LASTEXITCODE -eq 0) } catch { return $false }

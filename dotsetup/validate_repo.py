@@ -15,12 +15,44 @@ from .bytesio import (
     _assert_utf8_no_bom_lf,
     _is_crlf,
     _read_cached_bytes,
+    has_any_bom_bytes,
     has_bom_bytes,
+    has_wide_bom_bytes,
 )
+from .jsonc import remove_jsonc_extras, strict_json_loads
 from .paths import _shell_files, repo_rel
 from .toolchain import _which_cached
 
 _VALIDATION_WORKERS = max(4, min(8, os.cpu_count() or 4))
+_BINARY_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".ico",
+    ".webp",
+    ".pdf",
+    ".zip",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".bin",
+    ".dat",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".mp3",
+    ".mp4",
+    ".mov",
+}
 LUA_SYNTAX_SCRIPT = (
     "local ok = true "
     "for f in (os.getenv('DOTFILES_LUA_FILES') or ''):gmatch('[^\\r\\n]+') do "
@@ -37,7 +69,7 @@ def _is_core_group_rel(rel_py: str) -> bool:
 def _validate_python_files(
     repo_files: list, setup_py, assert_true, raw_cache: dict = None
 ):
-    py_files = [p for p in repo_files if p.suffix == ".py"]
+    py_files = [p for p in repo_files if p.suffix.lower() == ".py"]
     if setup_py.is_file() and setup_py not in py_files:
         py_files.insert(0, setup_py)
     group = None
@@ -49,7 +81,7 @@ def _validate_python_files(
             assert_true,
             f"{rel_py}: UTF-8 without BOM",
             f"{rel_py}: LF line endings (no CR)",
-            require_utf8=False,
+            require_utf8=True,
         )
         try:
             source_py = raw_py.decode("utf-8")
@@ -69,13 +101,36 @@ def _validate_python_files(
         _finalize_python_group_hygiene(group, assert_true)
 
 
-def _validate_setup_cmd(assert_true, raw_cache: dict = None):
+def _is_valid_utf8(raw: bytes, with_bom: bool = False) -> bool:
+    if with_bom:
+        if not has_bom_bytes(raw):
+            return False
+        body = raw[len(runtime.BOM_BYTES) :]
+    else:
+        if has_any_bom_bytes(raw):
+            return False
+        body = raw
+    try:
+        body.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _validate_cmd_files(repo_files: list, assert_true, raw_cache: dict = None):
     setup_cmd = runtime.repo_root() / "setup.cmd"
     assert_true(setup_cmd.is_file(), "setup.cmd exists")
-    if setup_cmd.is_file():
-        raw_cmd = _read_cached_bytes(setup_cmd, raw_cache)
-        assert_true(not has_bom_bytes(raw_cmd), "setup.cmd: UTF-8 without BOM")
-        assert_true(_is_crlf(raw_cmd), "setup.cmd: CRLF line endings")
+    cmd_files = [
+        p for p in repo_files if p.suffix.lower() in (".cmd", ".bat") and p.is_file()
+    ]
+    if setup_cmd.is_file() and setup_cmd not in cmd_files:
+        cmd_files.insert(0, setup_cmd)
+    for cf in cmd_files:
+        rel = repo_rel(cf)
+        raw = _read_cached_bytes(cf, raw_cache)
+        assert_true(not has_any_bom_bytes(raw), f"{rel}: UTF-8 without BOM")
+        assert_true(_is_valid_utf8(raw), f"{rel}: valid UTF-8 decoding")
+        assert_true(_is_crlf(raw), f"{rel}: CRLF line endings")
 
 
 def _check_shell_batch(checker: str, items: list, assert_true):
@@ -124,7 +179,7 @@ def _validate_shell_files(repo_files: list, assert_true, raw_cache: dict = None)
             assert_true,
             f"{rel}: UTF-8 without BOM",
             f"{rel}: LF line endings (no CR)",
-            require_utf8=False,
+            require_utf8=True,
         )
         first_line = (
             raw.splitlines()[0].decode("utf-8", errors="replace") if raw else ""
@@ -169,12 +224,15 @@ def _validate_ps1_files(repo_files: list, assert_true, raw_cache: dict = None):
     ps_exe = (
         runtime.shutil_mod().which("powershell.exe") if runtime.is_windows() else None
     )
-    ps1_files = [p for p in repo_files if p.suffix == ".ps1"]
+    ps1_files = [p for p in repo_files if p.suffix.lower() == ".ps1"]
     ps1_to_parse = []
     for pf in ps1_files:
         rel = repo_rel(pf)
         raw_ps = _read_cached_bytes(pf, raw_cache)
         assert_true(has_bom_bytes(raw_ps), f"{rel}: UTF-8 with BOM")
+        assert_true(
+            _is_valid_utf8(raw_ps, with_bom=True), f"{rel}: valid UTF-8 decoding"
+        )
         assert_true(_is_crlf(raw_ps), f"{rel}: CRLF line endings")
         if ps_exe:
             ps1_to_parse.append((pf, rel))
@@ -183,7 +241,7 @@ def _validate_ps1_files(repo_files: list, assert_true, raw_cache: dict = None):
 
 
 def _validate_shell_and_ps1(repo_files: list, assert_true, raw_cache: dict = None):
-    _validate_setup_cmd(assert_true, raw_cache=raw_cache)
+    _validate_cmd_files(repo_files, assert_true, raw_cache=raw_cache)
     _validate_shell_files(repo_files, assert_true, raw_cache=raw_cache)
     _validate_ps1_files(repo_files, assert_true, raw_cache=raw_cache)
 
@@ -263,27 +321,51 @@ def _run_stylua_check(lua_files: list, stylua_exe, stylua_cfg, nvim_dir) -> list
     return []
 
 
+def _validated_elsewhere(path, shell_paths: set) -> bool:
+    return path in shell_paths or path.suffix.lower() in {".py", ".cmd", ".bat", ".ps1"}
+
+
+def _looks_binary(path, raw: bytes) -> bool:
+    if path.suffix.lower() in _BINARY_SUFFIXES:
+        return True
+    if has_wide_bom_bytes(raw):
+        return False
+    return b"\x00" in raw
+
+
+def _validate_structured_text(nf, raw_nf: bytes, rel: str, assert_true):
+    suffix = nf.suffix.lower()
+    if suffix == ".json":
+        try:
+            strict_json_loads(raw_nf.decode("utf-8"))
+            assert_true(True, f"{rel}: JSON parses cleanly")
+        except ValueError as exc:
+            assert_true(False, f"{rel}: JSON syntax error: {exc}")
+    elif suffix == ".jsonc":
+        try:
+            cleaned = remove_jsonc_extras(raw_nf.decode("utf-8"))
+            strict_json_loads(cleaned)
+            assert_true(True, f"{rel}: JSONC parses cleanly")
+        except ValueError as exc:
+            assert_true(False, f"{rel}: JSONC syntax error: {exc}")
+
+
 def _validate_text_files(repo_files: list, assert_true, raw_cache: dict = None):
-    for nf in [
-        p
-        for p in repo_files
-        if p.suffix in {".md", ".json", ".jsonc", ".lua", ".yml", ".yaml", ".toml"}
-        or p.name in {".gitignore", ".gitattributes"}
-    ]:
-        rel = repo_rel(nf)
+    shell_paths = set(_shell_files(repo_files))
+    for nf in repo_files:
+        if _validated_elsewhere(nf, shell_paths):
+            continue
         raw_nf = _read_cached_bytes(nf, raw_cache)
+        if _looks_binary(nf, raw_nf):
+            continue
+        rel = repo_rel(nf)
         _assert_utf8_no_bom_lf(
             raw_nf,
             assert_true,
             f"{rel}: UTF-8 without BOM",
             f"{rel}: LF line endings (no CR)",
         )
-        if nf.suffix == ".json":
-            try:
-                json.loads(raw_nf.decode("utf-8"))
-                assert_true(True, f"{rel}: JSON parses cleanly")
-            except ValueError as exc:
-                assert_true(False, f"{rel}: JSON syntax error: {exc}")
+        _validate_structured_text(nf, raw_nf, rel, assert_true)
 
 
 def _emit_validation_events(events: list, assert_true, printer):
@@ -317,6 +399,7 @@ def _begin_validation_cache(repo_files: list) -> dict:
         "raw": _preload_repo_bytes(repo_files),
         "text": {},
         "models": {},
+        "local_models": {},
         "mcp": {},
         "defaults": {},
         "always_on": {},
@@ -364,7 +447,7 @@ def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict =
     setup_py = root / "setup.py"
     assert_true(setup_py.is_file(), "setup.py exists")
     raw_cache = _resolve_raw_cache(repo_files, raw_cache)
-    lua_files = [p for p in repo_files if p.suffix == ".lua"]
+    lua_files = [p for p in repo_files if p.suffix.lower() == ".lua"]
     nvim_dir = root / "nvim"
     stylua_cfg = nvim_dir / "stylua.toml"
     stylua_exe = runtime.core()._find_stylua()

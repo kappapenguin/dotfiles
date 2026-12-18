@@ -19,21 +19,37 @@ def _read_cached_bytes(path, raw_cache):
     return data
 
 
+UTF32_BOM_BYTES = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+UTF16_BOM_BYTES = (b"\xff\xfe", b"\xfe\xff")
+WIDE_BOM_BYTES = UTF32_BOM_BYTES + UTF16_BOM_BYTES
+
+
 def has_bom_bytes(raw: bytes) -> bool:
     return raw.startswith(runtime.BOM_BYTES)
+
+
+def has_wide_bom_bytes(raw: bytes) -> bool:
+    return raw.startswith(WIDE_BOM_BYTES)
+
+
+def has_any_bom_bytes(raw: bytes) -> bool:
+    return raw.startswith((runtime.BOM_BYTES, *WIDE_BOM_BYTES))
 
 
 def has_bom(path) -> bool:
     try:
         cache = runtime.validation_cache()
         raw_cache = cache["raw"] if cache is not None else None
-        return has_bom_bytes(_read_cached_bytes(path, raw_cache))
+        return has_any_bom_bytes(_read_cached_bytes(path, raw_cache))
     except OSError:
         return False
 
 
 def _is_crlf(raw: bytes) -> bool:
-    return (b"\r\n" in raw) and (b"\n" not in raw.replace(b"\r\n", b""))
+    if b"\r\n" not in raw:
+        return False
+    stripped = raw.replace(b"\r\n", b"")
+    return b"\r" not in stripped and b"\n" not in stripped
 
 
 def _assert_utf8_no_bom_lf(
@@ -43,7 +59,7 @@ def _assert_utf8_no_bom_lf(
     lf_msg: str,
     require_utf8: bool = True,
 ):
-    valid = not has_bom_bytes(raw) and not raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    valid = not has_any_bom_bytes(raw)
     if valid and require_utf8:
         try:
             raw.decode("utf-8")
@@ -67,7 +83,7 @@ def read_utf8(path) -> str:
     return text
 
 
-def _read_checked_text(path, label: str, assert_true, require_utf8: bool = False):
+def _read_checked_text(path, label: str, assert_true, require_utf8: bool = True):
     try:
         raw = path.read_bytes()
     except OSError as exc:
@@ -78,9 +94,15 @@ def _read_checked_text(path, label: str, assert_true, require_utf8: bool = False
         assert_true,
         f"{label} has no BOM",
         f"{label} uses LF line endings",
-        require_utf8=require_utf8,
+        require_utf8=False,
     )
-    return raw.decode("utf-8", errors="replace")
+    if not require_utf8:
+        return raw.decode("utf-8", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        assert_true(False, f"{label} is valid UTF-8: {exc}")
+        return None
 
 
 def _is_sensitive_config_name(name: str) -> bool:
@@ -108,12 +130,18 @@ def _target_file_mode(path, existing_mode, orig_path=None):
     return existing_mode
 
 
-def write_bytes_atomic(path, data: bytes, mode: int = None):
+def write_bytes_atomic(
+    path, data: bytes, mode: int = None, follow_symlinks: bool = True
+):
     orig_path = path
-    if os.path.islink(path):
+    if follow_symlinks and os.path.islink(path) and os.path.exists(path):
         path = type(path)(os.path.realpath(path))
     existing_mode = None
-    if (not runtime.is_windows()) and os.path.exists(path):
+    if (
+        (not runtime.is_windows())
+        and os.path.exists(path)
+        and (follow_symlinks or not os.path.islink(path))
+    ):
         existing_mode = stat.S_IMODE(os.stat(path).st_mode)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
@@ -149,7 +177,9 @@ def write_bytes_atomic(path, data: bytes, mode: int = None):
 
 
 def write_utf8_no_bom(path, text: str):
-    write_bytes_atomic(path, text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8"))
+    write_bytes_atomic(
+        path, text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    )
 
 
 def _iter_backup_paths(path):
