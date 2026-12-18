@@ -151,7 +151,8 @@ def _resolve_basalt_paths() -> tuple:
         if env_cfg
         else base_dir / "basalt_config.json"
     )
-    cfg = Path(os.path.abspath(str(cfg_raw)))
+    cfg_abs = Path(os.path.abspath(str(cfg_raw)))
+    cfg = (cfg_abs.parent.resolve() / cfg_abs.name) if cfg_abs.name else cfg_abs
     return exe, cfg
 
 
