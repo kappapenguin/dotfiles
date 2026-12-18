@@ -4227,6 +4227,9 @@ class Wave8RegressionTests(_TempWorkspaceMixin, unittest.TestCase):
             mock.patch.object(
                 SETUP.local_mode, "_evict_conflicting_vram", return_value=[]
             ),
+            mock.patch.object(
+                SETUP.local_mode, "_http_json", side_effect=OSError("stopped")
+            ),
             mock.patch.object(SETUP.shutil, "which", return_value="strata"),
             mock.patch.object(SETUP.local_mode.sys, "platform", "win32"),
             mock.patch.object(

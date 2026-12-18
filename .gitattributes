@@ -1,6 +1,8 @@
-* text=auto
+* text=auto eol=lf
 setup text eol=lf
-setup.cmd text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
 *.py text eol=lf
 *.sh text eol=lf
 .githooks/* text eol=lf
@@ -13,4 +15,3 @@ setup.cmd text eol=crlf
 *.toml text eol=lf
 .gitignore text eol=lf
 .gitattributes text eol=lf
-*.ps1 text eol=crlf
