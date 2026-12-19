@@ -1,4 +1,4 @@
-"""OpenCode and Gemini configuration merge helpers."""
+"""OpenCode, Gemini, and Claude configuration merge helpers."""
 
 import copy
 import os
@@ -237,6 +237,47 @@ def _merge_gemini_mcp_config(base: dict, mcp_obj: dict) -> dict:
     return _merge_gemini_mcp_base(
         base, mcp_obj, remote_url_key="url", allow_headers=False
     )
+
+
+_CLAUDE_SECRET_PATTERNS = (
+    ".env",
+    "**/.env",
+    ".env.local",
+    "**/.env.local",
+    ".env.*.local",
+    "**/.env.*.local",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_rsa",
+    "**/id_ed25519",
+)
+CLAUDE_MANAGED_DENY_RULES = tuple(
+    f"{tool}({pat})" for tool in ("Read", "Edit") for pat in _CLAUDE_SECRET_PATTERNS
+)
+
+
+def _merge_claude_settings(base: dict) -> dict:
+    if not isinstance(base, dict):
+        raise ValueError("Claude settings must be a JSON object")
+    merged = copy.deepcopy(base)
+    if "permissions" not in merged:
+        permissions = {}
+    elif isinstance(merged["permissions"], dict):
+        permissions = copy.deepcopy(merged["permissions"])
+    else:
+        raise ValueError("Claude settings 'permissions' must be an object")
+    if "deny" not in permissions:
+        deny = []
+    elif isinstance(permissions["deny"], list):
+        deny = copy.deepcopy(permissions["deny"])
+    else:
+        raise ValueError("Claude settings 'permissions.deny' must be an array")
+    for rule in CLAUDE_MANAGED_DENY_RULES:
+        if rule not in deny:
+            deny.append(rule)
+    permissions["deny"] = deny
+    merged["permissions"] = permissions
+    return merged
 
 
 _LOCAL_ALLOWED_PROVIDERS = ("basalt", "strata", "ollama")

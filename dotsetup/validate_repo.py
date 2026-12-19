@@ -478,6 +478,7 @@ def _validate_encodings_and_git(repo_files: list, assert_true, raw_cache: dict =
             repo_files, a, raw_cache=raw_cache, printer=p
         ),
         lambda a, p: audit._validate_git_exec_modes(repo_files, setup_py, a, printer=p),
+        lambda a, p: audit._validate_git_tracked_forbidden_paths(a, printer=p),
     ]
     with ThreadPoolExecutor(max_workers=min(_VALIDATION_WORKERS, len(stages))) as pool:
         futures = [pool.submit(_run_buffered_stage, st) for st in stages]

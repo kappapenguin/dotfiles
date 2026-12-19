@@ -17,9 +17,11 @@ from .manifests import (
     load_dotagents_models,
     load_opencode_rule_paths,
 )
-from .opencode import _managed_oc_prefixes
+from .opencode import _managed_oc_prefixes, _merge_claude_settings
 from .paths import (
     _path_cmp,
+    get_claude_instructions_path,
+    get_claude_settings_path,
     get_gemini_instructions_path,
     get_generated_local_mode_path,
     get_generated_local_opencode_config_path,
@@ -83,7 +85,9 @@ def _validate_global_links(home, assert_true, saved_opts: dict):
     )
     cl_link = home / ".claude" / "skills"
     if saved_opts.get("skip_claude"):
-        print("[SKIP] ~/.claude/skills check skipped (skip_claude)")
+        print(
+            "[SKIP] ~/.claude checks skipped (skills, CLAUDE.md, settings.json; skip_claude)"
+        )
     else:
         assert_true(
             link_points_to(cl_link, skills_target),
@@ -398,6 +402,31 @@ def _validate_gemini_mcp(home, assert_true, mcp: dict = None, mcp_err: str = "")
             )
 
 
+def _validate_managed_instructions_target(
+    target_path,
+    label: str,
+    dot_root,
+    assert_true,
+    models: dict = None,
+    models_err: str = "",
+    require_parent: bool = True,
+):
+    if require_parent and not (target_path.parent.is_dir() or target_path.is_file()):
+        return
+    assert_true(target_path.is_file(), f"{label} exists")
+    if not target_path.is_file():
+        return
+    text = _read_checked_text(target_path, label, assert_true, require_utf8=True)
+    if text is None:
+        return
+    if isinstance(models, dict) and not models_err:
+        block_text, rule_err = _build_managed_instructions_block(dot_root, models)
+        assert_true(
+            (not rule_err) and (text == _merge_managed_block(text, block_text)),
+            f"{label} managed block matches SSOT",
+        )
+
+
 def _validate_gemini_instructions(
     home,
     dot_root,
@@ -405,24 +434,33 @@ def _validate_gemini_instructions(
     models: dict = None,
     models_err: str = "",
 ):
-    gemini_path = get_gemini_instructions_path(home)
-    if not (gemini_path.parent.is_dir() or gemini_path.is_file()):
-        return
-    assert_true(gemini_path.is_file(), "Gemini global instructions exists")
-    if not gemini_path.is_file():
-        return
-    gemini_text = _read_checked_text(
-        gemini_path, "Gemini global instructions", assert_true, require_utf8=True
+    _validate_managed_instructions_target(
+        get_gemini_instructions_path(home),
+        "Gemini global instructions",
+        dot_root,
+        assert_true,
+        models=models,
+        models_err=models_err,
+        require_parent=True,
     )
-    if gemini_text is None:
+
+
+def _validate_claude_settings(home, assert_true):
+    settings_path = get_claude_settings_path(home)
+    obj = _validate_global_json_file(assert_true, "Claude settings", settings_path)
+    if obj is None:
         return
-    if isinstance(models, dict) and not models_err:
-        block_text, rule_err = _build_managed_instructions_block(dot_root, models)
-        assert_true(
-            (not rule_err)
-            and (gemini_text == _merge_managed_block(gemini_text, block_text)),
-            "Gemini global instructions managed block matches SSOT",
-        )
+    try:
+        expected = _merge_claude_settings(obj)
+    except ValueError as exc:
+        assert_true(False, f"Claude settings schema is valid ({exc})")
+        return
+    actual_deny = (obj.get("permissions") or {}).get("deny")
+    expected_deny = expected["permissions"]["deny"]
+    assert_true(
+        _json_equal(actual_deny, expected_deny),
+        "Claude settings 'permissions.deny' includes managed deny rules",
+    )
 
 
 def _validate_local_mode_content(
@@ -574,3 +612,14 @@ def validate_global_dotagents(home, assert_true, saved_opts: dict = None):
         home, dot_root, assert_true, models=models, models_err=models_err
     )
     _validate_gemini_mcp(home, assert_true, mcp=mcp, mcp_err=mcp_err)
+    if not saved_opts.get("skip_claude"):
+        _validate_managed_instructions_target(
+            get_claude_instructions_path(home),
+            "Claude global instructions",
+            dot_root,
+            assert_true,
+            models=models,
+            models_err=models_err,
+            require_parent=False,
+        )
+        _validate_claude_settings(home, assert_true)

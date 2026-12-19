@@ -13,6 +13,8 @@ from .manifests import (
 )
 from .paths import repo_rel, to_slash
 
+MAX_ALWAYS_ON_TOTAL_BYTES = 3200
+
 
 def _try_read_utf8(path, label: str, assert_true):
     try:
@@ -104,6 +106,7 @@ def _validate_rules(dot_root, assert_true):
     print("\n== Rules ==")
     rule_files, err = load_dotagents_rule_files(dot_root)
     assert_true(not err, err or "Rule files resolve")
+    always_on_bytes = 0
     for rfile in rule_files:
         pfx = f"Rule '{repo_rel(rfile)}'"
         rtext = _try_read_utf8(rfile, pfx, assert_true)
@@ -111,9 +114,10 @@ def _validate_rules(dot_root, assert_true):
             continue
         fm = parse_frontmatter(rtext)
         assert_true(fm is not None, f"{pfx}: has YAML frontmatter")
+        trigger = get_frontmatter_value(fm, "trigger") if fm is not None else None
         if fm is not None:
             assert_true(
-                get_frontmatter_value(fm, "trigger") in runtime.VALID_TRIGGERS,
+                trigger in runtime.VALID_TRIGGERS,
                 f"{pfx}: trigger is valid",
             )
         assert_true(
@@ -121,7 +125,14 @@ def _validate_rules(dot_root, assert_true):
             f"{pfx}: no harness-specific terms",
         )
         assert_true(len(rtext.splitlines()) <= 25, f"{pfx}: <= 25 lines")
-        assert_true(_cached_byte_length(rfile) <= 1800, f"{pfx} <= 1,800 bytes")
+        rbytes = _cached_byte_length(rfile)
+        assert_true(rbytes <= 1800, f"{pfx} <= 1,800 bytes")
+        if trigger == "always_on":
+            always_on_bytes += rbytes
+    assert_true(
+        always_on_bytes <= MAX_ALWAYS_ON_TOTAL_BYTES,
+        f"Total always_on rules <= {MAX_ALWAYS_ON_TOTAL_BYTES:,} bytes ({always_on_bytes:,} bytes)",
+    )
 
 
 def _validate_dotagents_docs(dot_root, skill_names: list, assert_true):

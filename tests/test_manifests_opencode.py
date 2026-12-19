@@ -961,5 +961,131 @@ class DefaultsLoaderTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("Missing defaults manifest", err)
 
 
+class ClaudeSyncTests(_TempWorkspaceMixin, unittest.TestCase):
+    def _sync(self, root, home, *, check_only=False, skip_claude=False):
+        self.require_link_creation()
+        with self.dotagents_env(root, home):
+            with contextlib.redirect_stderr(io.StringIO()):
+                return SETUP.sync_dotagents(
+                    home, check_only=check_only, skip_claude=skip_claude
+                )
+
+    def _validate(self, root, home, *, skip_claude=False):
+        failures = []
+        with self.dotagents_env(root, home):
+            with contextlib.redirect_stdout(io.StringIO()):
+                SETUP.validate_global_dotagents(
+                    home,
+                    lambda cond, msg: failures.append(msg) if not cond else None,
+                    {"skip_claude": skip_claude},
+                )
+        return failures
+
+    def test_claude_sync_creates_instructions_and_settings_and_validates(self):
+        root, home = self.make_dotagents_workspace()
+        ok, rows = self._sync(root, home, skip_claude=False)
+        self.assertTrue(ok, msg=rows)
+        cl_md = SETUP.get_claude_instructions_path(home)
+        cl_settings = SETUP.get_claude_settings_path(home)
+        self.assertTrue(cl_md.is_file())
+        self.assertTrue(cl_settings.is_file())
+        self.assertIn(SETUP.MANAGED_BLOCK_START, cl_md.read_text(encoding="utf-8"))
+        settings = json.loads(cl_settings.read_text(encoding="utf-8"))
+        self.assertEqual(
+            list(SETUP.CLAUDE_MANAGED_DENY_RULES), settings["permissions"]["deny"]
+        )
+        self.assertNotIn("Read(.env.example)", settings["permissions"]["deny"])
+        self.assertEqual([], self._validate(root, home, skip_claude=False))
+        ok_chk, rows_chk = self._sync(root, home, check_only=True, skip_claude=False)
+        self.assertTrue(ok_chk, msg=rows_chk)
+        self.assertTrue(
+            all(r[2] == "[OK]" for r in rows_chk if "Claude" in r[0]), rows_chk
+        )
+
+    def test_claude_preserves_custom_instructions_and_detects_duplicate_block(self):
+        root, home = self.make_dotagents_workspace()
+        cl_md = SETUP.get_claude_instructions_path(home)
+        cl_md.parent.mkdir(parents=True)
+        cl_md.write_text(
+            "# User Header\n\n"
+            "<!-- dotagents:start (old) -->\nold body\n<!-- dotagents:end -->\n\n"
+            "footer note\n",
+            encoding="utf-8",
+        )
+        ok, rows = self._sync(root, home)
+        self.assertTrue(ok, msg=rows)
+        text = cl_md.read_text(encoding="utf-8")
+        self.assertIn("# User Header", text)
+        self.assertIn("footer note", text)
+        self.assertNotIn("old body", text)
+        self.assertEqual([], self._validate(root, home))
+        dup = text[text.index(SETUP.MANAGED_BLOCK_START) :]
+        cl_md.write_text(text + "\n" + dup, encoding="utf-8")
+        failures = self._validate(root, home)
+        self.assertTrue(
+            any("Claude global instructions managed block" in m for m in failures),
+            failures,
+        )
+
+    def test_claude_settings_merge_preserves_existing_keys_and_custom_rules(self):
+        base = {
+            "env": {"DEMO": "1"},
+            "hooks": {"PreToolUse": []},
+            "model": "custom-model",
+            "statusLine": {"type": "command", "command": "echo ok"},
+            "permissions": {
+                "allow": ["Read(.env.example)"],
+                "ask": ["Bash"],
+                "defaultMode": "default",
+                "deny": ["Read(.env)", "WebFetch"],
+            },
+        }
+        merged = SETUP._merge_claude_settings(base)
+        for key in ("env", "hooks", "model", "statusLine"):
+            self.assertEqual(base[key], merged[key])
+        self.assertEqual(["Read(.env.example)"], merged["permissions"]["allow"])
+        self.assertEqual(["Bash"], merged["permissions"]["ask"])
+        self.assertEqual("default", merged["permissions"]["defaultMode"])
+        deny = merged["permissions"]["deny"]
+        self.assertEqual(deny.count("Read(.env)"), 1)
+        self.assertIn("WebFetch", deny)
+        for rule in SETUP.CLAUDE_MANAGED_DENY_RULES:
+            self.assertIn(rule, deny)
+
+    def test_claude_settings_rejects_invalid_schema_without_overwriting(self):
+        for bad in (
+            {"permissions": None},
+            {"permissions": "oops"},
+            {"permissions": {"deny": None}},
+            {"permissions": {"deny": "oops"}},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    SETUP._merge_claude_settings(bad)
+        root, home = self.make_dotagents_workspace()
+        cl_settings = SETUP.get_claude_settings_path(home)
+        cl_settings.parent.mkdir(parents=True)
+        raw_bad = json.dumps({"permissions": {"deny": "invalid"}}) + "\n"
+        cl_settings.write_text(raw_bad, encoding="utf-8")
+        ok, rows = self._sync(root, home, skip_claude=False)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any(r[0] == "Claude settings" and r[2] == "[ERROR]" for r in rows), rows
+        )
+        self.assertEqual(raw_bad, cl_settings.read_text(encoding="utf-8"))
+        failures = self._validate(root, home, skip_claude=False)
+        self.assertTrue(
+            any("Claude settings schema is valid" in m for m in failures), failures
+        )
+
+    def test_skip_claude_skips_all_three_claude_targets(self):
+        root, home = self.make_dotagents_workspace()
+        ok, rows = self._sync(root, home, skip_claude=True)
+        self.assertTrue(ok, msg=rows)
+        self.assertFalse((home / ".claude").exists())
+        self.assertFalse(any("Claude" in r[0] for r in rows), rows)
+        self.assertEqual([], self._validate(root, home, skip_claude=True))
+
+
 if __name__ == "__main__":
     unittest.main()

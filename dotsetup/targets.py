@@ -20,11 +20,14 @@ from .manifests import (
 )
 from .opencode import (
     _build_local_opencode_config,
+    _merge_claude_settings,
     _merge_gemini_mcp_config,
     _merge_gemini_settings_mcp,
     _merge_opencode_config,
 )
 from .paths import (
+    get_claude_instructions_path,
+    get_claude_settings_path,
     get_gemini_instructions_path,
     get_gemini_mcp_config_path,
     get_gemini_settings_path,
@@ -437,35 +440,35 @@ def _sync_gemini_mcp_targets(
         )
 
 
-def _gemini_desired_text(gemini_path, block_text: str):
-    if not gemini_path.is_file():
+def _managed_instructions_desired_text(target_path, block_text: str):
+    if not target_path.is_file():
         return block_text, ""
     try:
         return _merge_managed_block(
-            runtime.core().read_utf8(gemini_path), block_text
+            runtime.core().read_utf8(target_path), block_text
         ), ""
     except (OSError, UnicodeDecodeError) as exc:
         return None, f"Cannot read existing file: {exc}"
 
 
-def _sync_gemini_instructions(
+def _sync_managed_instructions_target(
     rows: list,
-    home,
+    label: str,
+    target_path,
     dot_root,
     check_only: bool,
     models: dict = None,
     models_err: str = "",
     rules_info=None,
+    require_parent: bool = True,
 ):
-    gemini_path = get_gemini_instructions_path(home)
-    if not (gemini_path.parent.is_dir() or gemini_path.is_file()):
+    if require_parent and not (target_path.parent.is_dir() or target_path.is_file()):
         return
-    label = "Gemini global instructions"
     if models_err or not isinstance(models, dict):
         rows.append(
             _row(
                 label,
-                gemini_path,
+                target_path,
                 "[ERROR]",
                 models_err or "Model configuration is missing",
             )
@@ -475,22 +478,60 @@ def _sync_gemini_instructions(
         dot_root, models, rules_info=rules_info
     )
     if rule_err:
-        rows.append(_row(label, gemini_path, "[ERROR]", rule_err))
+        rows.append(_row(label, target_path, "[ERROR]", rule_err))
         return
-    desired_text, read_err = _gemini_desired_text(gemini_path, block_text)
+    desired_text, read_err = _managed_instructions_desired_text(target_path, block_text)
     if read_err:
-        rows.append(_row(label, gemini_path, "[ERROR]", read_err))
+        rows.append(_row(label, target_path, "[ERROR]", read_err))
         return
     rows.append(
         sync_text_file(
             label,
-            gemini_path,
+            target_path,
             desired_text,
             check_only,
             ok_detail="Managed block is current",
             create_detail="Created with managed block",
             update_detail="Updated managed block",
             backup=True,
+        )
+    )
+
+
+def _sync_claude_settings(rows: list, home, check_only: bool):
+    settings_path = get_claude_settings_path(home)
+    label = "Claude settings"
+    state = get_json_state(settings_path)
+    if state["error"]:
+        rows.append(
+            _row(
+                label,
+                settings_path,
+                "[ERROR]",
+                f"Cannot parse existing JSON: {state['error']}",
+            )
+        )
+        return
+    base = (
+        state["obj"]
+        if state["exists"] and not state.get("is_empty")
+        else {}
+    )
+    try:
+        desired = _merge_claude_settings(base)
+    except ValueError as exc:
+        rows.append(_row(label, settings_path, "[ERROR]", str(exc)))
+        return
+    rows.append(
+        sync_json_object(
+            label,
+            settings_path,
+            desired,
+            state,
+            check_only,
+            ok_detail="Managed deny rules are current",
+            create_detail="Created with managed deny rules",
+            update_detail="Updated managed deny rules",
         )
     )
 
@@ -753,14 +794,16 @@ def sync_dotagents(home, check_only: bool, skip_claude: bool):
         rules_info=rules_info,
     )
     _sync_local_dev_shim(rows, home, runtime.repo_root(), check_only)
-    _sync_gemini_instructions(
+    _sync_managed_instructions_target(
         rows,
-        home,
+        "Gemini global instructions",
+        get_gemini_instructions_path(home),
         dot_root,
         check_only,
         models=models,
         models_err=models_err,
         rules_info=rules_info,
+        require_parent=True,
     )
     _sync_gemini_mcp_targets(rows, home, check_only, mcp=mcp, mcp_err=mcp_err)
 
@@ -781,5 +824,17 @@ def sync_dotagents(home, check_only: bool, skip_claude: bool):
                 check_only,
             )
         )
+        _sync_managed_instructions_target(
+            rows,
+            "Claude global instructions",
+            get_claude_instructions_path(home),
+            dot_root,
+            check_only,
+            models=models,
+            models_err=models_err,
+            rules_info=rules_info,
+            require_parent=False,
+        )
+        _sync_claude_settings(rows, home, check_only)
 
     return all(r[2] != "[ERROR]" for r in rows), rows

@@ -6,7 +6,7 @@
   },
   "commands": {
     "learn": {
-      "description": "Propose minimal, approval-gated SSOT rule/skill diffs (or no-op)",
+      "description": "Propose approval-gated config/skill/rule diffs from user corrections or reusable ops (or no-op)",
       "template": "Load and follow the `learn` skill strictly (propose diffs or 1-line no-op; do not edit before explicit approval). Focus: $ARGUMENTS"
     }
   }

@@ -1,5 +1,7 @@
 """Portability, secret scanning, and git executable-mode audits."""
 
+import re
+
 from . import runtime
 from .bytesio import (
     UTF16_BOM_BYTES,
@@ -10,6 +12,27 @@ from .paths import _shell_files, repo_rel
 
 
 _MAX_STATE_SCAN_BYTES = 16 * 1024 * 1024
+_FORBIDDEN_TRACKED_DIRS = frozenset({".handoff", ".reports"})
+_FORBIDDEN_TRACKED_NAMES = frozenset(
+    {".env", ".env.local", "id_rsa", "id_ed25519"}
+)
+_FORBIDDEN_TRACKED_ENV_RE = re.compile(r"^\.env\.[^/]+\.local$")
+_FORBIDDEN_TRACKED_SUFFIXES = (".pem", ".key")
+
+
+def _is_forbidden_tracked_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    if any(part.lower() in _FORBIDDEN_TRACKED_DIRS for part in parts):
+        return True
+    name = parts[-1].lower()
+    if name in _FORBIDDEN_TRACKED_NAMES:
+        return True
+    if _FORBIDDEN_TRACKED_ENV_RE.match(name):
+        return True
+    return name.endswith(_FORBIDDEN_TRACKED_SUFFIXES)
 
 
 def _decode_text_for_scan(raw: bytes):
@@ -116,3 +139,37 @@ def _validate_git_exec_modes(repo_files: list, setup_py, assert_true, printer=pr
             printer(f"[SKIP] {rel}: not tracked by git (mode check skipped)")
             continue
         assert_true(modes[rel] == "100755", f"{rel}: git mode is 100755")
+
+
+def _validate_git_tracked_forbidden_paths(assert_true, printer=print):
+    printer("\n== Git tracked forbidden paths ==")
+    res = runtime.core()._run_git(
+        ["-c", "core.quotepath=false", "ls-files", "-z", "--cached"],
+        capture_output=True,
+    )
+    if res is None:
+        printer("[SKIP] Git tracked forbidden-path check skipped")
+        return
+    if res.returncode != 0:
+        err = res.stderr
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        detail = (err or "").strip() or f"exit code {res.returncode}"
+        assert_true(False, f"git ls-files -z --cached failed ({detail})")
+        return
+    stdout = res.stdout or b""
+    if isinstance(stdout, str):
+        tracked = [p for p in stdout.split("\x00") if p]
+    else:
+        tracked = [
+            raw.decode("utf-8", errors="surrogateescape")
+            for raw in stdout.split(b"\x00")
+            if raw
+        ]
+    forbidden = sorted(p for p in tracked if _is_forbidden_tracked_path(p))
+    for rel in forbidden:
+        assert_true(False, f"Forbidden tracked/staged path: {rel}")
+    assert_true(
+        not forbidden,
+        f"No forbidden tracked/staged paths in {len(tracked)} files",
+    )

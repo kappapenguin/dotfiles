@@ -33,7 +33,7 @@ dotagents/
 | 対象 | 内容 |
 | --- | --- |
 | 共通 | `~/.agents/skills` -> `<REPO>/dotagents/.agents/skills` のリンク |
-| Claude | `~/.claude/skills` にリンク (`--skip-claude` で省略) |
+| Claude | `~/.claude/skills` リンク、`CLAUDE.md` マーカー区間へ `always_on` ルールと生成モードを同期、`settings.json` へ秘密ファイル拒否ルール (`permissions.deny`) を非破壊マージ (`--skip-claude` で全省略) |
 | Gemini | `~/.gemini/` 存在時、`GEMINI.md` マーカー区間へ `always_on` ルールと生成モードを同期し、`settings.json` の `mcpServers` (remote は `httpUrl`) を更新。`~/.gemini/config/` 存在時は `mcp_config.json` の `mcpServers` も同期 (ヘッダー付き remote は除外) |
 | OpenCode | `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.jsonc` へ `instructions`、`model` / `agents.title.model`、`formatter` / `tool_output` / `commands`、`mcp` (`{env:VAR}` 構文)、ローカル `provider` をマージし、`~/.local/bin/local-dev`（Windows は `.cmd`）と `generated/{opencode-mode.md,opencode-local-mode.md,opencode.local.jsonc}` を生成 |
 
@@ -50,11 +50,11 @@ dotagents/
 
 | パス / スキル | 役割 |
 | --- | --- |
-| `rules/env-and-safety.md` | 日本語応答、エンコーディング、CI/エスカレーション、実行結果引用、スキーマ移行・破壊防止、契約共通化・計測、命名 |
-| `rules/agent-mode.md` | 既定スロット委譲、自然境界分割（`<=8`/波）・`.handoff/contract.md`＋薄型ディスパッチャー1回集約、検索先導読取、段階レビュー（通常は文脈排除の差分＋影響境界、横断/節目は全体ゲート追加）、設定所有権 |
+| `rules/env-and-safety.md` | 日本語応答、エンコーディング、CI/エスカレーション、結果引用、保存形式移行・破壊防止、構造・契約共通化、計測 |
+| `rules/agent-mode.md` | 既定スロット委譲、自然境界分割（`<=8`/波）・共有契約、検索先導読取、段階レビュー（差分＋影響境界、横断/節目は全体ゲート追加）、設定所有権 |
 | `handoff` | `.handoff/session.md` によるスレッド/エディター間および圧縮・再起動時の状態引継ぎ |
-| `learn` | 非自明な制約・再発欠陥の抽出と設定衛生に基づく承認制 SSOT 最小差分反映 |
+| `learn` | ユーザー訂正・再利用運用手順の抽出（既定 NOOP・バグ対象外）と機械強制／狭スコープ優先の承認制差分反映 |
 | `adversarial-audit` | 9 評価軸（分解・重複・死コード・速度・電力・バグ・セキュリティ・メモリ/容量・最新安定版）の初回全体監査・影響範囲高速収束・独立2体全体最終ゲート |
 | `app-handoff` | `.handoff/task.md` 越しのデスクトップアプリ連携（編集・設計依頼／4段階収束監査とダブルチェック最終ゲート） |
-| `wave-refactor` | 棚卸し・ローカル/アプリ9軸全体監査・互換境界バッチ改修・`.reports/wave-report.md` 作成・CI完了までの反復ウェーブ改善 |
+| `wave-refactor` | 棚卸し・ローカル/アプリ9軸全体監査・契約共有/薄型集約バッチ改修・`.reports/wave-report.md` 作成・CI完了までの反復ウェーブ改善 |
 | `local-autonomous-dev` | オプトイン 100% ローカル自律改善ループ（計画・実装・検証・差分高速収束＋文脈排除の全体最終監査） |

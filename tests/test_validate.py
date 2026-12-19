@@ -370,7 +370,9 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
             ".DS_Store",
             "Thumbs.db",
             ".handoff/session.md",
+            ".HANDOFF/upper.md",
             ".reports/wave-report.md",
+            ".Reports/mixed.md",
             "cache.pyc",
         )
         for name in names:
@@ -446,6 +448,27 @@ class RulesValidationTests(_TempWorkspaceMixin, unittest.TestCase):
         nested.mkdir()
         (nested / "extra.md").write_text(
             "---\ntrigger: always_on\n---\n\n- extra\n", encoding="utf-8"
+        )
+        self.assertEqual([], self._failures(dot))
+
+    def test_total_always_on_rule_bytes_limit_is_enforced(self):
+        dot = self._dot()
+        rules = dot / ".agents" / "rules"
+        payload = "x" * 1650
+        (rules / "a.md").write_text(
+            f"---\ntrigger: always_on\n---\n\n{payload}\n", encoding="utf-8"
+        )
+        (rules / "b.md").write_text(
+            f"---\ntrigger: always_on\n---\n\n{payload}\n", encoding="utf-8"
+        )
+        failures = self._failures(dot)
+        self.assertTrue(
+            any("Total always_on rules <= 3,200 bytes" in m for m in failures),
+            failures,
+        )
+        (rules / "a.md").unlink()
+        (rules / "manual.md").write_text(
+            f"---\ntrigger: manual\n---\n\n{payload}\n", encoding="utf-8"
         )
         self.assertEqual([], self._failures(dot))
 
@@ -847,6 +870,64 @@ class Wave2ReviewRegressionTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("opts.formatters = opts.formatters or {}", content)
         self.assertNotIn("opts.formatters_by_ft = {", content)
         self.assertNotIn("opts.formatters = {", content)
+
+
+class GitTrackedForbiddenPathsTests(unittest.TestCase):
+    def test_flags_forbidden_tracked_paths_and_allows_templates(self):
+        tracked = [
+            "README.md",
+            ".env.example",
+            ".handoff/session.md",
+            ".HANDOFF/upper.md",
+            ".reports/wave-report.md",
+            ".Reports/mixed.md",
+            ".env",
+            "sub/.env.local",
+            ".env.prod.local",
+            "keys/id_rsa",
+            "keys/id_ed25519",
+            "certs/server.pem",
+            "certs/private.key",
+        ]
+        listing = b"\x00".join(p.encode("utf-8") for p in tracked)
+        failures = []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    SETUP, "_run_git", return_value=_proc_result(stdout=listing)
+                )
+            )
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            SETUP._validate_git_tracked_forbidden_paths(
+                lambda cond, msg: failures.append(msg) if not cond else None
+            )
+        expected_bad = tracked[2:]
+        for bad in expected_bad:
+            self.assertTrue(
+                any(bad in msg and "Forbidden tracked/staged" in msg for msg in failures),
+                (bad, failures),
+            )
+        self.assertFalse(any(".env.example" in msg for msg in failures), failures)
+        self.assertFalse(any("README.md" in msg for msg in failures), failures)
+
+    def test_skips_when_git_unavailable_and_reports_git_error(self):
+        failures = []
+        with mock.patch.object(SETUP, "_run_git", return_value=None):
+            SETUP._validate_git_tracked_forbidden_paths(
+                lambda cond, msg: failures.append(msg) if not cond else None,
+                printer=lambda _m: None,
+            )
+        self.assertEqual([], failures)
+        with mock.patch.object(
+            SETUP, "_run_git", return_value=_proc_result(returncode=128, stderr=b"boom")
+        ):
+            SETUP._validate_git_tracked_forbidden_paths(
+                lambda cond, msg: failures.append(msg) if not cond else None,
+                printer=lambda _m: None,
+            )
+        self.assertTrue(
+            any("git ls-files -z --cached failed" in m for m in failures), failures
+        )
 
 
 if __name__ == "__main__":

@@ -56,6 +56,14 @@ def get_gemini_mcp_config_path(home: Path) -> Path:
     return home / ".gemini" / "config" / "mcp_config.json"
 
 
+def get_claude_instructions_path(home: Path) -> Path:
+    return home / ".claude" / "CLAUDE.md"
+
+
+def get_claude_settings_path(home: Path) -> Path:
+    return home / ".claude" / "settings.json"
+
+
 def to_slash(path) -> str:
     return str(path).replace("\\", "/").rstrip("/")
 
@@ -126,7 +134,7 @@ def _is_excluded_repo_file(path: Path) -> bool:
         return True
     if path.name.endswith((".pyc", ".tmp")):
         return True
-    if any(part in {".handoff", ".reports"} for part in path.parts):
+    if any(part.lower() in {".handoff", ".reports"} for part in path.parts):
         return True
     return path.name in {".DS_Store", "Thumbs.db"}
 
@@ -162,7 +170,7 @@ def _walk_repo_files(root):
     }
     found = []
     for dirpath, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in ignored_dirs)
+        dirs[:] = sorted(d for d in dirs if d.lower() not in ignored_dirs)
         for fn in sorted(files):
             candidate = Path(dirpath) / fn
             if candidate.is_symlink() or _is_excluded_repo_file(candidate):
