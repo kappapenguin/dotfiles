@@ -32,12 +32,12 @@
     "base_model": "qwen4-35b-a3b",
     "fallback_base_model": "qwen4-35b-a3b-compact",
     "num_ctx": 131072,
-    "num_predict": 8192,
+    "num_predict": 4096,
     "temperature": 0.2,
     "top_p": 0.85,
     "top_k": 20,
     "min_p": 0.05,
-    "reasoning_effort": "high"
+    "reasoning_effort": "medium"
   },
   "title": {
     "provider": "basalt",
@@ -106,7 +106,7 @@
     "steps": {
       "orchestrator": 28,
       "worker": 28,
-      "review": 16
+      "review": 12
     }
   },
   "forbidden": []

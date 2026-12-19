@@ -1,6 +1,8 @@
 """Shared runtime access to facade-owned state and pure constants."""
 
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -98,12 +100,20 @@ def core():
     return sys.modules["_dotfiles_setup"]
 
 
+def hook(name: str, default):
+    """Resolve an overridable facade hook, falling back to `default` standalone."""
+    mod = core_or_none()
+    return getattr(mod, name, default) if mod is not None else default
+
+
 def repo_root():
-    return core().REPO_ROOT
+    mod = core_or_none()
+    return mod.REPO_ROOT if mod is not None else Path(__file__).resolve().parent.parent
 
 
 def state_file():
-    return core().STATE_FILE
+    mod = core_or_none()
+    return mod.STATE_FILE if mod is not None else (repo_root() / ".dotfiles-state.json")
 
 
 def is_windows():
@@ -112,27 +122,42 @@ def is_windows():
 
 
 def validation_cache():
-    return core()._VALIDATION_CACHE
+    mod = core_or_none()
+    return mod._VALIDATION_CACHE if mod is not None else None
 
 
 def set_validation_cache(value):
-    core()._VALIDATION_CACHE = value
+    mod = core_or_none()
+    if mod is not None:
+        mod._VALIDATION_CACHE = value
 
 
 def shutil_mod():
-    return core().shutil
+    mod = core_or_none()
+    return mod.shutil if mod is not None else shutil
 
 
 def subprocess_mod():
-    return core().subprocess
+    mod = core_or_none()
+    return mod.subprocess if mod is not None else subprocess
 
 
 def modules():
-    return core().MODULES
+    mod = core_or_none()
+    if mod is not None:
+        return mod.MODULES
+    from . import registry
+
+    return registry.MODULES
 
 
 def module_map():
-    return core().MODULE_MAP
+    mod = core_or_none()
+    if mod is not None:
+        return mod.MODULE_MAP
+    from . import registry
+
+    return registry.MODULE_MAP
 
 
 def label_with_detail(label: str, err: str) -> str:

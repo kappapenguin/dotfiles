@@ -1,4 +1,4 @@
-"""Frontmatter, rules, manifest schemas/loaders, and MCP resolution."""
+"""Frontmatter, rules, table-driven manifest schemas/loaders, and MCP resolution."""
 
 import copy
 import math
@@ -9,6 +9,13 @@ import urllib.parse
 from . import runtime
 from .jsonc import strict_json_loads
 from .paths import is_subpath, to_slash
+
+_MCP_URL_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_MCP_URL_PORT_PLACEHOLDER_RE = re.compile(r":\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_LOCAL_PROMPT_ROLES = ("orchestrator", "coder", "reviewer")
+_LOCAL_SLOTS = ("orchestrator", "worker", "review", "title")
+_LOCAL_ALLOWED_MODEL_PREFIXES = ("basalt/", "strata/", "ollama/")
+_LOCAL_VALID_ENGINES = frozenset({"basalt", "strata", "ollama"})
 
 
 def parse_frontmatter(text: str):
@@ -99,59 +106,129 @@ def _is_auto_model(value) -> bool:
     )
 
 
-def _validate_models_slots(obj: dict, label: str) -> list:
+# ---------------------------------------------------------------------------
+# Lightweight table-driven schema validator
+# ---------------------------------------------------------------------------
+
+
+def _is_strict_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_num(value) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and (isinstance(value, int) or math.isfinite(value))
+    )
+
+
+def _check_scalar(val, spec, path: str) -> str:
+    if spec == "str":
+        if not isinstance(val, str) or not val.strip():
+            return f"{path} must be a non-empty string"
+    elif spec == "bool":
+        if not isinstance(val, bool):
+            return f"{path} must be a boolean"
+    elif spec == "pos_int":
+        if not (_is_strict_int(val) and val > 0):
+            return f"{path} must be a positive integer"
+    elif spec == "nonneg_num":
+        if not (_is_finite_num(val) and val >= 0):
+            return f"{path} must be a non-negative number"
+    elif isinstance(spec, tuple):
+        kind = spec[0]
+        if kind == "int_ge":
+            if not (_is_strict_int(val) and val >= spec[1]):
+                return f"{path} must be an integer >= {spec[1]}"
+        elif kind == "num_range":
+            lo, hi, open_lo = spec[1], spec[2], spec[3]
+            ok = _is_finite_num(val) and (val > lo if open_lo else val >= lo) and val <= hi
+            if not ok:
+                bracket = "(" if open_lo else "["
+                return f"{path} must be a number in {bracket}{lo}, {hi}]"
+        elif kind == "enum":
+            if not isinstance(val, str) or val not in spec[1]:
+                return f"{path} must be one of {sorted(spec[1])}"
+    return ""
+
+
+def _check_str_list(val, path: str, *, unique: bool = False, kind: str = "") -> list:
+    if not isinstance(val, list):
+        return [f"{path} must be a list"]
     errs = []
-    for slot in ("worker", "review", "title"):
-        if slot not in obj:
-            errs.append(f"{label} missing '{slot}'")
+    if unique:
+        if any(not isinstance(s, str) or not s.strip() for s in val):
+            return [f"{path} must be a list of non-empty strings"]
+        if len(set(val)) != len(val):
+            return [f"{path} must not contain duplicates"]
+        return errs
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not item.strip():
+            errs.append(f"{path[:-1]}[{idx}]' must be a non-empty string")
             continue
-        val = obj.get(slot)
-        if not isinstance(val, dict):
-            errs.append(f"{label} '{slot}' must be an object")
-            continue
-        unknown_fields = set(val) - {"provider", "model", "variant"}
-        if unknown_fields:
-            errs.append(
-                f"{label} '{slot}' has unknown field(s): {', '.join(sorted(unknown_fields))}"
-            )
-        for field in ("provider", "model", "variant"):
-            if (
-                field in val
-                and val[field] is not None
-                and not isinstance(val[field], str)
-            ):
-                errs.append(f"{label} '{slot}.{field}' must be a string or null")
+        if kind == "regex":
+            try:
+                re.compile(item)
+            except re.error as exc:
+                errs.append(
+                    f"{path[:-1]}[{idx}]' is not a valid regex ({item}): {exc}"
+                )
+        elif kind == "env_var" and not runtime.MCP_ENV_VAR_RE.match(item):
+            errs.append(f"{path[:-1]}[{idx}]' must be an environment variable name")
     return errs
 
 
-def _validate_models_lists(obj: dict, label: str) -> list:
+def _check_str_map(val, path: str) -> list:
+    if not isinstance(val, dict):
+        return [f"{path} must be an object"]
     errs = []
-    for list_key in ("fallbacks", "forbidden"):
-        if list_key not in obj:
-            errs.append(f"{label} missing '{list_key}'")
-            continue
-        items = obj.get(list_key)
-        if not isinstance(items, list):
-            errs.append(f"{label} '{list_key}' must be a list")
-            continue
-        for idx, item in enumerate(items):
-            if not isinstance(item, str) or not item.strip():
-                errs.append(f"{label} '{list_key}[{idx}]' must be a non-empty string")
-                continue
-            if list_key == "forbidden":
-                try:
-                    re.compile(item)
-                except re.error as exc:
-                    errs.append(
-                        f"{label} 'forbidden[{idx}]' is not a valid regex ({item}): {exc}"
-                    )
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip():
+            errs.append(f"{path} has an empty key")
+        elif not isinstance(v, str) or not v.strip():
+            errs.append(f"{path}.{k} must be a non-empty string")
     return errs
 
 
-def _validate_models_forbidden(obj: dict, label: str) -> list:
+def _check_object_schema(
+    obj,
+    schema: dict,
+    label: str,
+    prefix: str = "",
+    *,
+    skip_none: bool = False,
+    unknown_word: str = "key(s)",
+) -> list:
+    if not isinstance(obj, dict):
+        target = f"{label} '{prefix}'" if prefix else label
+        return [f"{target} must be an object"]
     errs = []
+    unknown = set(obj) - set(schema)
+    if unknown:
+        target = f"{label} '{prefix}'" if prefix else label
+        errs.append(f"{target} has unknown {unknown_word}: {', '.join(sorted(unknown))}")
+    for key, spec in schema.items():
+        if key not in obj or (skip_none and obj[key] is None):
+            continue
+        fpath = f"{prefix}.{key}" if prefix else key
+        path = f"{label} '{fpath}'"
+        val = obj[key]
+        if isinstance(spec, dict):
+            errs.extend(_check_object_schema(val, spec, label, fpath))
+        elif spec == "loopback_url":
+            _validate_loopback_url(val, label, key, errs)
+        elif spec == "unique_str_list":
+            errs.extend(_check_str_list(val, path, unique=True))
+        else:
+            msg = _check_scalar(val, spec, path)
+            if msg:
+                errs.append(msg)
+    return errs
+
+
+def _compile_forbidden_patterns(forb) -> list:
     compiled = []
-    forb = obj.get("forbidden")
     if isinstance(forb, list):
         for item in forb:
             if isinstance(item, str) and item.strip():
@@ -159,182 +236,166 @@ def _validate_models_forbidden(obj: dict, label: str) -> list:
                     compiled.append(re.compile(item))
                 except re.error:
                     pass
-    if not compiled:
-        return errs
-    for slot in ("worker", "review", "title"):
-        val = obj.get(slot)
-        model = val.get("model") if isinstance(val, dict) else None
-        if isinstance(model, str) and any(rx.search(model) for rx in compiled):
-            errs.append(f"{label} '{slot}.model' matches a forbidden pattern: {model}")
-    fallbacks = obj.get("fallbacks")
-    if isinstance(fallbacks, list):
-        for idx, item in enumerate(fallbacks):
-            if isinstance(item, str) and any(rx.search(item) for rx in compiled):
-                errs.append(
-                    f"{label} 'fallbacks[{idx}]' matches a forbidden pattern: {item}"
-                )
-    return errs
+    return compiled
+
+
+# ---------------------------------------------------------------------------
+# Default models.json manifest
+# ---------------------------------------------------------------------------
 
 
 def _validate_models_schema(obj, label: str) -> list:
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
     errs = []
-    allowed_keys = {
-        "mode_policy",
-        "worker",
-        "review",
-        "title",
-        "fallbacks",
-        "forbidden",
-    }
-    unknown_keys = set(obj) - allowed_keys
-    if unknown_keys:
-        errs.append(f"{label} has unknown key(s): {', '.join(sorted(unknown_keys))}")
+    allowed = {"mode_policy", "worker", "review", "title", "fallbacks", "forbidden"}
+    unknown = set(obj) - allowed
+    if unknown:
+        errs.append(f"{label} has unknown key(s): {', '.join(sorted(unknown))}")
     if (
         "mode_policy" in obj
         and obj["mode_policy"] is not None
         and not isinstance(obj["mode_policy"], str)
     ):
         errs.append(f"{label} 'mode_policy' must be a string")
-    errs.extend(_validate_models_slots(obj, label))
-    errs.extend(_validate_models_lists(obj, label))
-    errs.extend(_validate_models_forbidden(obj, label))
+    for slot in ("worker", "review", "title"):
+        if slot not in obj:
+            errs.append(f"{label} missing '{slot}'")
+            continue
+        val = obj[slot]
+        if not isinstance(val, dict):
+            errs.append(f"{label} '{slot}' must be an object")
+            continue
+        unk = set(val) - {"provider", "model", "variant"}
+        if unk:
+            errs.append(f"{label} '{slot}' has unknown field(s): {', '.join(sorted(unk))}")
+        for field in ("provider", "model", "variant"):
+            if field in val and val[field] is not None and not isinstance(val[field], str):
+                errs.append(f"{label} '{slot}.{field}' must be a string or null")
+    for key, kind in (("fallbacks", ""), ("forbidden", "regex")):
+        if key not in obj:
+            errs.append(f"{label} missing '{key}'")
+        else:
+            errs.extend(_check_str_list(obj[key], f"{label} '{key}'", kind=kind))
+    compiled = _compile_forbidden_patterns(obj.get("forbidden"))
+    if compiled:
+        for slot in ("worker", "review", "title"):
+            val = obj.get(slot)
+            model = val.get("model") if isinstance(val, dict) else None
+            if isinstance(model, str) and any(rx.search(model) for rx in compiled):
+                errs.append(f"{label} '{slot}.model' matches a forbidden pattern: {model}")
+        if isinstance(obj.get("fallbacks"), list):
+            for idx, item in enumerate(obj["fallbacks"]):
+                if isinstance(item, str) and any(rx.search(item) for rx in compiled):
+                    errs.append(
+                        f"{label} 'fallbacks[{idx}]' matches a forbidden pattern: {item}"
+                    )
     return errs
 
 
-class _Manifest:
-    def __init__(self, path, bucket, missing_msg, invalid_prefix, validate_fn):
-        self.path = path
-        self.bucket = bucket
-        self.missing_msg = missing_msg
-        self.invalid_prefix = invalid_prefix
-        self.validate_fn = validate_fn
+# ---------------------------------------------------------------------------
+# Local-mode models manifest (table-driven)
+# ---------------------------------------------------------------------------
 
-    def load(self):
-        cache = runtime.validation_cache()
-        cache_key = str(self.path)
-        if cache is not None:
-            bucket = cache.setdefault(self.bucket, {})
-            hit = bucket.get(cache_key)
-            if hit is not None:
-                obj, err = hit
-                return (copy.deepcopy(obj), err) if obj is not None else (None, err)
-        if not self.path.is_file():
-            result = (None, self.missing_msg)
-        else:
-            try:
-                obj = strict_json_loads(runtime.core().read_utf8(self.path))
-            except Exception as exc:
-                result = (None, f"{self.invalid_prefix}: {exc}")
-            else:
-                errs = self.validate_fn(obj)
-                result = (None, "; ".join(errs)) if errs else (obj, "")
-        if cache is not None:
-            cache.setdefault(self.bucket, {})[cache_key] = result
-        obj, err = result
-        return (copy.deepcopy(obj), err) if obj is not None else (None, err)
-
-
-def _load_cached_manifest(
-    path, cache_bucket: str, missing_msg: str, invalid_prefix: str, validate_fn
-):
-    return _Manifest(
-        path, cache_bucket, missing_msg, invalid_prefix, validate_fn
-    ).load()
-
-
-def load_dotagents_models(dot_root):
-    base_path = dot_root / ".agents" / "models.json"
-    return _load_cached_manifest(
-        base_path,
-        "models",
-        f"Missing models manifest: {to_slash(base_path)}",
-        f"Invalid JSON in {to_slash(base_path)}",
-        lambda obj: _validate_models_schema(obj, "dotagents/.agents/models.json"),
-    )
-
-
-_LOCAL_SLOT_FIELDS = {
+_LOCAL_SLOT_SCHEMA = {
     "provider": "str",
     "model": "str",
     "base_model": "str",
     "fallback_base_model": "str",
     "num_ctx": "pos_int",
     "num_predict": "pos_int",
-    "temperature": "num",
-    "top_p": "unit_num",
-    "top_k": "int_ge_neg1",
-    "min_p": "zero_unit_num",
-    "reasoning_effort": "effort",
+    "temperature": "nonneg_num",
+    "top_p": ("num_range", 0, 1, True),
+    "top_k": ("int_ge", -1),
+    "min_p": ("num_range", 0, 1, False),
+    "reasoning_effort": ("enum", frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})),
 }
-_VALID_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh"}
-_LOCAL_ALLOWED_MODEL_PREFIXES = ("basalt/", "strata/", "ollama/")
-_LOCAL_VALID_ENGINES = {"basalt", "strata", "ollama"}
-_LOCAL_VALID_PLE_IO = {"direct", "ram"}
-_LOCAL_VALID_VISION = {"off", "dynamic", "cpu"}
-_LOCAL_RUNTIME_INT_FIELDS = (
-    "max_loaded_models",
-    "num_parallel",
-    "min_free_vram_mib",
-    "min_free_ram_mib",
-    "min_steady_free_ram_mib",
-    "max_vram_mib",
-)
-_LOCAL_PROMPT_ROLES = ("orchestrator", "coder", "reviewer")
+
+_LOCAL_RUNTIME_SCHEMA = {
+    "engine": ("enum", _LOCAL_VALID_ENGINES),
+    "api_host": "loopback_url",
+    "ollama_host": "loopback_url",
+    "strata_profile": "str",
+    "ple_io": ("enum", frozenset({"direct", "ram"})),
+    "drafter": "str",
+    "max_loaded_models": "pos_int",
+    "num_parallel": "pos_int",
+    "flash_attention": "bool",
+    "kv_cache_type": "str",
+    "keep_alive": "str",
+    "idle_unload_sec": ("int_ge", 0),
+    "vision": ("enum", frozenset({"off", "dynamic", "cpu"})),
+    "mcp_servers": "unique_str_list",
+    "min_free_vram_mib": "pos_int",
+    "min_free_ram_mib": "pos_int",
+    "min_steady_free_ram_mib": "pos_int",
+    "max_vram_mib": "pos_int",
+    "compaction": {
+        "auto": "bool",
+        "background": "bool",
+        "buffer": "str",
+        "keep": {"tokens": "pos_int"},
+    },
+    "basalt": {
+        "vram_reserve_mib": ("int_ge", 0),
+        "ram_reserve_mib": ("int_ge", 0),
+        "checkpoint_pool_mib": ("int_ge", 0),
+        "prompt_cache": ("int_ge", 1),
+        "ple_row_cache": ("int_ge", 1),
+        "prefill_cpu_share": ("num_range", 0.0, 1.0, False),
+        "adapt_every": ("int_ge", 1),
+        "max_running": ("int_ge", 1),
+        "thinking_temperature": ("num_range", 0.0, 2.0, False),
+        "thinking_max_codeblocks": ("int_ge", 1),
+        "thinking_loop_tokens": ("int_ge", 1),
+        "force_call_on_reopen": "bool",
+        "fit_max_tokens": "bool",
+        "totals_file": "str",
+    },
+    "tool_output": {"max_lines": "pos_int", "max_bytes": "pos_int"},
+    "steps": {"orchestrator": "pos_int", "worker": "pos_int", "review": "pos_int"},
+}
 
 
-def _is_pos_int(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _validate_local_slot_field(item, kind: str, label: str, slot: str, key: str) -> str:
-    is_num = (
-        not isinstance(item, bool)
-        and isinstance(item, (int, float))
-        and (isinstance(item, int) or math.isfinite(item))
-    )
-    if kind == "str" and (not isinstance(item, str) or not item.strip()):
-        return f"{label} '{slot}.{key}' must be a non-empty string"
-    if kind == "pos_int" and not _is_pos_int(item):
-        return f"{label} '{slot}.{key}' must be a positive integer"
-    if kind == "num" and (not is_num or item < 0):
-        return f"{label} '{slot}.{key}' must be a non-negative number"
-    if kind == "unit_num" and (not is_num or item <= 0 or item > 1):
-        return f"{label} '{slot}.{key}' must be in (0, 1]"
-    if kind == "zero_unit_num" and (not is_num or item < 0 or item > 1):
-        return f"{label} '{slot}.{key}' must be in [0, 1]"
-    if kind == "int_ge_neg1" and (
-        isinstance(item, bool) or not isinstance(item, int) or item < -1
-    ):
-        return f"{label} '{slot}.{key}' must be an integer >= -1"
-    if kind == "effort" and (
-        not isinstance(item, str) or item not in _VALID_REASONING_EFFORTS
-    ):
-        return (
-            f"{label} '{slot}.{key}' must be one of {sorted(_VALID_REASONING_EFFORTS)}"
-        )
-    return ""
+def _validate_loopback_url(url_val, label: str, key: str, errs: list):
+    if not isinstance(url_val, str) or not url_val.strip():
+        errs.append(f"{label} 'runtime.{key}' must be a non-empty string")
+        return
+    valid = not any(ch.isspace() for ch in url_val) and ";" not in url_val
+    try:
+        parsed = urllib.parse.urlparse(url_val)
+        port = parsed.port
+        if valid and (
+            parsed.scheme not in ("http", "https")
+            or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+            or parsed.params
+            or parsed.netloc.endswith(":")
+            or (port is not None and not (1 <= port <= 65535))
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in ("", "/")
+            or "?" in url_val
+            or "#" in url_val
+        ):
+            valid = False
+    except ValueError:
+        valid = False
+    if not valid:
+        errs.append(f"{label} 'runtime.{key}' must be an http(s) loopback URL")
 
 
 def _validate_local_slot(val, label: str, slot: str) -> list:
+    errs = _check_object_schema(
+        val, _LOCAL_SLOT_SCHEMA, label, slot, skip_none=True, unknown_word="field(s)"
+    )
     if not isinstance(val, dict):
-        return [f"{label} '{slot}' must be an object"]
-    errs = []
-    unknown = set(val) - set(_LOCAL_SLOT_FIELDS)
-    if unknown:
-        errs.append(
-            f"{label} '{slot}' has unknown field(s): {', '.join(sorted(unknown))}"
-        )
-    for key, kind in _LOCAL_SLOT_FIELDS.items():
-        if key not in val or val[key] is None:
-            continue
-        msg = _validate_local_slot_field(val[key], kind, label, slot, key)
-        if msg:
-            errs.append(msg)
+        return errs
     model = val.get("model")
     if not isinstance(model, str) or not model.strip():
-        errs.append(f"{label} '{slot}.model' must be a non-empty string")
+        if "model" not in val or val["model"] is None:
+            errs.append(f"{label} '{slot}.model' must be a non-empty string")
     elif not model.startswith(_LOCAL_ALLOWED_MODEL_PREFIXES):
         errs.append(f"{label} '{slot}.model' must use a local provider prefix")
     elif not model.split("/", 1)[1].strip():
@@ -345,258 +406,10 @@ def _validate_local_slot(val, label: str, slot: str) -> list:
                 f"{label} '{slot}.model' must match provider '{val['provider']}'"
             )
     if (
-        not isinstance(val.get("base_model"), str)
-        or not val.get("base_model", "").strip()
+        "base_model" not in val
+        or val["base_model"] is None
     ):
         errs.append(f"{label} '{slot}.base_model' must be a non-empty string")
-    return errs
-
-
-def _validate_loopback_url(url_val, label: str, key: str, errs: list):
-    if not isinstance(url_val, str) or not url_val.strip():
-        return
-    text = url_val
-    valid = not any(ch.isspace() for ch in text) and ";" not in text
-    try:
-        parsed = urllib.parse.urlparse(text)
-        port = parsed.port
-        if valid:
-            if parsed.scheme not in ("http", "https") or parsed.hostname not in (
-                "127.0.0.1",
-                "localhost",
-                "::1",
-            ):
-                valid = False
-            elif parsed.params or parsed.netloc.endswith(":"):
-                valid = False
-            elif port is not None and not (1 <= port <= 65535):
-                valid = False
-            elif (
-                parsed.username is not None
-                or parsed.password is not None
-                or parsed.query
-                or parsed.fragment
-                or parsed.path not in ("", "/")
-                or "?" in text
-                or "#" in text
-            ):
-                valid = False
-    except ValueError:
-        valid = False
-    if not valid:
-        errs.append(f"{label} 'runtime.{key}' must be an http(s) loopback URL")
-
-
-_LOCAL_RUNTIME_STRING_FIELDS = (
-    "api_host",
-    "ollama_host",
-    "strata_profile",
-    "drafter",
-    "kv_cache_type",
-    "keep_alive",
-)
-
-
-_LOCAL_BASALT_INT_FIELDS = {
-    "vram_reserve_mib": 0,
-    "ram_reserve_mib": 0,
-    "checkpoint_pool_mib": 0,
-    "prompt_cache": 1,
-    "ple_row_cache": 1,
-    "adapt_every": 1,
-    "max_running": 1,
-    "thinking_max_codeblocks": 1,
-    "thinking_loop_tokens": 1,
-}
-_LOCAL_BASALT_NUM_BOUNDS = {
-    "prefill_cpu_share": (0.0, 1.0),
-    "thinking_temperature": (0.0, 2.0),
-}
-_LOCAL_BASALT_BOOL_FIELDS = ("force_call_on_reopen", "fit_max_tokens")
-
-
-def _validate_local_basalt_subobject(obj: dict, label: str) -> list:
-    errs = []
-    allowed = (
-        set(_LOCAL_BASALT_INT_FIELDS)
-        | set(_LOCAL_BASALT_NUM_BOUNDS)
-        | set(_LOCAL_BASALT_BOOL_FIELDS)
-        | {"totals_file"}
-    )
-    unknown = set(obj) - allowed
-    if unknown:
-        errs.append(
-            f"{label} 'runtime.basalt' has unknown key(s): {', '.join(sorted(unknown))}"
-        )
-    for key, min_v in _LOCAL_BASALT_INT_FIELDS.items():
-        if key in obj and (
-            isinstance(obj[key], bool)
-            or not isinstance(obj[key], int)
-            or obj[key] < min_v
-        ):
-            errs.append(f"{label} 'runtime.basalt.{key}' must be an integer >= {min_v}")
-    for key, (lo, hi) in _LOCAL_BASALT_NUM_BOUNDS.items():
-        if key not in obj:
-            continue
-        val = obj[key]
-        if (
-            isinstance(val, bool)
-            or not isinstance(val, (int, float))
-            or (not isinstance(val, int) and not math.isfinite(val))
-            or val < lo
-            or val > hi
-        ):
-            errs.append(
-                f"{label} 'runtime.basalt.{key}' must be a number in [{lo}, {hi}]"
-            )
-    for key in _LOCAL_BASALT_BOOL_FIELDS:
-        if key in obj and not isinstance(obj[key], bool):
-            errs.append(f"{label} 'runtime.basalt.{key}' must be a boolean")
-    if "totals_file" in obj and (
-        not isinstance(obj["totals_file"], str) or not obj["totals_file"].strip()
-    ):
-        errs.append(f"{label} 'runtime.basalt.totals_file' must be a non-empty string")
-    return errs
-
-
-def _validate_local_compaction_subobject(obj: dict, label: str) -> list:
-    errs = []
-    unknown = set(obj) - {"auto", "background", "buffer", "keep"}
-    if unknown:
-        errs.append(
-            f"{label} 'runtime.compaction' has unknown key(s): {', '.join(sorted(unknown))}"
-        )
-    for key in ("auto", "background"):
-        if key in obj and not isinstance(obj[key], bool):
-            errs.append(f"{label} 'runtime.compaction.{key}' must be a boolean")
-    if "buffer" in obj and (
-        not isinstance(obj["buffer"], str) or not obj["buffer"].strip()
-    ):
-        errs.append(f"{label} 'runtime.compaction.buffer' must be a non-empty string")
-    if "keep" in obj:
-        keep = obj["keep"]
-        if not isinstance(keep, dict):
-            errs.append(f"{label} 'runtime.compaction.keep' must be an object")
-        else:
-            unknown_keep = set(keep) - {"tokens"}
-            if unknown_keep:
-                errs.append(
-                    f"{label} 'runtime.compaction.keep' has unknown key(s): "
-                    f"{', '.join(sorted(unknown_keep))}"
-                )
-            if "tokens" in keep and not _is_pos_int(keep["tokens"]):
-                errs.append(
-                    f"{label} 'runtime.compaction.keep.tokens' must be a positive integer"
-                )
-    return errs
-
-
-def _validate_local_runtime_subobjects(rt: dict, label: str) -> list:
-    errs = []
-    for sub, keys in (
-        ("tool_output", ("max_lines", "max_bytes")),
-        ("steps", ("orchestrator", "worker", "review")),
-    ):
-        if sub not in rt:
-            continue
-        obj = rt[sub]
-        if not isinstance(obj, dict):
-            errs.append(f"{label} 'runtime.{sub}' must be an object")
-            continue
-        unknown = set(obj) - set(keys)
-        if unknown:
-            errs.append(
-                f"{label} 'runtime.{sub}' has unknown key(s): "
-                f"{', '.join(sorted(unknown))}"
-            )
-        for k in keys:
-            if k in obj and not _is_pos_int(obj[k]):
-                errs.append(f"{label} 'runtime.{sub}.{k}' must be a positive integer")
-    for sub, validator in (
-        ("compaction", _validate_local_compaction_subobject),
-        ("basalt", _validate_local_basalt_subobject),
-    ):
-        if sub not in rt:
-            continue
-        obj = rt[sub]
-        if not isinstance(obj, dict):
-            errs.append(f"{label} 'runtime.{sub}' must be an object")
-            continue
-        errs.extend(validator(obj, label))
-    return errs
-
-
-_LOCAL_RUNTIME_ENUMS = (
-    ("engine", _LOCAL_VALID_ENGINES),
-    ("ple_io", _LOCAL_VALID_PLE_IO),
-    ("vision", _LOCAL_VALID_VISION),
-)
-_LOCAL_RUNTIME_ALLOWED_KEYS = frozenset(
-    {
-        "engine",
-        "api_host",
-        "ollama_host",
-        "strata_profile",
-        "ple_io",
-        "drafter",
-        "flash_attention",
-        "kv_cache_type",
-        "keep_alive",
-        "idle_unload_sec",
-        "vision",
-        "mcp_servers",
-        "compaction",
-        "basalt",
-        "tool_output",
-        "steps",
-        *_LOCAL_RUNTIME_INT_FIELDS,
-    }
-)
-
-
-def _validate_local_runtime_scalars(rt: dict, label: str) -> list:
-    errs = []
-    for key, valid in _LOCAL_RUNTIME_ENUMS:
-        if key in rt and (not isinstance(rt[key], str) or rt[key] not in valid):
-            errs.append(f"{label} 'runtime.{key}' must be one of {sorted(valid)}")
-    if "idle_unload_sec" in rt:
-        u = rt["idle_unload_sec"]
-        if isinstance(u, bool) or not isinstance(u, int) or u < 0:
-            errs.append(f"{label} 'runtime.idle_unload_sec' must be an integer >= 0")
-    if "mcp_servers" in rt:
-        servers = rt["mcp_servers"]
-        if not isinstance(servers, list) or any(
-            not isinstance(s, str) or not s.strip() for s in servers
-        ):
-            errs.append(
-                f"{label} 'runtime.mcp_servers' must be a list of non-empty strings"
-            )
-        elif len(set(servers)) != len(servers):
-            errs.append(f"{label} 'runtime.mcp_servers' must not contain duplicates")
-    for key in _LOCAL_RUNTIME_INT_FIELDS:
-        if key in rt and not _is_pos_int(rt[key]):
-            errs.append(f"{label} 'runtime.{key}' must be a positive integer")
-    if "flash_attention" in rt and not isinstance(rt["flash_attention"], bool):
-        errs.append(f"{label} 'runtime.flash_attention' must be a boolean")
-    for key in _LOCAL_RUNTIME_STRING_FIELDS:
-        if key in rt and (not isinstance(rt[key], str) or not rt[key].strip()):
-            errs.append(f"{label} 'runtime.{key}' must be a non-empty string")
-    return errs
-
-
-def _validate_local_runtime(rt, label: str) -> list:
-    if not isinstance(rt, dict):
-        return [f"{label} 'runtime' must be an object"]
-    errs = []
-    unknown = set(rt) - _LOCAL_RUNTIME_ALLOWED_KEYS
-    if unknown:
-        errs.append(
-            f"{label} 'runtime' has unknown key(s): {', '.join(sorted(unknown))}"
-        )
-    errs.extend(_validate_local_runtime_scalars(rt, label))
-    for url_key in ("api_host", "ollama_host"):
-        _validate_loopback_url(rt.get(url_key), label, url_key, errs)
-    errs.extend(_validate_local_runtime_subobjects(rt, label))
     return errs
 
 
@@ -604,26 +417,17 @@ def _validate_local_engine_matches(obj: dict, label: str) -> list:
     rt = obj.get("runtime")
     if not isinstance(rt, dict):
         return []
-    if "engine" not in rt or rt.get("engine") is None:
-        engine = "ollama"
-    else:
-        engine = rt.get("engine")
-        if not isinstance(engine, str) or engine not in _LOCAL_VALID_ENGINES:
-            return []
+    engine = "ollama" if "engine" not in rt else rt.get("engine")
+    if not isinstance(engine, str) or engine not in _LOCAL_VALID_ENGINES:
+        return []
     errs = []
-    for slot in ("orchestrator", "worker", "review", "title"):
+    for slot in _LOCAL_SLOTS:
         val = obj.get(slot)
         if not isinstance(val, dict):
             continue
         provider = val.get("provider")
-        if (
-            isinstance(provider, str)
-            and provider.strip()
-            and provider.strip() != engine
-        ):
-            errs.append(
-                f"{label} '{slot}.provider' must match runtime.engine '{engine}'"
-            )
+        if isinstance(provider, str) and provider.strip() and provider.strip() != engine:
+            errs.append(f"{label} '{slot}.provider' must match runtime.engine '{engine}'")
         model = val.get("model")
         if isinstance(model, str) and "/" in model:
             prefix = model.split("/", 1)[0]
@@ -638,15 +442,7 @@ def _validate_local_models_schema(obj, label: str) -> list:
     if not isinstance(obj, dict):
         return [f"{label} must be a JSON object"]
     errs = []
-    allowed = {
-        "mode_policy",
-        "orchestrator",
-        "worker",
-        "review",
-        "title",
-        "runtime",
-        "forbidden",
-    }
+    allowed = {"mode_policy", *_LOCAL_SLOTS, "runtime", "forbidden"}
     unknown = set(obj) - allowed
     if unknown:
         errs.append(f"{label} has unknown key(s): {', '.join(sorted(unknown))}")
@@ -654,7 +450,7 @@ def _validate_local_models_schema(obj, label: str) -> list:
         not isinstance(obj["mode_policy"], str) or not obj["mode_policy"].strip()
     ):
         errs.append(f"{label} 'mode_policy' must be a non-empty string")
-    for slot in ("orchestrator", "worker", "review", "title"):
+    for slot in _LOCAL_SLOTS:
         if slot not in obj:
             errs.append(f"{label} missing '{slot}'")
         else:
@@ -662,32 +458,149 @@ def _validate_local_models_schema(obj, label: str) -> list:
     if "runtime" not in obj:
         errs.append(f"{label} missing 'runtime'")
     else:
-        errs.extend(_validate_local_runtime(obj["runtime"], label))
+        errs.extend(_check_object_schema(obj["runtime"], _LOCAL_RUNTIME_SCHEMA, label, "runtime"))
     errs.extend(_validate_local_engine_matches(obj, label))
-    compiled_forb = []
-    forb = obj.get("forbidden")
-    if not isinstance(forb, list):
-        errs.append(f"{label} 'forbidden' must be a list")
-    else:
-        for idx, item in enumerate(forb):
-            if not isinstance(item, str) or not item.strip():
-                errs.append(f"{label} 'forbidden[{idx}]' must be a non-empty string")
-                continue
-            try:
-                compiled_forb.append(re.compile(item))
-            except re.error as exc:
-                errs.append(f"{label} 'forbidden[{idx}]' is not a valid regex: {exc}")
-    for slot in ("orchestrator", "worker", "review", "title"):
+    errs.extend(_check_str_list(obj.get("forbidden"), f"{label} 'forbidden'", kind="regex"))
+    compiled = _compile_forbidden_patterns(obj.get("forbidden"))
+    for slot in _LOCAL_SLOTS:
         slot_obj = obj.get(slot)
         if not isinstance(slot_obj, dict):
             continue
         for field in ("model", "base_model", "fallback_base_model"):
             value = slot_obj.get(field)
-            if isinstance(value, str) and any(rx.search(value) for rx in compiled_forb):
-                errs.append(
-                    f"{label} '{slot}.{field}' matches a forbidden pattern: {value}"
-                )
+            if isinstance(value, str) and any(rx.search(value) for rx in compiled):
+                errs.append(f"{label} '{slot}.{field}' matches a forbidden pattern: {value}")
     return errs
+
+
+# ---------------------------------------------------------------------------
+# MCP manifest & runtime resolution
+# ---------------------------------------------------------------------------
+
+
+def _is_valid_remote_mcp_url(url) -> bool:
+    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
+        return False
+    probe = _MCP_URL_PORT_PLACEHOLDER_RE.sub(":8080", url)
+    probe = _MCP_URL_PLACEHOLDER_RE.sub("placeholder", probe)
+    if "${" in probe:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(probe)
+        scheme_probe = _MCP_URL_PLACEHOLDER_RE.sub(
+            "placeholder", _MCP_URL_PORT_PLACEHOLDER_RE.sub("", url)
+        )
+        if (
+            _MCP_URL_PLACEHOLDER_RE.match(url)
+            and "://" not in url
+            and not urllib.parse.urlparse(scheme_probe).scheme
+        ):
+            parsed = urllib.parse.urlparse("https://" + probe)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or parsed.netloc.endswith(":")
+            or not parsed.hostname
+        ):
+            return False
+        if parsed.port is not None and not (1 <= parsed.port <= 65535):
+            return False
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_mcp_entry(name, spec, label: str) -> list:
+    sp = f"{label} '{name}'"
+    if not isinstance(name, str) or not name.strip():
+        return [f"{label} has an empty server name"]
+    if not isinstance(spec, dict):
+        return [f"{sp} must be a JSON object"]
+    errs = []
+    unknown = set(spec) - {"enabled", "requires_env", "command", "args", "env", "url", "headers"}
+    if unknown:
+        errs.append(f"{sp} has unknown key(s): {', '.join(sorted(unknown))}")
+    if "enabled" in spec and not isinstance(spec["enabled"], bool):
+        errs.append(f"{sp} 'enabled' must be a boolean")
+    if "requires_env" in spec:
+        errs.extend(_check_str_list(spec["requires_env"], f"{sp} 'requires_env'", kind="env_var"))
+    has_cmd, has_url = "command" in spec, "url" in spec
+    if has_cmd == has_url:
+        errs.append(f"{sp} must define exactly one of 'command' or 'url'")
+    elif has_cmd:
+        if not isinstance(spec.get("command"), str) or not spec["command"].strip():
+            errs.append(f"{sp} 'command' must be a non-empty string")
+        if "headers" in spec:
+            errs.append(f"{sp} stdio server must not define 'headers'")
+        if "args" in spec and (
+            not isinstance(spec["args"], list) or any(not isinstance(a, str) for a in spec["args"])
+        ):
+            errs.append(f"{sp} 'args' must be a list of strings")
+        if "env" in spec:
+            errs.extend(_check_str_map(spec["env"], f"{sp} 'env'"))
+    else:
+        url = spec.get("url")
+        if not isinstance(url, str) or not url.strip():
+            errs.append(f"{sp} 'url' must be a non-empty string")
+        elif not _is_valid_remote_mcp_url(url):
+            errs.append(f"{sp} 'url' must be an http(s) URL")
+        for banned in ("args", "env"):
+            if banned in spec:
+                errs.append(f"{sp} remote server must not define '{banned}'")
+        if "headers" in spec:
+            errs.extend(_check_str_map(spec["headers"], f"{sp} 'headers'"))
+    return errs
+
+
+def _validate_mcp_schema(obj, label: str) -> list:
+    if not isinstance(obj, dict):
+        return [f"{label} must be a JSON object"]
+    errs = []
+    for name, spec in obj.items():
+        errs.extend(_validate_mcp_entry(name, spec, label))
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Cached manifest loaders & MCP resolution helpers
+# ---------------------------------------------------------------------------
+
+
+def _load_cached_manifest(
+    path, cache_bucket: str, missing_msg: str, invalid_prefix: str, validate_fn
+):
+    cache = runtime.validation_cache()
+    cache_key = str(path)
+    if cache is not None:
+        hit = cache.setdefault(cache_bucket, {}).get(cache_key)
+        if hit is not None:
+            obj, err = hit
+            return (copy.deepcopy(obj), err) if obj is not None else (None, err)
+    if not path.is_file():
+        result = (None, missing_msg)
+    else:
+        try:
+            obj = strict_json_loads(runtime.core().read_utf8(path))
+        except Exception as exc:
+            result = (None, f"{invalid_prefix}: {exc}")
+        else:
+            errs = validate_fn(obj)
+            result = (None, "; ".join(errs)) if errs else (obj, "")
+    if cache is not None:
+        cache.setdefault(cache_bucket, {})[cache_key] = result
+    obj, err = result
+    return (copy.deepcopy(obj), err) if obj is not None else (None, err)
+
+
+def load_dotagents_models(dot_root):
+    base_path = dot_root / ".agents" / "models.json"
+    return _load_cached_manifest(
+        base_path,
+        "models",
+        f"Missing models manifest: {to_slash(base_path)}",
+        f"Invalid JSON in {to_slash(base_path)}",
+        lambda obj: _validate_models_schema(obj, "dotagents/.agents/models.json"),
+    )
 
 
 def load_dotagents_local_models(dot_root):
@@ -718,139 +631,6 @@ def load_dotagents_local_prompts(dot_root):
             return None, f"Empty local prompt: {to_slash(p)}"
         out[role] = text
     return out, ""
-
-
-def _validate_str_map(value, label: str) -> list:
-    if not isinstance(value, dict):
-        return [f"{label} must be an object"]
-    errs = []
-    for key, item in value.items():
-        if not isinstance(key, str) or not key.strip():
-            errs.append(f"{label} has an empty key")
-            continue
-        if not isinstance(item, str) or not item.strip():
-            errs.append(f"{label}.{key} must be a non-empty string")
-    return errs
-
-
-def _validate_mcp_requires_env(spec: dict, sp: str, errs: list):
-    if "requires_env" not in spec:
-        return
-    req = spec["requires_env"]
-    if not isinstance(req, list):
-        errs.append(f"{sp} 'requires_env' must be a list")
-        return
-    for idx, var in enumerate(req):
-        if not isinstance(var, str) or not var.strip():
-            errs.append(f"{sp} 'requires_env[{idx}]' must be a non-empty string")
-        elif not runtime.MCP_ENV_VAR_RE.match(var):
-            errs.append(
-                f"{sp} 'requires_env[{idx}]' must be an environment variable name"
-            )
-
-
-def _validate_mcp_command_spec(spec: dict, sp: str, errs: list):
-    cmd = spec.get("command")
-    if not isinstance(cmd, str) or not cmd.strip():
-        errs.append(f"{sp} 'command' must be a non-empty string")
-    if "headers" in spec:
-        errs.append(f"{sp} stdio server must not define 'headers'")
-    if "args" in spec:
-        args = spec["args"]
-        if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
-            errs.append(f"{sp} 'args' must be a list of strings")
-    if "env" in spec:
-        errs.extend(_validate_str_map(spec["env"], f"{sp} 'env'"))
-
-
-_MCP_URL_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
-_MCP_URL_PORT_PLACEHOLDER_RE = re.compile(r":\$\{[A-Za-z_][A-Za-z0-9_]*\}")
-
-
-def _is_valid_remote_mcp_url(url) -> bool:
-    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
-        return False
-    probe = _MCP_URL_PORT_PLACEHOLDER_RE.sub(":8080", url)
-    probe = _MCP_URL_PLACEHOLDER_RE.sub("placeholder", probe)
-    if "${" in probe:
-        return False
-    try:
-        parsed = urllib.parse.urlparse(probe)
-        scheme_probe = _MCP_URL_PLACEHOLDER_RE.sub(
-            "placeholder", _MCP_URL_PORT_PLACEHOLDER_RE.sub("", url)
-        )
-        if (
-            _MCP_URL_PLACEHOLDER_RE.match(url)
-            and "://" not in url
-            and not urllib.parse.urlparse(scheme_probe).scheme
-        ):
-            parsed = urllib.parse.urlparse("https://" + probe)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            return False
-        if parsed.netloc.endswith(":"):
-            return False
-        hostname = parsed.hostname
-        port = parsed.port
-        if not hostname:
-            return False
-        if port is not None and not (1 <= port <= 65535):
-            return False
-    except ValueError:
-        return False
-    return True
-
-
-def _validate_mcp_remote_spec(spec: dict, sp: str, errs: list):
-    url = spec.get("url")
-    if not isinstance(url, str) or not url.strip():
-        errs.append(f"{sp} 'url' must be a non-empty string")
-    elif not _is_valid_remote_mcp_url(url):
-        errs.append(f"{sp} 'url' must be an http(s) URL")
-    for banned in ("args", "env"):
-        if banned in spec:
-            errs.append(f"{sp} remote server must not define '{banned}'")
-    if "headers" in spec:
-        errs.extend(_validate_str_map(spec["headers"], f"{sp} 'headers'"))
-
-
-def _validate_mcp_entry(name, spec, label: str) -> list:
-    sp = f"{label} '{name}'"
-    if not isinstance(name, str) or not name.strip():
-        return [f"{label} has an empty server name"]
-    if not isinstance(spec, dict):
-        return [f"{sp} must be a JSON object"]
-    errs = []
-    unknown = set(spec) - {
-        "enabled",
-        "requires_env",
-        "command",
-        "args",
-        "env",
-        "url",
-        "headers",
-    }
-    if unknown:
-        errs.append(f"{sp} has unknown key(s): {', '.join(sorted(unknown))}")
-    if "enabled" in spec and not isinstance(spec["enabled"], bool):
-        errs.append(f"{sp} 'enabled' must be a boolean")
-    _validate_mcp_requires_env(spec, sp, errs)
-    has_cmd, has_url = "command" in spec, "url" in spec
-    if has_cmd == has_url:
-        errs.append(f"{sp} must define exactly one of 'command' or 'url'")
-    elif has_cmd:
-        _validate_mcp_command_spec(spec, sp, errs)
-    else:
-        _validate_mcp_remote_spec(spec, sp, errs)
-    return errs
-
-
-def _validate_mcp_schema(obj, label: str) -> list:
-    if not isinstance(obj, dict):
-        return [f"{label} must be a JSON object"]
-    errs = []
-    for name, spec in obj.items():
-        errs.extend(_validate_mcp_entry(name, spec, label))
-    return errs
 
 
 def load_dotagents_mcp(dot_root):
@@ -924,9 +704,7 @@ def _resolve_active_mcp_servers(mcp_obj: dict, environ: dict = None) -> tuple:
     active, managed = {}, []
     for name, spec in (mcp_obj or {}).items():
         managed.append(name)
-        if not isinstance(spec, dict):
-            continue
-        if spec.get("enabled") is False:
+        if not isinstance(spec, dict) or spec.get("enabled") is False:
             continue
         required = spec.get("requires_env")
         if isinstance(required, list) and any(

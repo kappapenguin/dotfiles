@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import runtime
 from .jsonc import strict_json_loads
+from .manifests import _is_strict_int
 from .opencode import _strip_provider_prefix
 
 
@@ -32,10 +33,6 @@ def _required_ollama_aliases(manifest: dict) -> list:
         if alias and alias not in aliases:
             aliases.append(alias)
     return aliases
-
-
-def _is_strict_int(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _ollama_model_on_gpu(model) -> bool:
@@ -92,17 +89,25 @@ def _check_ollama_ps_and_vram(vram: dict, ps_models: list, rt: dict) -> list:
     return checks
 
 
+def _slot_wire_id(slot) -> str:
+    if not isinstance(slot, dict):
+        return ""
+    base = slot.get("base_model")
+    if isinstance(base, str) and base.strip():
+        return base.strip()
+    model = slot.get("model")
+    return (
+        _strip_provider_prefix(model.strip()).strip()
+        if isinstance(model, str)
+        else ""
+    )
+
+
 def _required_external_wire_ids(manifest: dict) -> list:
     lm = runtime.local_mode_mod()
     ids = []
     for role in lm._LOCAL_SLOTS:
-        slot = manifest.get(role)
-        if not isinstance(slot, dict):
-            continue
-        wid = str(
-            slot.get("base_model")
-            or _strip_provider_prefix(str(slot.get("model") or ""))
-        ).strip()
+        wid = _slot_wire_id(manifest.get(role))
         if wid and wid not in ids:
             ids.append(wid)
     return ids
@@ -259,10 +264,10 @@ def check_preflight(manifest: dict) -> tuple:
 
 
 def _validate_ping_tool_calls(calls: list) -> bool:
-    if not calls or not isinstance(calls[0], dict):
+    if not isinstance(calls, list) or not calls or not isinstance(calls[0], dict):
         return False
-    fn = calls[0].get("function") or {}
-    if fn.get("name") != "ping":
+    fn = calls[0].get("function")
+    if not isinstance(fn, dict) or fn.get("name") != "ping":
         return False
     raw_args = fn.get("arguments")
     try:
@@ -346,21 +351,33 @@ def _provision_external_models(
         print(f"[ERROR] {err}", file=sys.stderr)
         return 1
     host = str(rt.get("api_host") or "http://127.0.0.1:8080").rstrip("/")
-    worker = manifest.get("worker") or {}
-    model_id = str(
-        worker.get("base_model")
-        or _strip_provider_prefix(str(worker.get("model") or ""))
-    )
-    efforts = []
+    default_id = _slot_wire_id(manifest.get("worker"))
+    pairs = []
     for role in lm._LOCAL_SLOTS:
-        eff = (manifest.get(role) or {}).get("reasoning_effort")
-        if isinstance(eff, str) and eff and eff not in efforts:
-            efforts.append(eff)
-    if not efforts:
-        efforts = ["none", "low"]
+        slot = manifest.get(role) if isinstance(manifest.get(role), dict) else {}
+        mid = _slot_wire_id(slot) or default_id
+        eff = slot.get("reasoning_effort")
+        if mid and isinstance(eff, str) and eff.strip():
+            pair = (mid, eff.strip())
+            if pair not in pairs:
+                pairs.append(pair)
+    wire_ids = _required_external_wire_ids(manifest)
+    if not pairs:
+        if not wire_ids:
+            print(
+                "[ERROR] Missing base_model for external engine provision",
+                file=sys.stderr,
+            )
+            return 1
+        pairs = [(wid, eff) for wid in wire_ids for eff in ("none", "low")]
+    else:
+        covered = {mid for mid, _eff in pairs}
+        for wid in wire_ids:
+            if wid not in covered:
+                pairs.append((wid, "none"))
     all_ok = True
-    for effort in efforts:
-        ok, detail = lm._smoke_test_tool_call(host, model_id, effort=effort)
+    for mid, effort in pairs:
+        ok, detail = lm._smoke_test_tool_call(host, mid, effort=effort)
         print(f"[{'PASS' if ok else 'FAIL'}] {detail}")
         all_ok = all_ok and ok
     return 0 if all_ok else 1

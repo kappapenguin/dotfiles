@@ -250,7 +250,7 @@ _LOCAL_COMMANDS = {
         "description": "Run 100% local autonomous improvement loop until ZERO_REMAINING_ISSUES",
         "template": (
             "`local-autonomous-dev` スキルとオーケストレーター規約に従い、以下の課題に対して"
-            "計画→`local-coder`実装・単一検証(対象リポジトリの`AGENTS.md`またはマニフェストに応じた検証コマンド)→`local-reviewer`文脈排除の全体9軸監査→修正の自律ループを実行し、"
+            "計画→`local-coder`実装・単一検証(対象リポジトリの`AGENTS.md`またはマニフェストに応じた検証コマンド)→`local-reviewer`段階的9軸監査(変更＋影響範囲の高速収束→文脈排除の全体最終ゲート)→修正の自律ループを実行し、"
             "`ZERO_REMAINING_ISSUES` 収束まで完走せよ（最大5ラウンド・2回連続同一失敗時は停止）。課題: $ARGUMENTS"
         ),
     },
@@ -433,10 +433,10 @@ def _build_local_agents(local_models: dict, prompts: dict) -> dict:
             "permissions": [{"action": "subagent", "resource": "*", "effect": "deny"}],
         },
         "local-reviewer": {
-            "description": "100% local SOTA read-only context-free full-repo adversarial reviewer",
+            "description": "100% local SOTA read-only context-free staged and full-repo adversarial reviewer",
             "mode": "subagent",
             "model": review_model,
-            "steps": int(steps.get("review", 20)),
+            "steps": int(steps.get("review", 12)),
             "system": prompts["reviewer"],
             **_agent_runtime_overrides(rev_cfg or work_cfg),
             "permissions": [

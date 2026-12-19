@@ -54,10 +54,9 @@ from .local_server import (
     _terminate_process,
     _wait_basalt_loaded,
 )
-from .manifests import _validate_local_models_schema
+from .manifests import _LOCAL_SLOTS, _validate_local_models_schema
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_LOCAL_SLOTS = ("orchestrator", "worker", "review", "title")
 _HTTP_ERRORS = (
     urllib.error.URLError,
     http.client.HTTPException,
@@ -148,6 +147,9 @@ def _engine_kind(manifest: dict) -> str:
     return str((manifest.get("runtime") or {}).get("engine") or "ollama").strip()
 
 
+_MAX_HTTP_JSON_BYTES = 16 * 1024 * 1024
+
+
 def _http_json(url: str, payload: dict = None, timeout: int = 30) -> dict:
     data = (
         None
@@ -158,7 +160,10 @@ def _http_json(url: str, payload: dict = None, timeout: int = 30) -> dict:
     req = urllib.request.Request(url, data=data, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
-        return strict_json_loads(resp.read().decode("utf-8"))
+        raw = resp.read(_MAX_HTTP_JSON_BYTES + 1)
+    if len(raw) > _MAX_HTTP_JSON_BYTES:
+        raise ValueError("HTTP JSON response exceeds 16 MiB limit")
+    return strict_json_loads(raw.decode("utf-8"))
 
 
 def query_system_memory_mib() -> dict:
@@ -252,7 +257,12 @@ def build_ollama_env(manifest: dict, base_env: dict = None) -> dict:
 
 
 def _detached_kwargs(env: dict) -> dict:
-    kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "env": env}
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+    }
     if sys.platform == "win32":
         kwargs["creationflags"] = (
             subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP

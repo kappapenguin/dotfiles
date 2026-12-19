@@ -2,7 +2,9 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+REPO_ROOT="$SCRIPT_DIR"
 SETUP_PY="$SCRIPT_DIR/setup.py"
+PY_MODULE="${DOTFILES_PY_MODULE:-}"
 PY_CHECK='import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'
 
 has_py() {
@@ -14,22 +16,37 @@ has_py() {
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     if command -v cygpath >/dev/null 2>&1; then
+      REPO_ROOT="$(cygpath -w "$REPO_ROOT")"
       SETUP_PY="$(cygpath -w "$SETUP_PY")"
+    fi
+    if [ -n "$PY_MODULE" ]; then
+      PYTHONPATH="$REPO_ROOT${PYTHONPATH:+;$PYTHONPATH}"
+      export PYTHONPATH
+      set -- -m "$PY_MODULE" ${1+"$@"}
+    else
+      set -- "$SETUP_PY" ${1+"$@"}
     fi
     # Require native Windows Python: skip MSYS2/Cygwin builds (sys.platform != win32).
     PY_CHECK='import sys; sys.exit(0 if sys.platform == "win32" and sys.version_info >= (3, 12) else 1)'
     for ver in -3 -3.15 -3.14 -3.13 -3.12; do
-      has_py py "$ver" && exec py "$ver" "$SETUP_PY" ${1+"$@"}
+      has_py py "$ver" && exec py "$ver" "$@"
     done
     for cand in python python3; do
-      has_py "$cand" && exec "$cand" "$SETUP_PY" ${1+"$@"}
+      has_py "$cand" && exec "$cand" "$@"
     done
     printf 'Python 3.12+ not found. Install via: winget install -e --id Python.Python.3.15\n' >&2
     exit 1
     ;;
   *)
+    if [ -n "$PY_MODULE" ]; then
+      PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+      export PYTHONPATH
+      set -- -m "$PY_MODULE" ${1+"$@"}
+    else
+      set -- "$SETUP_PY" ${1+"$@"}
+    fi
     for cand in python3 python python3.15 python3.14 python3.13 python3.12; do
-      has_py "$cand" && exec "$cand" "$SETUP_PY" ${1+"$@"}
+      has_py "$cand" && exec "$cand" "$@"
     done
     printf 'Python 3.12+ not found. Please install python3.\n' >&2
     exit 1

@@ -133,36 +133,54 @@ def _validate_cmd_files(repo_files: list, assert_true, raw_cache: dict = None):
         assert_true(_is_crlf(raw), f"{rel}: CRLF line endings")
 
 
+def _run_checked_tool(cmd: list, **kwargs) -> tuple:
+    try:
+        res = runtime.subprocess_mod().run(cmd, capture_output=True, **kwargs)
+    except OSError as exc:
+        return None, str(exc)
+    raw_err = res.stderr
+    if isinstance(raw_err, bytes):
+        err = raw_err.decode("utf-8", errors="replace").strip()
+    else:
+        err = (raw_err or "").strip()
+    return res, err
+
+
 def _check_shell_batch(checker: str, items: list, assert_true):
+    name = Path(checker).name
     if len(items) == 1:
         sf, rel = items[0]
-        ok = (
-            runtime.subprocess_mod()
-            .run([checker, "-n", str(sf)], capture_output=True)
-            .returncode
-            == 0
+        res, err = _run_checked_tool([checker, "-n", str(sf)])
+        ok = res is not None and res.returncode == 0
+        assert_true(
+            ok, runtime.label_with_detail(f"{rel}: passes {name} -n", "" if ok else err)
         )
-        assert_true(ok, f"{rel}: passes {Path(checker).name} -n")
         return
     # Batch syntax checks in a single shell invocation; report per-file status.
     script = 'for f in "$@"; do if "$0" -n "$f" 2>/dev/null; then printf "OK\\t%s\\n" "$f"; else printf "FAIL\\t%s\\n" "$f"; fi; done'
-    res = runtime.subprocess_mod().run(
+    res, err = _run_checked_tool(
         [checker, "-c", script, checker] + [str(sf) for sf, _ in items],
-        capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
     statuses = {}
-    for line in res.stdout.splitlines():
+    for line in (res.stdout if res is not None else "").splitlines():
         if "\t" in line:
             st, path_str = line.split("\t", 1)
             statuses[path_str] = st == "OK"
     for sf, rel in items:
-        assert_true(
-            statuses.get(str(sf), False),
-            f"{rel}: passes {Path(checker).name} -n",
+        ok = res is not None and res.returncode == 0 and statuses.get(str(sf), False)
+        detail = (
+            ""
+            if ok
+            else (
+                err
+                if (res is None or res.returncode != 0 or str(sf) not in statuses)
+                else ""
+            )
         )
+        assert_true(ok, runtime.label_with_detail(f"{rel}: passes {name} -n", detail))
 
 
 def _validate_shell_files(repo_files: list, assert_true, raw_cache: dict = None):
@@ -200,23 +218,31 @@ def _parse_ps1_files(ps1_to_parse: list, ps_exe: str, assert_true):
         "$t=$null;$e=$null;$null=[System.Management.Automation.Language.Parser]::ParseFile($f,[ref]$t,[ref]$e); "
         'Write-Output ((@($e).Count -eq 0).ToString() + "`t" + $f) }'
     )
-    res = runtime.subprocess_mod().run(
+    res, err = _run_checked_tool(
         [ps_exe, "-NoProfile", "-Command", cmd],
-        capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         env=env,
     )
     ps_statuses = {}
-    for line in res.stdout.splitlines():
+    for line in (res.stdout if res is not None else "").splitlines():
         if "\t" in line:
             st, path_str = line.split("\t", 1)
             ps_statuses[path_str] = st.strip().lower() == "true"
     for pf, rel in ps1_to_parse:
+        ok = res is not None and res.returncode == 0 and ps_statuses.get(str(pf), False)
+        detail = (
+            ""
+            if ok
+            else (
+                err
+                if (res is None or res.returncode != 0 or str(pf) not in ps_statuses)
+                else ""
+            )
+        )
         assert_true(
-            res.returncode == 0 and ps_statuses.get(str(pf), False),
-            f"{rel}: parses without errors",
+            ok, runtime.label_with_detail(f"{rel}: parses without errors", detail)
         )
 
 
@@ -255,67 +281,54 @@ def _pick_lua_tool():
 
 
 def _validate_lua_files(lua_files: list) -> list:
-    events = []
     if not lua_files:
-        return events
+        return []
     paths = [str(p) for p in lua_files]
     count = len(paths)
     env = os.environ.copy()
     lua_tool, lua_tool_exe = _pick_lua_tool()
     if lua_tool == "luajit":
         env["DOTFILES_LUA_FILES"] = "\n".join(paths)
-        res = runtime.subprocess_mod().run(
-            [lua_tool_exe, "-e", LUA_SYNTAX_SCRIPT], capture_output=True, env=env
-        )
-        err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
-        msg = runtime.label_with_detail(
+        cmd, label = (
+            [lua_tool_exe, "-e", LUA_SYNTAX_SCRIPT],
             f"Lua files load cleanly (luajit, {count} files)",
-            err_text if res.returncode != 0 else "",
         )
-        events.append(("assert", res.returncode == 0, msg))
     elif lua_tool == "nvim":
         env["DOTFILES_LUA_FILES"] = json.dumps(paths)
-        cmd = (
+        nvim_cmd = (
             "lua local ok = true; local files = vim.json.decode(vim.env.DOTFILES_LUA_FILES); "
             "for _, f in ipairs(files) do local chunk, err = loadfile(f); "
             "if not chunk then ok = false; vim.api.nvim_err_writeln(tostring(err)) end end; "
             "if not ok then vim.cmd('cquit 1') end"
         )
-        res = runtime.subprocess_mod().run(
-            [lua_tool_exe, "--headless", "-u", "NONE", "-c", cmd, "-c", "qa!"],
-            capture_output=True,
-            env=env,
-        )
-        err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
-        msg = runtime.label_with_detail(
+        cmd, label = (
+            [lua_tool_exe, "--headless", "-u", "NONE", "-c", nvim_cmd, "-c", "qa!"],
             "Lua files load cleanly (nvim loadfile)",
-            err_text if res.returncode != 0 else "",
         )
-        events.append(("assert", res.returncode == 0, msg))
     elif lua_tool == "luac":
-        res = runtime.subprocess_mod().run(
-            [lua_tool_exe, "-p", *paths], capture_output=True
-        )
-        err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
-        msg = runtime.label_with_detail(
+        cmd, label = (
+            [lua_tool_exe, "-p", *paths],
             f"Lua files parse cleanly (luac -p, {count} files)",
-            err_text if res.returncode != 0 else "",
         )
-        events.append(("assert", res.returncode == 0, msg))
     else:
-        events.append(
+        return [
             ("print", "[SKIP] Lua syntax check skipped (nvim/luajit/luac not in PATH)")
-        )
-    return events
+        ]
+    res, err = _run_checked_tool(cmd, env=env)
+    ok = res is not None and res.returncode == 0
+    return [("assert", ok, runtime.label_with_detail(label, "" if ok else err))]
 
 
 def _run_stylua_check(lua_files: list, stylua_exe, stylua_cfg, nvim_dir) -> list:
     if stylua_exe and stylua_cfg.is_file() and nvim_dir.is_dir():
-        res = runtime.subprocess_mod().run(
-            [stylua_exe, "--check", "--config-path", str(stylua_cfg), str(nvim_dir)],
-            capture_output=True,
+        res, err = _run_checked_tool(
+            [stylua_exe, "--check", "--config-path", str(stylua_cfg), str(nvim_dir)]
         )
-        return [("assert", res.returncode == 0, "nvim Lua files pass stylua --check")]
+        ok = res is not None and res.returncode == 0
+        msg = runtime.label_with_detail(
+            "nvim Lua files pass stylua --check", "" if ok else err
+        )
+        return [("assert", ok, msg)]
     if lua_files:
         return [("print", "[SKIP] stylua --check skipped (stylua not in PATH)")]
     return []

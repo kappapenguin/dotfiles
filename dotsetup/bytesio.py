@@ -156,9 +156,7 @@ def write_bytes_atomic(
             tmp_path = f.name
             f.write(data)
         if not runtime.is_windows():
-            mode_fn = getattr(
-                runtime.core_or_none(), "_target_file_mode", _target_file_mode
-            )
+            mode_fn = runtime.hook("_target_file_mode", _target_file_mode)
             target_mode = (
                 mode
                 if mode is not None
@@ -228,9 +226,7 @@ def _reserve_backup_path(path, mode: int):
 def backup_file_copy(path):
     if not runtime.is_windows():
         real_path = type(path)(os.path.realpath(path))
-        mode_fn = getattr(
-            runtime.core_or_none(), "_target_file_mode", _target_file_mode
-        )
+        mode_fn = runtime.hook("_target_file_mode", _target_file_mode)
         mode = mode_fn(
             real_path,
             stat.S_IMODE(os.stat(path).st_mode),

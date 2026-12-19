@@ -2,6 +2,7 @@
 """Thin facade for the cross-platform dotfiles setup CLI (implementation in dotsetup/)."""
 
 import ast
+import importlib
 import os
 import shutil
 import subprocess
@@ -56,54 +57,29 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 sys.modules["_dotfiles_setup"] = _current_module()
 
-from dotsetup import (
-    astcheck,
-    audit,
-    bytesio,
-    cli,
-    jsonc,
-    links,
-    local_bench,
-    local_mode,
-    local_preflight,
-    local_server,
-    manifests,
-    opencode,
-    paths,
-    registry,
-    runtime,
-    sync,
-    targets,
-    toolchain,
-    validate,
-    validate_docs,
-    validate_global,
-    validate_repo,
-)
-
-_MODULES = (
-    astcheck,
-    audit,
-    bytesio,
-    cli,
-    jsonc,
-    links,
-    local_bench,
-    local_mode,
-    local_preflight,
-    local_server,
-    manifests,
-    opencode,
-    paths,
-    registry,
-    runtime,
-    sync,
-    targets,
-    toolchain,
-    validate,
-    validate_docs,
-    validate_global,
-    validate_repo,
+_MODULE_NAMES = (
+    "astcheck",
+    "audit",
+    "bytesio",
+    "cli",
+    "jsonc",
+    "links",
+    "local_bench",
+    "local_mode",
+    "local_preflight",
+    "local_server",
+    "manifests",
+    "opencode",
+    "paths",
+    "registry",
+    "runtime",
+    "sync",
+    "targets",
+    "toolchain",
+    "validate",
+    "validate_docs",
+    "validate_global",
+    "validate_repo",
 )
 __all__ = [
     "IS_WINDOWS",
@@ -118,7 +94,9 @@ __all__ = [
     "subprocess",
     "Path",
 ]
-for _module in _MODULES:
+for _mod_name in _MODULE_NAMES:
+    _module = importlib.import_module(f"dotsetup.{_mod_name}")
+    globals()[_mod_name] = _module
     for _name in sorted(vars(_module)):
         if _name.startswith("__"):
             continue
@@ -128,7 +106,7 @@ for _module in _MODULES:
         globals().setdefault(_name, _value)
         if _name not in __all__:
             __all__.append(_name)
-del _module, _name, _value
+del _mod_name, _module, _name, _value
 _ = (ast, os, shutil, subprocess)
 
 

@@ -9,6 +9,9 @@ from .bytesio import (
 from .paths import _shell_files, repo_rel
 
 
+_MAX_STATE_SCAN_BYTES = 16 * 1024 * 1024
+
+
 def _decode_text_for_scan(raw: bytes):
     if raw.startswith(UTF32_BOM_BYTES):
         return raw.decode("utf-32")
@@ -64,7 +67,11 @@ def _validate_portability_and_secrets(
         for state_file in _state_scan_files(state_dir):
             rel_state = repo_rel(state_file)
             try:
-                state_content = _decode_text_for_scan(state_file.read_bytes())
+                with state_file.open("rb") as fh:
+                    raw_state = fh.read(_MAX_STATE_SCAN_BYTES + 1)
+                if len(raw_state) > _MAX_STATE_SCAN_BYTES:
+                    raise ValueError("file exceeds 16 MiB secret-scan limit")
+                state_content = _decode_text_for_scan(raw_state)
             except Exception as exc:
                 assert_true(False, f"Could not read {rel_state}: {exc}")
                 secrets_clean = False

@@ -57,11 +57,14 @@ def _evict_conflicting_vram(manifest: dict) -> list:
                 strata_exe = lm.shutil.which("strata")
                 if strata_exe:
                     profile = str(rt.get("strata_profile") or "qwen4-local")
-                    lm.subprocess.run(
+                    res = lm.subprocess.run(
                         [strata_exe, "runtime", "stop", "--profile", profile],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
                         timeout=30,
                     )
-                    unloaded.append(f"strata:{profile}")
+                    if res.returncode == 0:
+                        unloaded.append(f"strata:{profile}")
             except lm._HTTP_ERRORS + (subprocess.TimeoutExpired,):
                 pass
     return unloaded
@@ -388,8 +391,8 @@ def _stop_local_servers(manifest: dict) -> int:
     unloaded = lm._evict_conflicting_vram(manifest)
     rt = manifest.get("runtime") or {}
     strata_exe = lm.shutil.which("strata")
-    if strata_exe:
-        profile = str(rt.get("strata_profile") or "qwen4-local")
+    profile = str(rt.get("strata_profile") or "qwen4-local")
+    if strata_exe and f"strata:{profile}" not in unloaded:
         try:
             lm.subprocess.run(
                 [strata_exe, "runtime", "stop", "--profile", profile],

@@ -215,6 +215,13 @@ def _prepare_opencode_sync(
     return (rule_paths, defaults, oc_state), "", ""
 
 
+def _opencode_instruction_scope(dot_root, mode_path, rule_paths: list) -> tuple:
+    return (
+        rule_paths + [to_slash(mode_path)],
+        [dot_root / ".agents", mode_path.parent],
+    )
+
+
 def _build_desired_opencode_config(
     base,
     defaults,
@@ -226,16 +233,31 @@ def _build_desired_opencode_config(
     mcp,
     local_models=None,
 ) -> dict:
+    desired_instructions, managed_roots = _opencode_instruction_scope(
+        dot_root, mode_path, rule_paths
+    )
     return _merge_opencode_config(
         base,
         defaults,
-        rule_paths + [to_slash(mode_path)],
-        [dot_root / ".agents", mode_path.parent],
+        desired_instructions,
+        managed_roots,
         home,
         models=models,
         mcp=mcp,
         local_models=local_models,
     )
+
+
+def _build_local_opencode_desired(
+    base_oc: dict, dot_root, mode_path, local_models: dict, rule_paths: list
+) -> tuple:
+    prompts, pr_err = load_dotagents_local_prompts(dot_root)
+    if pr_err or not isinstance(prompts, dict):
+        return None, pr_err or "Local prompts are missing"
+    desired = _build_local_opencode_config(
+        base_oc, local_models, prompts, rule_paths + [to_slash(mode_path)]
+    )
+    return desired, ""
 
 
 def _append_opencode_sync_rows(
@@ -543,20 +565,19 @@ def _build_local_desired_config(
             _row("Generated local OpenCode config", cfg_path, "[ERROR]", detail)
         )
         return None, None
-    prompts, pr_err = load_dotagents_local_prompts(dot_root)
-    if pr_err or not isinstance(prompts, dict):
-        rows.append(
-            _row("Generated local OpenCode config", cfg_path, "[ERROR]", pr_err)
-        )
-        return None, None
     base_oc, rule_paths = _resolve_local_base_oc(
         rows, home, dot_root, cfg_path, oc_result=oc_result, rules_info=rules_info
     )
     if base_oc is None:
         return None, None
-    desired_cfg = _build_local_opencode_config(
-        base_oc, local_models, prompts, rule_paths + [to_slash(mode_path)]
+    desired_cfg, pr_err = _build_local_opencode_desired(
+        base_oc, dot_root, mode_path, local_models, rule_paths
     )
+    if pr_err or desired_cfg is None:
+        rows.append(
+            _row("Generated local OpenCode config", cfg_path, "[ERROR]", pr_err)
+        )
+        return None, None
     return desired_cfg, local_models
 
 
@@ -623,37 +644,11 @@ def render_local_dev_shim(repo_root, os_name: str = None) -> tuple:
     root_str = str(repo_root)
     if platform_name == "nt":
         win_root = root_str.replace("/", "\\").replace("%", "%%")
-        py_check = (
-            "import sys; sys.exit(0 if sys.platform == 'win32' "
-            "and sys.version_info >= (3, 12) else 1)"
-        )
         lines = [
             "@echo off",
             "setlocal",
-            f'set "PY_CHECK={py_check}"',
-            f'if defined PYTHONPATH set "PYTHONPATH={win_root};%PYTHONPATH%"',
-            f'if not defined PYTHONPATH set "PYTHONPATH={win_root}"',
-            "for %%V in (-3 -3.15 -3.14 -3.13 -3.12) do (",
-            '  py %%V -c "%PY_CHECK%" >nul 2>nul',
-            "  if not errorlevel 1 (",
-            '    set "PY_VER=%%V"',
-            "    goto :run_py",
-            "  )",
-            ")",
-            'python -c "%PY_CHECK%" >nul 2>nul',
-            "if not errorlevel 1 goto :run_python",
-            'python3 -c "%PY_CHECK%" >nul 2>nul',
-            "if not errorlevel 1 goto :run_python3",
-            "echo Python 3.12+ not found. Install via: winget install -e --id Python.Python.3.15 1>&2",
-            "exit /b 1",
-            ":run_py",
-            "py %PY_VER% -m dotsetup.local_mode %*",
-            "exit /b %ERRORLEVEL%",
-            ":run_python",
-            "python -m dotsetup.local_mode %*",
-            "exit /b %ERRORLEVEL%",
-            ":run_python3",
-            "python3 -m dotsetup.local_mode %*",
+            'set "DOTFILES_PY_MODULE=dotsetup.local_mode"',
+            f'call "{win_root}\\setup.cmd" %*',
             "exit /b %ERRORLEVEL%",
             "",
         ]

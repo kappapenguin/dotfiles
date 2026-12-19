@@ -13,16 +13,11 @@ from .manifests import (
     _is_auto_model,
     load_dotagents_defaults,
     load_dotagents_local_models,
-    load_dotagents_local_prompts,
     load_dotagents_mcp,
     load_dotagents_models,
     load_opencode_rule_paths,
 )
-from .opencode import (
-    _build_local_opencode_config,
-    _managed_oc_prefixes,
-    _merge_opencode_config,
-)
+from .opencode import _managed_oc_prefixes
 from .paths import (
     _path_cmp,
     get_gemini_instructions_path,
@@ -34,11 +29,14 @@ from .paths import (
     to_slash,
 )
 from .targets import (
+    _build_desired_opencode_config,
+    _build_local_opencode_desired,
     _build_local_opencode_mode_text,
     _build_managed_instructions_block,
     _build_opencode_mode_text,
     _iter_gemini_mcp_targets,
     _merge_managed_block,
+    _opencode_instruction_scope,
     render_local_dev_shim,
 )
 
@@ -47,23 +45,32 @@ def _validate_global_json_file(assert_true, label: str, path):
     return _load_validated_json_object(path, label, assert_true, check_permissions=True)
 
 
+def _validate_generated_text_file(
+    path, label: str, expected_text, match_msg: str, assert_true
+):
+    assert_true(path.is_file(), f"{label} exists")
+    if not path.is_file():
+        return
+    text = _read_checked_text(path, label, assert_true, require_utf8=True)
+    if text is not None and expected_text is not None:
+        assert_true(text == expected_text, match_msg)
+
+
 def _validate_generated_mode(
     home, assert_true, models: dict = None, models_err: str = ""
 ):
-    mode_path = get_generated_mode_path(home)
-    assert_true(mode_path.is_file(), "Generated agent mode exists")
-    if not mode_path.is_file():
-        return
-    text = _read_checked_text(
-        mode_path, "Generated agent mode", assert_true, require_utf8=True
+    expected = (
+        _build_opencode_mode_text(models)
+        if isinstance(models, dict) and not models_err
+        else None
     )
-    if text is None:
-        return
-    if isinstance(models, dict) and not models_err:
-        assert_true(
-            text == _build_opencode_mode_text(models),
-            "Generated agent mode matches resolved models.json",
-        )
+    _validate_generated_text_file(
+        get_generated_mode_path(home),
+        "Generated agent mode",
+        expected,
+        "Generated agent mode matches resolved models.json",
+        assert_true,
+    )
 
 
 def _validate_global_links(home, assert_true, saved_opts: dict):
@@ -323,9 +330,12 @@ def _validate_global_opencode(
     _validate_oc_provider_drift(assert_true, oc, oc_path)
 
     mode_path = get_generated_mode_path(home)
-    managed_roots = [dot_root / ".agents", mode_path.parent]
     rule_paths, _skipped, oc_rule_err = load_opencode_rule_paths(dot_root)
-    desired_instructions = [] if oc_rule_err else rule_paths + [to_slash(mode_path)]
+    desired_instructions, managed_roots = _opencode_instruction_scope(
+        dot_root, mode_path, [] if oc_rule_err else rule_paths
+    )
+    if oc_rule_err:
+        desired_instructions = []
     _validate_oc_instructions(
         assert_true, home, oc, desired_instructions, oc_rule_err, managed_roots
     )
@@ -342,11 +352,12 @@ def _validate_global_opencode(
     if local_models is None and local_err is None:
         local_models, local_err = load_dotagents_local_models(dot_root)
     local_active = isinstance(local_models, dict) and not local_err
-    expected = _merge_opencode_config(
+    expected = _build_desired_opencode_config(
         oc,
         defaults,
-        desired_instructions,
-        managed_roots,
+        [] if oc_rule_err else rule_paths,
+        mode_path,
+        dot_root,
         home,
         models=models if models_active else None,
         mcp=mcp,
@@ -423,11 +434,6 @@ def _validate_local_mode_content(
     cfg: dict,
     merged_oc: dict = None,
 ):
-    prompts, pr_err = load_dotagents_local_prompts(dot_root)
-    assert_true(
-        not pr_err,
-        runtime.label_with_detail("Local prompts resolve cleanly", pr_err),
-    )
     rule_paths, _skipped, rule_err = load_opencode_rule_paths(dot_root)
     assert_true(
         not rule_err,
@@ -435,16 +441,20 @@ def _validate_local_mode_content(
             "OpenCode rules resolve cleanly for local mode", rule_err
         ),
     )
-    if pr_err or rule_err or not isinstance(prompts, dict):
-        return
     if isinstance(merged_oc, dict):
         base_oc = merged_oc
     else:
         oc_state = get_json_state(get_opencode_config_path(home))
         base_oc = oc_state["obj"] if isinstance(oc_state.get("obj"), dict) else {}
-    expected = _build_local_opencode_config(
-        base_oc, local_models, prompts, rule_paths + [to_slash(mode_path)]
+    expected, pr_err = _build_local_opencode_desired(
+        base_oc, dot_root, mode_path, local_models, [] if rule_err else rule_paths
     )
+    assert_true(
+        not pr_err,
+        runtime.label_with_detail("Local prompts resolve cleanly", pr_err),
+    )
+    if pr_err or rule_err or expected is None:
+        return
     assert_true(
         _json_equal(cfg, expected),
         "Generated local OpenCode config matches resolved local-mode-models.template.json",
@@ -471,16 +481,13 @@ def _validate_local_mode_files(
     if lm_err or not isinstance(local_models, dict):
         return
     mode_path = get_generated_local_mode_path(home)
-    assert_true(mode_path.is_file(), "Generated local agent mode exists")
-    if mode_path.is_file():
-        mode_text = _read_checked_text(
-            mode_path, "Generated local agent mode", assert_true, require_utf8=True
-        )
-        if mode_text is not None:
-            assert_true(
-                mode_text == _build_local_opencode_mode_text(local_models),
-                "Generated local agent mode matches resolved local-mode-models.template.json",
-            )
+    _validate_generated_text_file(
+        mode_path,
+        "Generated local agent mode",
+        _build_local_opencode_mode_text(local_models),
+        "Generated local agent mode matches resolved local-mode-models.template.json",
+        assert_true,
+    )
     cfg_path = get_generated_local_opencode_config_path(home)
     cfg = _validate_global_json_file(
         assert_true, "Generated local OpenCode config", cfg_path
@@ -489,11 +496,12 @@ def _validate_local_mode_files(
         return
     try:
         raw = cfg_path.read_bytes()
-    except OSError:
-        raw = b""
-    assert_true(
-        b"\r" not in raw, "Generated local OpenCode config uses LF line endings"
-    )
+    except OSError as exc:
+        assert_true(False, f"Generated local OpenCode config is readable: {exc}")
+    else:
+        assert_true(
+            b"\r" not in raw, "Generated local OpenCode config uses LF line endings"
+        )
     _validate_local_mode_content(
         home, dot_root, assert_true, local_models, mode_path, cfg, merged_oc=merged_oc
     )
