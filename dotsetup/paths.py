@@ -127,6 +127,9 @@ def resolve_user_path(raw: str, home: Path = None) -> Path:
     return Path(raw)
 
 
+LOCAL_UNTRACKED_DIRS = frozenset({".handoff", ".reports", ".secrets"})
+
+
 def _is_excluded_repo_file(path: Path) -> bool:
     if path == runtime.state_file():
         return True
@@ -134,7 +137,7 @@ def _is_excluded_repo_file(path: Path) -> bool:
         return True
     if path.name.endswith((".pyc", ".tmp")):
         return True
-    if any(part.lower() in {".handoff", ".reports"} for part in path.parts):
+    if any(part.lower() in LOCAL_UNTRACKED_DIRS for part in path.parts):
         return True
     return path.name in {".DS_Store", "Thumbs.db"}
 
@@ -159,8 +162,7 @@ def _filter_git_files(root, files, run_git):
 def _walk_repo_files(root):
     ignored_dirs = {
         ".git",
-        ".handoff",
-        ".reports",
+        *LOCAL_UNTRACKED_DIRS,
         "__pycache__",
         ".ruff_cache",
         "tmp",

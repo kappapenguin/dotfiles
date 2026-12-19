@@ -8,11 +8,11 @@ from .bytesio import (
     UTF32_BOM_BYTES,
     _read_cached_bytes,
 )
-from .paths import _shell_files, repo_rel
+from .paths import LOCAL_UNTRACKED_DIRS, _shell_files, repo_rel
 
 
 _MAX_STATE_SCAN_BYTES = 16 * 1024 * 1024
-_FORBIDDEN_TRACKED_DIRS = frozenset({".handoff", ".reports"})
+_FORBIDDEN_TRACKED_DIRS = LOCAL_UNTRACKED_DIRS
 _FORBIDDEN_TRACKED_NAMES = frozenset(
     {".env", ".env.local", "id_rsa", "id_ed25519"}
 )

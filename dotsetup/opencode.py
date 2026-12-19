@@ -240,6 +240,8 @@ def _merge_gemini_mcp_config(base: dict, mcp_obj: dict) -> dict:
 
 
 _CLAUDE_SECRET_PATTERNS = (
+    ".secrets/**",
+    "**/.secrets/**",
     ".env",
     "**/.env",
     ".env.local",

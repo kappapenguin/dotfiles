@@ -348,6 +348,8 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
         (root / ".handoff" / "session.md").write_text("handoff\n", encoding="utf-8")
         (root / ".reports").mkdir()
         (root / ".reports" / "wave-report.md").write_text("report\n", encoding="utf-8")
+        (root / ".secrets").mkdir()
+        (root / ".secrets" / "owner.pw").write_text("secret\n", encoding="utf-8")
         (root / "sub").mkdir()
         (root / "sub" / "keep.txt").write_text("keep\n", encoding="utf-8")
         with contextlib.ExitStack() as stack:
@@ -361,6 +363,7 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
         self.assertIn("keep.txt", files)
         self.assertNotIn("session.md", files)
         self.assertNotIn("wave-report.md", files)
+        self.assertNotIn("owner.pw", files)
 
     def test_git_listing_excludes_untracked_temp_and_metadata_files(self):
         root = self.make_temp_dir()
@@ -373,6 +376,8 @@ class RepoFilesFallbackTests(_TempWorkspaceMixin, unittest.TestCase):
             ".HANDOFF/upper.md",
             ".reports/wave-report.md",
             ".Reports/mixed.md",
+            ".secrets/owner.pw",
+            ".Secrets/mixed.txt",
             "cache.pyc",
         )
         for name in names:
@@ -793,6 +798,10 @@ class HandoffSecretScanTests(_TempWorkspaceMixin, unittest.TestCase):
         (root / ".reports" / "wave-report.md").write_text(
             "token " + "ghp_" + "B" * 24 + "\n", encoding="utf-8"
         )
+        (root / ".secrets").mkdir()
+        (root / ".secrets" / "owner.pw").write_text(
+            "token " + "ghp_" + "C" * 24 + "\n", encoding="utf-8"
+        )
         failures = []
         with mock.patch.object(SETUP, "REPO_ROOT", root):
             with contextlib.redirect_stdout(io.StringIO()):
@@ -811,6 +820,7 @@ class HandoffSecretScanTests(_TempWorkspaceMixin, unittest.TestCase):
             ),
             failures,
         )
+        self.assertFalse(any(".secrets/" in m for m in failures), failures)
 
     def test_opencode_json_shadow_makes_check_fail(self):
         self.require_link_creation()
@@ -877,6 +887,8 @@ class GitTrackedForbiddenPathsTests(unittest.TestCase):
         tracked = [
             "README.md",
             ".env.example",
+            ".secrets/owner.pw",
+            ".Secrets/mixed.txt",
             ".handoff/session.md",
             ".HANDOFF/upper.md",
             ".reports/wave-report.md",
@@ -904,7 +916,9 @@ class GitTrackedForbiddenPathsTests(unittest.TestCase):
         expected_bad = tracked[2:]
         for bad in expected_bad:
             self.assertTrue(
-                any(bad in msg and "Forbidden tracked/staged" in msg for msg in failures),
+                any(
+                    bad in msg and "Forbidden tracked/staged" in msg for msg in failures
+                ),
                 (bad, failures),
             )
         self.assertFalse(any(".env.example" in msg for msg in failures), failures)
