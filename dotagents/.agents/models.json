@@ -1,5 +1,5 @@
 {
-  "mode_policy": "Orchestrator owns architecture, subtle/security-sensitive edits, trade-offs, visual checks, and final verification; delegate exploration, settled edits/tests/docs, and 1st-pass review to worker/review slots.",
+  "mode_policy": "Orchestrator owns planning, architecture, subtle/security-sensitive edits, trade-offs, visual checks, and final verification; delegate broad fact-only recon, settled edits/tests/docs, and 1st-pass review to worker/review slots.",
   "worker": {
     "provider": "opencode",
     "model": "opencode-go/deepseek-v4.1-flash",
